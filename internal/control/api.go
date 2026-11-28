@@ -20,6 +20,7 @@ import (
 	"elida/internal/instruction"
 	"elida/internal/panel"
 	"elida/internal/policy"
+	"elida/internal/redaction"
 	"elida/internal/session"
 	"elida/internal/storage"
 	"elida/internal/websocket"
@@ -174,6 +175,7 @@ type Handler struct {
 	manager       *session.Manager
 	historyStore  *storage.SQLiteStore
 	policyEngine  *policy.Engine
+	redactor      redaction.Redactor
 	wsHandler     *websocket.Handler
 	dashboard     *dashboard.Handler
 	settingsStore *config.SettingsStore
@@ -216,6 +218,14 @@ type Option func(*Handler)
 // WithHistory enables session history storage.
 func WithHistory(store *storage.SQLiteStore) Option {
 	return func(h *Handler) { h.historyStore = store }
+}
+
+// WithRedactor sets the redactor applied to flagged-session content served
+// live (/control/flagged and /control/flagged/{id}). Stored records are
+// redacted when they are saved; this covers the window before that, while the
+// session is still held in memory. A nil redactor serves content as captured.
+func WithRedactor(r redaction.Redactor) Option {
+	return func(h *Handler) { h.redactor = r }
 }
 
 // WithPolicy enables the policy engine.
@@ -1571,6 +1581,25 @@ func (h *Handler) handlePolicy(w http.ResponseWriter, r *http.Request) {
 // (policy.Engine.ReleaseFlaggedSession, bounded by
 // policy.MaxRetainedFlaggedSessions). Other ended sessions are released at
 // session end; their history is in SQLite when storage is enabled.
+// redactFlagged scrubs the content a flagged session holds before it is
+// served: captured bodies, and each violation's match and source text. It
+// mirrors what is applied when the record is stored, so the live view and the
+// history view agree. fs must be a copy the caller owns; the engine's
+// GetFlagged* accessors return deep copies.
+func (h *Handler) redactFlagged(fs *policy.FlaggedSession) {
+	if h.redactor == nil || fs == nil {
+		return
+	}
+	for i := range fs.CapturedContent {
+		fs.CapturedContent[i].RequestBody = h.redactor.RedactBody(fs.CapturedContent[i].RequestBody)
+		fs.CapturedContent[i].ResponseBody = h.redactor.RedactBody(fs.CapturedContent[i].ResponseBody)
+	}
+	for i := range fs.Violations {
+		fs.Violations[i].MatchedText = h.redactor.Redact(fs.Violations[i].MatchedText)
+		fs.Violations[i].SourceContent = h.redactor.Redact(fs.Violations[i].SourceContent)
+	}
+}
+
 func (h *Handler) handleFlagged(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1598,6 +1627,7 @@ func (h *Handler) handleFlagged(w http.ResponseWriter, r *http.Request) {
 	// this changes nothing in the engine.
 	for _, fs := range flagged {
 		fs.SemanticDecisions = nil
+		h.redactFlagged(fs)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -1646,6 +1676,7 @@ func (h *Handler) handleFlaggedSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.redactFlagged(flagged)
 	writeJSON(w, http.StatusOK, flagged)
 }
 

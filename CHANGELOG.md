@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `GET /control/flagged` and `GET /control/flagged/{id}` served a flagged
+  session's captured request and response bodies, and its violations' match and
+  source text, as captured. Redaction ran only when the record was saved to
+  history, so a credential in a request was readable through the control API
+  (and the dashboard's flagged view) until the session ended. The same redactor
+  now runs on what these endpoints serve. The engine's stored capture is not
+  changed, and with redaction disabled nothing changes.
 - With `proxy.auth` enabled, a WebSocket upgrade was handed to the WebSocket
   handler before the auth check ran, so a caller with no key, or a wrong one,
   could open a WebSocket to the proxy. The auth check now runs first, so an
