@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
-import { formatBytes, formatDuration, formatDurationStr, truncateId } from '../utils'
+import { formatBytes, formatDuration, formatDurationStr, truncateId, formatRisk } from '../utils'
 import { StateBadge, FingerprintBadge } from './shared/Badge'
 import { SessionTurns } from './SessionTurns'
 import { KillControl, killBlockLabel } from './KillControl'
@@ -42,7 +42,7 @@ export function SessionRow({ session, onKill, onViewDetail }) {
     }
   }
 
-  const riskScore = session.risk_score || 0
+  const riskScore = formatRisk(session.risk_score)
   const riskClass = riskScore >= 30 ? 'risk-high' : riskScore >= 10 ? 'risk-med' : ''
 
   return (
