@@ -38,3 +38,14 @@ export function formatDurationStr(str) {
 export function truncateId(id, length = 8) {
   return id ? id.substring(0, length) + '...' : '-'
 }
+
+// The label shown for a session's User-Agent: its first product token, capped.
+// The value is self-asserted by the caller, so it is a label and not an identity;
+// `changed` marks a session whose User-Agent differed between requests.
+export function userAgentInfo(metadata) {
+  const full = metadata && typeof metadata.user_agent === 'string' ? metadata.user_agent : ''
+  if (!full) return null
+  const token = full.split(/\s+/)[0]
+  const label = token.length > 40 ? token.slice(0, 39) + '\u2026' : token
+  return { label, full, changed: metadata.user_agent_changed === 'true' }
+}

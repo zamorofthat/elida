@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The dashboard shows each session's recorded `User-Agent` in the session row
+  (its first product token, with the full value on hover) and in the session
+  detail header. A session whose `User-Agent` differed between requests is
+  marked "changed". The value is self-asserted by the caller, so it is a label
+  and not an identity. The API already returned it as `metadata.user_agent`.
+
 ### Fixed
 - With `proxy.auth` enabled, a WebSocket upgrade was handed to the WebSocket
   handler before the auth check ran, so a caller with no key, or a wrong one,
