@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- The Deploy Docs workflow failed on every run: `mkdocs build --strict` turned
+  a broken relative link in `docs/configuration.md` (`../.env.example`, a file
+  outside the docs tree) into an error. The link now points at the file on
+  GitHub, and the strict build passes.
 - The dashboard's session rows showed a session's risk score as the raw float,
   for example `9.999997301660365` for a session at 10. The row now shows a whole
   number, as the session detail does, and picks its colour from the rounded
