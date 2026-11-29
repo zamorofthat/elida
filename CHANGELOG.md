@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- The Release workflow never started on a tag (`startup_failure`), so no tag
+  has produced release binaries, a Docker Hub image or SLSA provenance. Its CI
+  job calls the reusable `ci.yml`, whose jobs need `security-events`,
+  `packages` and `id-token` write access, but the workflow grants no
+  permissions at the top and the CI job added none, and a called workflow
+  cannot use more than its caller grants. The CI job now grants exactly what
+  `ci.yml` declares. The GitHub release and its notes were unaffected, because
+  semantic-release publishes them from a separate workflow.
 - With `proxy.auth` enabled, a WebSocket upgrade was handed to the WebSocket
   handler before the auth check ran, so a caller with no key, or a wrong one,
   could open a WebSocket to the proxy. The auth check now runs first, so an
