@@ -18,6 +18,18 @@ jobs:
     name: CI
     uses: ./.github/workflows/ci.yml
     secrets: inherit
+    # A called workflow can use no more than its caller grants, and the top
+    # of this file grants nothing. ci.yml has jobs that upload SARIF
+    # (security-events), push the main-branch image (packages) and sign it
+    # (id-token). With less than that here GitHub refuses to start the run at
+    # all (startup_failure), which is why no tag has ever produced a release
+    # build. These are exactly the permissions ci.yml's own jobs declare; keep
+    # them in step with it.
+    permissions:
+      contents: read
+      security-events: write
+      packages: write
+      id-token: write
 
   docker:
     name: Docker Build & Push (Release)

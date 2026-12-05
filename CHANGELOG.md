@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- The Release workflow never started on a tag (`startup_failure`), so no tag
+  has produced release binaries, a Docker Hub image or SLSA provenance. Its CI
+  job calls the reusable `ci.yml`, whose jobs need `security-events`,
+  `packages` and `id-token` write access, but the workflow grants no
+  permissions at the top and the CI job added none, and a called workflow
+  cannot use more than its caller grants. The CI job now grants exactly what
+  `ci.yml` declares. The GitHub release and its notes were unaffected, because
+  semantic-release publishes them from a separate workflow.
 - The dashboard's session rows showed a session's risk score as the raw float,
   for example `9.999997301660365` for a session at 10. The row now shows a whole
   number, as the session detail does, and picks its colour from the rounded
