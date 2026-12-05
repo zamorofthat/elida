@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- The Deploy Docs workflow failed on every run: `mkdocs build --strict` turned
+  a broken relative link in `docs/configuration.md` (`../.env.example`, a file
+  outside the docs tree) into an error. The link now points at the file on
+  GitHub, and the strict build passes.
 - The Release workflow never started on a tag (`startup_failure`), so no tag
   has produced release binaries, a Docker Hub image or SLSA provenance. Its CI
   job calls the reusable `ci.yml`, whose jobs need `security-events`,
