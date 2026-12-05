@@ -1391,6 +1391,19 @@ body {
   max-width: 200px;
 }
 
+.session-row-ua {
+  font-size: 0.75rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+
+.session-row-ua-changed {
+  font-size: 0.6875rem;
+  color: var(--color-warning);
+}
+
 .session-row-reqs {
   font-size: 0.75rem;
   color: var(--text-muted);
