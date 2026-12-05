@@ -38,3 +38,11 @@ export function formatDurationStr(str) {
 export function truncateId(id, length = 8) {
   return id ? id.substring(0, length) + '...' : '-'
 }
+
+// A risk score is a decayed, weighted float (9.999997301660365 for a session
+// that is really at 10). Show it as a whole number, as the session detail does,
+// and let callers pick the colour class from the same value that is shown.
+export function formatRisk(score) {
+  const n = Number(score)
+  return Number.isFinite(n) ? Math.round(n) : 0
+}

@@ -8,13 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- `GET /control/flagged` and `GET /control/flagged/{id}` served a flagged
-  session's captured request and response bodies, and its violations' match and
-  source text, as captured. Redaction ran only when the record was saved to
-  history, so a credential in a request was readable through the control API
-  (and the dashboard's flagged view) until the session ended. The same redactor
-  now runs on what these endpoints serve. The engine's stored capture is not
-  changed, and with redaction disabled nothing changes.
+- The dashboard's session rows showed a session's risk score as the raw float,
+  for example `9.999997301660365` for a session at 10. The row now shows a whole
+  number, as the session detail does, and picks its colour from the rounded
+  value, so a score of 9.99 that reads 10 is coloured as 10. The embedded
+  dashboard bundle is rebuilt.
 - With `proxy.auth` enabled, a WebSocket upgrade was handed to the WebSocket
   handler before the auth check ran, so a caller with no key, or a wrong one,
   could open a WebSocket to the proxy. The auth check now runs first, so an
