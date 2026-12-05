@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
-import { formatBytes, formatDuration, formatDurationStr, truncateId } from '../utils'
+import { formatBytes, formatDuration, formatDurationStr, truncateId, userAgentInfo, formatRisk } from '../utils'
 import { StateBadge, FingerprintBadge } from './shared/Badge'
 import { SessionTurns } from './SessionTurns'
 import { KillControl, killBlockLabel } from './KillControl'
@@ -42,7 +42,8 @@ export function SessionRow({ session, onKill, onViewDetail }) {
     }
   }
 
-  const riskScore = session.risk_score || 0
+  const ua = userAgentInfo(session.metadata)
+  const riskScore = formatRisk(session.risk_score)
   const riskClass = riskScore >= 30 ? 'risk-high' : riskScore >= 10 ? 'risk-med' : ''
 
   return (
@@ -61,6 +62,12 @@ export function SessionRow({ session, onKill, onViewDetail }) {
 
         <div class="session-row-center">
           <span class="mono muted session-row-backends">{formatBackends(session)}</span>
+          {ua && (
+            <span class="mono muted session-row-ua" title={ua.full}>
+              {ua.label}
+              {ua.changed && <span class="session-row-ua-changed" title="User-Agent changed during this session"> changed</span>}
+            </span>
+          )}
           <span class="session-row-reqs">{session.request_count} req</span>
           <span class="mono session-row-bytes">
             {formatBytes(session.bytes_in)} / {formatBytes(session.bytes_out)}

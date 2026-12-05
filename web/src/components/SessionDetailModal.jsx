@@ -1,7 +1,7 @@
 import { createContext } from 'preact'
 import { useState, useEffect, useRef, useContext } from 'preact/hooks'
 import { apiFetch } from '../apiFetch'
-import { formatBytes, formatDuration, formatDurationStr, truncateId } from '../utils'
+import { formatBytes, formatDuration, formatDurationStr, truncateId, userAgentInfo } from '../utils'
 import { StateBadge, SeverityBadge, FingerprintBadge } from './shared/Badge'
 import { IconX } from './shared/Icons'
 import { SessionTurns } from './SessionTurns'
@@ -525,6 +525,12 @@ export function SessionDetailModal({ session, onClose, onKill }) {
             <StateBadge state={s.state} />
             <span class="mono detail-session-id">{truncateId(s.id, 16)}</span>
             {s.client_addr && <span class="detail-meta">{s.client_addr}</span>}
+            {userAgentInfo(s.metadata) && (
+              <span class="detail-meta mono" title={userAgentInfo(s.metadata).full}>
+                {userAgentInfo(s.metadata).label}
+                {userAgentInfo(s.metadata).changed && ' (changed)'}
+              </span>
+            )}
             {riskScore > 0 && (
               <span class={'detail-risk ' + (riskScore >= 30 ? 'risk-high' : riskScore >= 10 ? 'risk-med' : '')}>
                 Risk {Math.round(riskScore)}

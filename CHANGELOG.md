@@ -15,16 +15,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With auth off nothing changes.
 
 ### Added
-- A kill can choose how long it blocks. `POST /control/sessions/{id}/kill`
-  takes an optional `{"block": "permanent" | "until_hour_change" | "30m"}`
-  that replaces the configured `session.kill_block` for that session; without
-  it the configured block applies as before, and a value that is not one of
-  those is a `400` that kills nothing. A killed session reports `kill_block`
-  and `blocked_until`. The dashboard's Kill button now opens the choice in
-  the row (Default, 5 minutes, 30 minutes, 1 hour, 24 hours, custom minutes,
-  Permanent) instead of a browser pop-up, shows a failed kill next to the
-  button instead of an alert, and labels a killed session with how long it is
-  blocked.
+- The dashboard shows each session's recorded `User-Agent` in the session row
+  (its first product token, with the full value on hover) and in the session
+  detail header. A session whose `User-Agent` differed between requests is
+  marked "changed". The value is self-asserted by the caller, so it is a label
+  and not an identity. The API already returned it as `metadata.user_agent`.
+
+### Fixed
+- The Deploy Docs workflow failed on every run: `mkdocs build --strict` turned
+  a broken relative link in `docs/configuration.md` (`../.env.example`, a file
+  outside the docs tree) into an error. The link now points at the file on
+  GitHub, and the strict build passes.
+- The Release workflow never started on a tag (`startup_failure`), so no tag
+  has produced release binaries, a Docker Hub image or SLSA provenance. Its CI
+  job calls the reusable `ci.yml`, whose jobs need `security-events`,
+  `packages` and `id-token` write access, but the workflow grants no
+  permissions at the top and the CI job added none, and a called workflow
+  cannot use more than its caller grants. The CI job now grants exactly what
+  `ci.yml` declares. The GitHub release and its notes were unaffected, because
+  semantic-release publishes them from a separate workflow.
+- The dashboard's session rows showed a session's risk score as the raw float,
+  for example `9.999997301660365` for a session at 10. The row now shows a whole
+  number, as the session detail does, and picks its colour from the rounded
+  value, so a score of 9.99 that reads 10 is coloured as 10. The embedded
+  dashboard bundle is rebuilt.
+- With `proxy.auth` enabled, a WebSocket upgrade was handed to the WebSocket
+  handler before the auth check ran, so a caller with no key, or a wrong one,
+  could open a WebSocket to the proxy. The auth check now runs first, so an
+  upgrade needs a valid key (or a trusted-network peer) like any other request.
+  With auth off nothing changes.
+- Saving any setting through `PUT /control/settings` (or the dashboard) removed
+  every policy rule the proxy had loaded at startup, the preset's rules and
+  those in `elida.yaml`, until the next restart: the reload rebuilt the rule
+  list from the settings file alone, which holds only custom rules, so a
+  deployment with 38 rules was left with none and no warning. The reload now
+  keeps the startup rules, applies `disabled_rules` (saved and merged before,
+  but never applied), and lets a saved custom rule replace a startup rule of
+  the same name.
+- Rule settings saved before a restart, `disabled_rules` and custom rules, now
+  take effect at startup. Nothing applied them, so a rule saved as disabled came
+  back after every restart until the next save. Only the rules are applied: the
+  policy mode and the risk ladder still come from `elida.yaml`.
+
+### Added
+- Sessions now record the `User-Agent` their requests send, as the `user_agent`
+  metadata entry. The first value is kept (control characters removed, 200 bytes
+  at most); if a later request in the same session sends a different one,
+  `user_agent_changed` is set to `true`. The header is whatever the caller
+  claims, so it labels a session and is not an identity. A request with no
+  `User-Agent` records nothing and is not counted as a change.
 - Semantic prompt-injection detection, disabled by default
   (`decision.enabled: false`). An embedded, pure-Go MiniLM classifier scores
   user content and tool results, including bounded decoded representations,
