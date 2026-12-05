@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { formatDuration, formatDurationStr, formatBytes, truncateId, userAgentInfo } from './utils'
+import { formatDuration, formatDurationStr, formatBytes, truncateId, userAgentInfo, formatRisk } from './utils'
 
 describe('formatDuration', () => {
   it('returns dash for 0', () => {
@@ -131,5 +131,24 @@ describe("userAgentInfo", () => {
   it("caps a very long single token", () => {
     const long = "x".repeat(80)
     expect(userAgentInfo({ user_agent: long }).label.length).toBeLessThanOrEqual(40)
+  })
+})
+
+describe("formatRisk", () => {
+  it("rounds a float score to a whole number", () => {
+    expect(formatRisk(9.999997301660365)).toBe(10)
+    expect(formatRisk(14.4)).toBe(14)
+    expect(formatRisk(14.5)).toBe(15)
+  })
+
+  it("treats missing, zero and non-numeric scores as 0", () => {
+    expect(formatRisk(0)).toBe(0)
+    expect(formatRisk(null)).toBe(0)
+    expect(formatRisk(undefined)).toBe(0)
+    expect(formatRisk("x")).toBe(0)
+  })
+
+  it("rounds a score below 0.5 down to 0 so the row can hide it", () => {
+    expect(formatRisk(0.3)).toBe(0)
   })
 })
