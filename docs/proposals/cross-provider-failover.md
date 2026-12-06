@@ -1,6 +1,6 @@
 # Proposal: failover that keeps an agent's session alive across providers
 
-**Status:** draft for discussion, not implemented. Builds on
+**Status:** design agreed 2026-12-06, not implemented. Builds on
 `fix/failover-retry-path`, which makes streaming requests fail over and
 limits failover to backends that speak the client's API.
 
@@ -27,6 +27,10 @@ at turn 14.**
 - The rehydrators (`internal/proxy/rehydrate.go`) only re-label the client's
   body for the target model; `state.Messages` is always empty in production,
   so they never rebuild a conversation.
+- Failover is not sticky. Every request is routed afresh (`router.Select`),
+  so after a failover the next request in the session goes back to the
+  failed primary, fails again, and fails over again. `sess.Backend` records
+  the last backend used but nothing routes on it.
 - The fallback's reply is relayed as-is (buffered for non-streaming
   requests, streamed for streaming ones).
 
@@ -84,6 +88,20 @@ backends:
     model: "big-pickle"         # model to use when taking over a session
 ```
 
+### Decisions
+
+- **Approval: a per-backend allow list.** `failover.cross_format.allow`
+  names the backends that may receive translated traffic, and each must
+  have its own `api_key`. No policy-based gating in this version.
+- **Stickiness: stay on the fallback.** Once a session has failed over, its
+  later requests go straight to the fallback until the session ends, for
+  same-format and cross-format failover alike. Ordinary (non-retry) requests
+  on a cross-format fallback are therefore translated too, not only the
+  failover retry.
+- **Thinking blocks: drop and log.** They are stripped from translated
+  requests; the count is logged and recorded on the session. The model is not
+  told.
+
 ### Request flow
 
 1. Primary fails before any byte reaches the client (connect error, 5xx,
@@ -96,7 +114,9 @@ backends:
    `/v1/messages` under its base path).
 4. Translate the response back into the client's format, streaming event by
    event, and relay it.
-5. Record the switch on the session.
+5. Record the switch on the session and pin the session to the fallback.
+6. Later requests in the session skip routing and go to the pinned backend,
+   translated in both directions when its format differs from the client's.
 
 ### Translation (Anthropic ↔ OpenAI Chat Completions)
 
@@ -153,17 +173,12 @@ The reverse direction maps `content_block_delta` text and
 
 ## Delivery
 
-1. `feat`: `internal/translate` package with tests, not wired in.
-2. `feat`: cross-format failover behind `failover.cross_format`, plus session
+1. `fix`: sticky failover, same format only: a session that failed over
+   stays on its fallback.
+2. `feat`: `internal/translate` package with tests, not wired in.
+3. `feat`: cross-format failover behind `failover.cross_format`, plus session
    record and dashboard.
 
 ## Open questions
 
-1. Should cross-format failover be per-backend (`allow` list, as sketched) or
-   tied to policy presets (for example, "never send traffic flagged with a
-   credential to a non-primary provider")?
-2. After a failover, does the session stay on the fallback or go back to the
-   primary when it recovers? Staying avoids switching formats back and forth
-   mid-conversation; going back restores quality sooner.
-3. Thinking blocks: drop them silently on the way to OpenAI, or also tell the
-   agent in a system note that earlier reasoning is unavailable?
+None outstanding; see Decisions.
