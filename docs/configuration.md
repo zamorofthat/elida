@@ -350,6 +350,10 @@ to: `anthropic` with `anthropic`, `ollama` with `ollama`, and every other type (
 a backend of another format is skipped (logged as `failover skipped backend: different API
 format`) and never receives the request or the client's credential.
 
+Streaming requests fail over too, as long as the failure happens before anything has been sent
+to the client (a connection error, a 5xx, or a 429 without `Retry-After`); the fallback's stream is
+then relayed in its place. A stream that fails after it has started is not retried.
+
 The retry is addressed the way normal forwarding is: under the fallback's own base path, with the
 fallback's own `api_key` when one is set, otherwise with the client's credential.
 

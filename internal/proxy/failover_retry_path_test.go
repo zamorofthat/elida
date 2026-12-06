@@ -23,13 +23,19 @@ type seenRequest struct {
 // it was sent.
 func recordingBackend(t *testing.T, status int, body string) (*httptest.Server, func() []seenRequest) {
 	t.Helper()
+	return recordingBackendWithType(t, status, "application/json", body)
+}
+
+// recordingBackendWithType is recordingBackend with a chosen Content-Type.
+func recordingBackendWithType(t *testing.T, status int, contentType, body string) (*httptest.Server, func() []seenRequest) {
+	t.Helper()
 	var mu sync.Mutex
 	var seen []seenRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		seen = append(seen, seenRequest{path: r.URL.Path, header: r.Header.Clone()})
 		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Type", contentType)
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
 	}))

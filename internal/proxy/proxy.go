@@ -656,7 +656,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tokInBefore, tokOutBefore := sess.GetTokens()
 
 	if isStreaming {
-		statusCode, bytesOut = p.handleStreaming(w, backendReq, sess, backend)
+		statusCode, bytesOut = p.handleStreaming(w, backendReq, r, sess, backend)
 	} else {
 		statusCode, bytesOut = p.handleStandard(w, backendReq, r, sess, backend)
 	}
@@ -985,9 +985,30 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 	return resp.StatusCode, int64(len(responseBody))
 }
 
-// handleStreaming handles streaming responses (SSE and NDJSON)
-func (p *Proxy) handleStreaming(w http.ResponseWriter, req *http.Request, sess *session.Session, backend *router.Backend) (int, int64) {
+// handleStreaming handles streaming responses (SSE and NDJSON). req is the
+// request built for backend; clientReq is the request as the client sent it,
+// which failover re-addresses to another backend.
+func (p *Proxy) handleStreaming(w http.ResponseWriter, req, clientReq *http.Request, sess *session.Session, backend *router.Backend) (int, int64) {
 	resp, err := backend.Transport.RoundTrip(req)
+
+	// Nothing has reached the client yet, so a failed backend can still be
+	// swapped for a fallback whose stream is relayed in its place.
+	if failureType := DetectFailure(resp, err); failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		fallbackResp, fallbackBackend, ok := p.nextFailoverResponse(failoverRequest(req, clientReq), sess, backend, apiFormat(backend.Type), failureType, 0)
+		if !ok {
+			slog.Warn("failover exhausted: no backend could serve the stream",
+				"session_id", sess.ID,
+				"original_backend", backend.Name,
+				"failed_backends", sess.GetFailedBackends(),
+			)
+			return p.writeFailoverExhaustedResponse(w)
+		}
+		resp, err, backend = fallbackResp, nil, fallbackBackend
+	}
+
 	if err != nil {
 		slog.Error("backend request failed",
 			"session_id", sess.ID,
@@ -1627,159 +1648,14 @@ func failoverRequest(backendReq, clientReq *http.Request) *http.Request {
 	return out
 }
 
-// attemptFailover tries to failover to another backend after a failure
-// Returns (statusCode, bytesOut, retried) where retried indicates if failover was attempted
+// attemptFailover tries to failover to another backend after a failure and
+// writes the first successful fallback's response, buffered, to w.
+// Returns (statusCode, bytesOut, retried); retried is false when no fallback
+// could serve the request and nothing was written.
 func (p *Proxy) attemptFailover(w http.ResponseWriter, originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, failureType FailureType) (int, int64, bool) {
-	return p.attemptFailoverWithDepth(w, originalReq, sess, failedBackend, apiFormat(failedBackend.Type), failureType, 0)
-}
-
-// apiFormat names the wire API a backend type speaks. Backends of different
-// formats cannot serve each other's requests: ELIDA does not translate paths,
-// bodies, credentials or responses between them.
-func apiFormat(backendType string) string {
-	switch backendType {
-	case "anthropic", "ollama":
-		return backendType
-	default:
-		return "openai"
-	}
-}
-
-// attemptFailoverWithDepth retries originalReq on the next fallback backend.
-// clientFormat is the API format of the backend the request was first sent
-// to, which is the format the client speaks; fallbacks of any other format
-// are skipped.
-func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, clientFormat string, failureType FailureType, depth int) (int, int64, bool) {
-	if depth >= maxFailoverRetries {
-		slog.Error("failover exhausted max retries",
-			"session_id", sess.ID,
-			"max_retries", maxFailoverRetries,
-			"last_backend", failedBackend.Name,
-		)
-		statusCode, bytesOut := p.writeFailoverExhaustedResponse(w)
-		return statusCode, bytesOut, true
-	}
-	ctx := originalReq.Context()
-
-	// Get next available backend
-	fallbackInfo, err := p.failover.HandleFailover(ctx, sess, failedBackend.Name, failureType)
-	if err != nil {
-		slog.Warn("failover failed",
-			"session_id", sess.ID,
-			"failed_backend", failedBackend.Name,
-			"error", err,
-		)
-		return 0, 0, false
-	}
-
-	// Get the actual backend from the router
-	fallbackBackend, ok := p.router.GetBackend(fallbackInfo.Name)
+	resp, fallbackBackend, ok := p.nextFailoverResponse(originalReq, sess, failedBackend, apiFormat(failedBackend.Type), failureType, 0)
 	if !ok {
-		slog.Error("failover backend not found in router",
-			"session_id", sess.ID,
-			"backend", fallbackInfo.Name,
-		)
 		return 0, 0, false
-	}
-
-	// Never send a request to a backend that speaks another API: the path,
-	// body and the client's own provider credential would all reach a
-	// provider that cannot use them.
-	if format := apiFormat(fallbackBackend.Type); format != clientFormat {
-		slog.Warn("failover skipped backend: different API format",
-			"session_id", sess.ID,
-			"backend", fallbackBackend.Name,
-			"backend_format", format,
-			"client_format", clientFormat,
-		)
-		sess.AddFailedBackend(fallbackBackend.Name)
-		return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
-	}
-
-	// Resolve which model to send to the target backend before doing
-	// anything else - never send a request the backend can't understand.
-	originalModel, err := originalModelFromRequest(originalReq)
-	if err != nil {
-		slog.Error("failed to read original request for failover model resolution",
-			"session_id", sess.ID,
-			"target_backend", fallbackBackend.Name,
-			"error", err,
-		)
-		return 0, 0, false
-	}
-
-	newModel, ok := ResolveFailoverModel(originalModel, fallbackBackend)
-	if !ok {
-		slog.Error("failover skipped backend: no compatible model",
-			"session_id", sess.ID,
-			"original_model", originalModel,
-			"backend", fallbackBackend.Name,
-		)
-		sess.AddFailedBackend(fallbackBackend.Name)
-		return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
-	}
-
-	// Get session state for rehydration
-	state := sess.Serialize()
-
-	// Get the appropriate rehydrator for the target backend
-	rehydrator := GetRehydrator(fallbackInfo.Type)
-
-	// Rehydrate the request with full conversation history, carrying the
-	// resolved target model
-	newReq, err := rehydrator.Rehydrate(state, originalReq, newModel)
-	if err != nil {
-		slog.Error("failed to rehydrate request for failover",
-			"session_id", sess.ID,
-			"target_backend", fallbackInfo.Name,
-			"error", err,
-		)
-		return 0, 0, false
-	}
-
-	// Address the fallback the way normal forwarding does: under its base
-	// path, with its own API key and without ELIDA's own headers.
-	newReq.URL = router.ForwardURL(fallbackBackend.URL, originalReq.URL)
-	newReq.Host = fallbackBackend.URL.Host
-	prepareBackendHeaders(newReq.Header, fallbackBackend)
-
-	slog.Info("executing failover request",
-		"session_id", sess.ID,
-		"from_backend", failedBackend.Name,
-		"to_backend", fallbackInfo.Name,
-		"messages", len(state.Messages),
-	)
-
-	// Record the backend switch
-	sess.RecordBackend(fallbackInfo.Name)
-
-	// Execute request on new backend
-	resp, err := fallbackBackend.Transport.RoundTrip(newReq)
-	if err != nil {
-		// Failover also failed - check if we should try another
-		failureType := DetectFailure(resp, err)
-		if failureType != FailureNone {
-			// Try next fallback
-			return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
-		}
-		slog.Error("failover request failed",
-			"session_id", sess.ID,
-			"backend", fallbackInfo.Name,
-			"error", err,
-		)
-		http.Error(w, "Backend unavailable after failover", http.StatusBadGateway)
-		return http.StatusBadGateway, 0, true
-	}
-
-	// A fallback that responds without a transport error can still fail at
-	// the HTTP layer (5xx, or 429 without Retry-After) - the same failure
-	// modes DetectFailure already checks for the initial backend and for
-	// fallback transport errors above. Forwarding it straight to the client
-	// would be inconsistent with how transport errors are handled (they
-	// recurse to the next backend); chain to the next fallback instead.
-	if failureType := DetectFailure(resp, nil); failureType != FailureNone {
-		_ = resp.Body.Close()
-		return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -1816,12 +1692,163 @@ func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *htt
 
 	slog.Info("failover request completed",
 		"session_id", sess.ID,
-		"backend", fallbackInfo.Name,
+		"backend", fallbackBackend.Name,
 		"status", resp.StatusCode,
 		"bytes", len(responseBody),
 	)
 
 	return resp.StatusCode, int64(len(responseBody)), true
+}
+
+// apiFormat names the wire API a backend type speaks. Backends of different
+// formats cannot serve each other's requests: ELIDA does not translate paths,
+// bodies, credentials or responses between them.
+func apiFormat(backendType string) string {
+	switch backendType {
+	case "anthropic", "ollama":
+		return backendType
+	default:
+		return "openai"
+	}
+}
+
+// nextFailoverResponse retries originalReq on fallback backends until one
+// answers without failing, and returns that answer unread together with the
+// backend that gave it. ok is false when no fallback could serve the request.
+// clientFormat is the API format of the backend the request was first sent
+// to, which is the format the client speaks; fallbacks of any other format
+// are skipped.
+func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, clientFormat string, failureType FailureType, depth int) (resp *http.Response, backend *router.Backend, ok bool) {
+	if depth >= maxFailoverRetries {
+		slog.Error("failover exhausted max retries",
+			"session_id", sess.ID,
+			"max_retries", maxFailoverRetries,
+			"last_backend", failedBackend.Name,
+		)
+		return nil, nil, false
+	}
+	ctx := originalReq.Context()
+
+	// Get next available backend
+	fallbackInfo, err := p.failover.HandleFailover(ctx, sess, failedBackend.Name, failureType)
+	if err != nil {
+		slog.Warn("failover failed",
+			"session_id", sess.ID,
+			"failed_backend", failedBackend.Name,
+			"error", err,
+		)
+		return nil, nil, false
+	}
+
+	// Get the actual backend from the router
+	fallbackBackend, ok := p.router.GetBackend(fallbackInfo.Name)
+	if !ok {
+		slog.Error("failover backend not found in router",
+			"session_id", sess.ID,
+			"backend", fallbackInfo.Name,
+		)
+		return nil, nil, false
+	}
+
+	// Never send a request to a backend that speaks another API: the path,
+	// body and the client's own provider credential would all reach a
+	// provider that cannot use them.
+	if format := apiFormat(fallbackBackend.Type); format != clientFormat {
+		slog.Warn("failover skipped backend: different API format",
+			"session_id", sess.ID,
+			"backend", fallbackBackend.Name,
+			"backend_format", format,
+			"client_format", clientFormat,
+		)
+		sess.AddFailedBackend(fallbackBackend.Name)
+		return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
+	}
+
+	// Resolve which model to send to the target backend before doing
+	// anything else - never send a request the backend can't understand.
+	originalModel, err := originalModelFromRequest(originalReq)
+	if err != nil {
+		slog.Error("failed to read original request for failover model resolution",
+			"session_id", sess.ID,
+			"target_backend", fallbackBackend.Name,
+			"error", err,
+		)
+		return nil, nil, false
+	}
+
+	newModel, ok := ResolveFailoverModel(originalModel, fallbackBackend)
+	if !ok {
+		slog.Error("failover skipped backend: no compatible model",
+			"session_id", sess.ID,
+			"original_model", originalModel,
+			"backend", fallbackBackend.Name,
+		)
+		sess.AddFailedBackend(fallbackBackend.Name)
+		return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
+	}
+
+	// Get session state for rehydration
+	state := sess.Serialize()
+
+	// Get the appropriate rehydrator for the target backend
+	rehydrator := GetRehydrator(fallbackInfo.Type)
+
+	// Rehydrate the request with full conversation history, carrying the
+	// resolved target model
+	newReq, err := rehydrator.Rehydrate(state, originalReq, newModel)
+	if err != nil {
+		slog.Error("failed to rehydrate request for failover",
+			"session_id", sess.ID,
+			"target_backend", fallbackInfo.Name,
+			"error", err,
+		)
+		return nil, nil, false
+	}
+
+	// Address the fallback the way normal forwarding does: under its base
+	// path, with its own API key and without ELIDA's own headers.
+	newReq.URL = router.ForwardURL(fallbackBackend.URL, originalReq.URL)
+	newReq.Host = fallbackBackend.URL.Host
+	prepareBackendHeaders(newReq.Header, fallbackBackend)
+
+	slog.Info("executing failover request",
+		"session_id", sess.ID,
+		"from_backend", failedBackend.Name,
+		"to_backend", fallbackInfo.Name,
+		"messages", len(state.Messages),
+	)
+
+	// Record the backend switch
+	sess.RecordBackend(fallbackInfo.Name)
+
+	// Execute request on new backend
+	resp, err = fallbackBackend.Transport.RoundTrip(newReq)
+	if err != nil {
+		// Failover also failed - check if we should try another
+		failureType := DetectFailure(resp, err)
+		if failureType != FailureNone {
+			// Try next fallback
+			return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
+		}
+		slog.Error("failover request failed",
+			"session_id", sess.ID,
+			"backend", fallbackInfo.Name,
+			"error", err,
+		)
+		return nil, nil, false
+	}
+
+	// A fallback that responds without a transport error can still fail at
+	// the HTTP layer (5xx, or 429 without Retry-After) - the same failure
+	// modes DetectFailure already checks for the initial backend and for
+	// fallback transport errors above. Forwarding it straight to the client
+	// would be inconsistent with how transport errors are handled (they
+	// recurse to the next backend); chain to the next fallback instead.
+	if failureType := DetectFailure(resp, nil); failureType != FailureNone {
+		_ = resp.Body.Close()
+		return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
+	}
+	return resp, fallbackBackend, true
 }
 
 // isHealthEndpoint returns true if the path is a health check endpoint
