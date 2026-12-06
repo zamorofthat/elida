@@ -370,6 +370,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A HEAD request carries no body and gets none back: clients send it to
+	// check connectivity (Claude Code's HEAD /api/hello before every run).
+	// There is nothing to scan or record, so it is forwarded without a
+	// session; one per probe crowded the dashboard with empty sessions.
+	// Proxy authentication above still applies.
+	if r.Method == http.MethodHead {
+		p.forwardHead(w, r, backend)
+		return
+	}
+
 	// Get or create session.
 	// Identity precedence: configured session header -> Claude Code's
 	// X-Claude-Code-Session-Id (when safe) -> body-derived (OpenAI user
@@ -848,6 +858,24 @@ func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *rout
 	req.Host = backend.URL.Host
 
 	return req
+}
+
+// forwardHead forwards a HEAD request to the backend and relays its status
+// and headers, outside any session.
+func (p *Proxy) forwardHead(w http.ResponseWriter, r *http.Request, backend *router.Backend) {
+	resp, err := backend.Transport.RoundTrip(p.createBackendRequest(r, nil, backend).WithContext(r.Context()))
+	if err != nil {
+		slog.Warn("HEAD request to backend failed", "backend", backend.Name, "path", r.URL.Path, "error", err)
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	_ = resp.Body.Close()
+	for key, values := range resp.Header {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
 }
 
 // handleStandard handles non-streaming requests
