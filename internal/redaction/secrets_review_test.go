@@ -3,7 +3,6 @@ package redaction
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 // The policy engine matches against lowercased content, so the violation text
@@ -190,17 +189,41 @@ func TestEscapedTabEncryptedPrivateKeyIsRedacted(t *testing.T) {
 	}
 }
 
+// countingIndexByte is strings.IndexByte that adds the bytes each call scans
+// to *scanned: j+1 for a hit at j, the whole string for a miss.
+func countingIndexByte(scanned *int) func(string, byte) int {
+	return func(s string, c byte) int {
+		j := strings.IndexByte(s, c)
+		if j < 0 {
+			*scanned += len(s)
+		} else {
+			*scanned += j + 1
+		}
+		return j
+	}
+}
+
+// containsFoldScanned runs containsFold with the byte search counted and
+// returns the match and the bytes scanned. A linear search scans each byte of s
+// at most once per letter case, so at most 2*len(s); the quadratic one scanned
+// about len(s)^2/2. The count is asserted instead of wall-clock time, which the
+// race detector and coverage instrumentation stretch past any fixed bound.
+func containsFoldScanned(s, lit string) (found bool, scanned int) {
+	found = containsFoldWith(s, lit, countingIndexByte(&scanned))
+	return found, scanned
+}
+
 // The prefilter runs on every string redacted. When one letter case of the
 // literal's first byte never occurs, it must not rescan the rest of the string
 // at every step: 1 MB of "AAAA" took seconds.
 func TestContainsFoldIsLinearWhenOneCaseIsAbsent(t *testing.T) {
 	s := strings.Repeat("A", 128<<10)
-	start := time.Now()
-	if containsFold(s, "akia-not-here") {
+	found, scanned := containsFoldScanned(s, "akia-not-here")
+	if found {
 		t.Fatal("unexpected match")
 	}
-	if took := time.Since(start); took > 100*time.Millisecond {
-		t.Errorf("containsFold took %v on 128 KB, want it linear (a few ms)", took)
+	if limit := 4 * len(s); scanned > limit {
+		t.Errorf("containsFold scanned %d bytes of a %d-byte input, want linear (at most %d)", scanned, len(s), limit)
 	}
 	if !containsFold(strings.Repeat("A", 1000)+"akia", "akia") {
 		t.Error("a match after a long run of the other case was missed")
@@ -244,12 +267,12 @@ func TestContainsFoldIsLinearWhenBothCasesOccur(t *testing.T) {
 		{"dash run then CR", strings.Repeat("-", 128<<10) + "\r", "-----begin"},
 	}
 	for _, c := range cases {
-		start := time.Now()
-		if containsFold(c.s, c.lit) {
+		found, scanned := containsFoldScanned(c.s, c.lit)
+		if found {
 			t.Errorf("%s: unexpected match", c.name)
 		}
-		if took := time.Since(start); took > 100*time.Millisecond {
-			t.Errorf("%s: containsFold took %v on 128 KB, want it linear (a few ms)", c.name, took)
+		if limit := 4 * len(c.s); scanned > limit {
+			t.Errorf("%s: containsFold scanned %d bytes of a %d-byte input, want linear (at most %d)", c.name, scanned, len(c.s), limit)
 		}
 	}
 	// Matches are still found after a far-off other-case byte.
