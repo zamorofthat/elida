@@ -342,6 +342,17 @@ failed request.
 `fallback_order` are still eligible — they're simply tried last, in unspecified (map iteration)
 order. For predictable failover, list every backend you want considered, in priority order.
 
+### Fallbacks must speak the same API
+
+Failover only retries a request on a backend of the same API format as the one it was first sent
+to: `anthropic` with `anthropic`, `ollama` with `ollama`, and every other type (`openai`, `groq`,
+`mistral`, ...) with each other. ELIDA does not translate requests or responses between formats, so
+a backend of another format is skipped (logged as `failover skipped backend: different API
+format`) and never receives the request or the client's credential.
+
+The retry is addressed the way normal forwarding is: under the fallback's own base path, with the
+fallback's own `api_key` when one is set, otherwise with the client's credential.
+
 ### `backends.<name>.model` — failover-only model rewrite
 
 ```yaml

@@ -658,7 +658,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isStreaming {
 		statusCode, bytesOut = p.handleStreaming(w, backendReq, sess, backend)
 	} else {
-		statusCode, bytesOut = p.handleStandard(w, backendReq, sess, backend)
+		statusCode, bytesOut = p.handleStandard(w, backendReq, r, sess, backend)
 	}
 
 	// End telemetry span with metrics
@@ -816,35 +816,11 @@ func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *rout
 
 	// Copy headers (excluding ELIDA internal headers and compression)
 	for key, values := range r.Header {
-		// Strip ELIDA proxy auth header - don't leak to backend
-		if strings.EqualFold(key, "X-Elida-API-Key") {
-			continue
-		}
-		// Strip Accept-Encoding to get uncompressed responses
-		// (we don't decompress, so compressed data would be garbled)
-		if strings.EqualFold(key, "Accept-Encoding") {
-			continue
-		}
 		for _, value := range values {
 			req.Header.Add(key, value)
 		}
 	}
-
-	// Inject backend API key if configured (enables keyless clients)
-	if backend.APIKey != "" {
-		switch backend.Type {
-		case "anthropic":
-			req.Header.Set("x-api-key", backend.APIKey)
-		case "openai", "groq":
-			req.Header.Set("Authorization", "Bearer "+backend.APIKey)
-		default:
-			// For unknown types, try both common patterns
-			if req.Header.Get("x-api-key") == "" && req.Header.Get("Authorization") == "" {
-				req.Header.Set("Authorization", "Bearer "+backend.APIKey)
-			}
-		}
-		slog.Debug("injected backend API key", "backend", backend.Name, "type", backend.Type)
-	}
+	prepareBackendHeaders(req.Header, backend)
 
 	// Set host header
 	req.Host = backend.URL.Host
@@ -852,14 +828,43 @@ func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *rout
 	return req
 }
 
-// handleStandard handles non-streaming requests
-func (p *Proxy) handleStandard(w http.ResponseWriter, req *http.Request, sess *session.Session, backend *router.Backend) (int, int64) {
+// prepareBackendHeaders makes a header set copied from the client fit to send
+// to backend: it strips headers that belong to ELIDA or that it cannot
+// handle, and injects the backend's own API key when one is configured.
+func prepareBackendHeaders(h http.Header, backend *router.Backend) {
+	// Strip ELIDA proxy auth header - don't leak to backend
+	h.Del("X-Elida-API-Key")
+	// Strip Accept-Encoding to get uncompressed responses
+	// (we don't decompress, so compressed data would be garbled)
+	h.Del("Accept-Encoding")
+
+	// Inject backend API key if configured (enables keyless clients)
+	if backend.APIKey != "" {
+		switch backend.Type {
+		case "anthropic":
+			h.Set("x-api-key", backend.APIKey)
+		case "openai", "groq":
+			h.Set("Authorization", "Bearer "+backend.APIKey)
+		default:
+			// For unknown types, try both common patterns
+			if h.Get("x-api-key") == "" && h.Get("Authorization") == "" {
+				h.Set("Authorization", "Bearer "+backend.APIKey)
+			}
+		}
+		slog.Debug("injected backend API key", "backend", backend.Name, "type", backend.Type)
+	}
+}
+
+// handleStandard handles non-streaming requests. req is the request built for
+// backend; clientReq is the request as the client sent it, which failover
+// re-addresses to another backend.
+func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Request, sess *session.Session, backend *router.Backend) (int, int64) {
 	resp, err := backend.Transport.RoundTrip(req)
 
 	// Check for failover conditions
 	failureType := DetectFailure(resp, err)
 	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
-		statusCode, bytesOut, retried := p.attemptFailover(w, req, sess, backend, failureType)
+		statusCode, bytesOut, retried := p.attemptFailover(w, failoverRequest(req, clientReq), sess, backend, failureType)
 		if retried {
 			return statusCode, bytesOut
 		}
@@ -1610,13 +1615,41 @@ func (p *Proxy) ReverseProxy() *httputil.ReverseProxy {
 	}
 }
 
+// failoverRequest returns the request failover starts from: the client's own
+// URL and headers, so nothing the primary backend's request added (its base
+// path, its injected API key) carries over to a fallback, with the body of
+// backendReq, which can be re-read through GetBody after the failed attempt.
+func failoverRequest(backendReq, clientReq *http.Request) *http.Request {
+	out := backendReq.Clone(backendReq.Context())
+	u := *clientReq.URL
+	out.URL = &u
+	out.Header = clientReq.Header.Clone()
+	return out
+}
+
 // attemptFailover tries to failover to another backend after a failure
 // Returns (statusCode, bytesOut, retried) where retried indicates if failover was attempted
 func (p *Proxy) attemptFailover(w http.ResponseWriter, originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, failureType FailureType) (int, int64, bool) {
-	return p.attemptFailoverWithDepth(w, originalReq, sess, failedBackend, failureType, 0)
+	return p.attemptFailoverWithDepth(w, originalReq, sess, failedBackend, apiFormat(failedBackend.Type), failureType, 0)
 }
 
-func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, failureType FailureType, depth int) (int, int64, bool) {
+// apiFormat names the wire API a backend type speaks. Backends of different
+// formats cannot serve each other's requests: ELIDA does not translate paths,
+// bodies, credentials or responses between them.
+func apiFormat(backendType string) string {
+	switch backendType {
+	case "anthropic", "ollama":
+		return backendType
+	default:
+		return "openai"
+	}
+}
+
+// attemptFailoverWithDepth retries originalReq on the next fallback backend.
+// clientFormat is the API format of the backend the request was first sent
+// to, which is the format the client speaks; fallbacks of any other format
+// are skipped.
+func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, clientFormat string, failureType FailureType, depth int) (int, int64, bool) {
 	if depth >= maxFailoverRetries {
 		slog.Error("failover exhausted max retries",
 			"session_id", sess.ID,
@@ -1649,6 +1682,20 @@ func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *htt
 		return 0, 0, false
 	}
 
+	// Never send a request to a backend that speaks another API: the path,
+	// body and the client's own provider credential would all reach a
+	// provider that cannot use them.
+	if format := apiFormat(fallbackBackend.Type); format != clientFormat {
+		slog.Warn("failover skipped backend: different API format",
+			"session_id", sess.ID,
+			"backend", fallbackBackend.Name,
+			"backend_format", format,
+			"client_format", clientFormat,
+		)
+		sess.AddFailedBackend(fallbackBackend.Name)
+		return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
+	}
+
 	// Resolve which model to send to the target backend before doing
 	// anything else - never send a request the backend can't understand.
 	originalModel, err := originalModelFromRequest(originalReq)
@@ -1669,7 +1716,7 @@ func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *htt
 			"backend", fallbackBackend.Name,
 		)
 		sess.AddFailedBackend(fallbackBackend.Name)
-		return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, failureType, depth+1)
+		return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
 	}
 
 	// Get session state for rehydration
@@ -1690,10 +1737,11 @@ func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *htt
 		return 0, 0, false
 	}
 
-	// Update request URL for new backend
-	newReq.URL.Scheme = fallbackBackend.URL.Scheme
-	newReq.URL.Host = fallbackBackend.URL.Host
+	// Address the fallback the way normal forwarding does: under its base
+	// path, with its own API key and without ELIDA's own headers.
+	newReq.URL = router.ForwardURL(fallbackBackend.URL, originalReq.URL)
 	newReq.Host = fallbackBackend.URL.Host
+	prepareBackendHeaders(newReq.Header, fallbackBackend)
 
 	slog.Info("executing failover request",
 		"session_id", sess.ID,
@@ -1712,7 +1760,7 @@ func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *htt
 		failureType := DetectFailure(resp, err)
 		if failureType != FailureNone {
 			// Try next fallback
-			return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, failureType, depth+1)
+			return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
 		}
 		slog.Error("failover request failed",
 			"session_id", sess.ID,
@@ -1731,7 +1779,7 @@ func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *htt
 	// recurse to the next backend); chain to the next fallback instead.
 	if failureType := DetectFailure(resp, nil); failureType != FailureNone {
 		_ = resp.Body.Close()
-		return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, failureType, depth+1)
+		return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
