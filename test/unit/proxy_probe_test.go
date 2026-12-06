@@ -3,6 +3,7 @@ package unit
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,9 @@ func newProbeProxy(t *testing.T, authKey string) (http.Handler, *session.Manager
 		seen = append(seen, r.Method+" "+r.URL.Path)
 		w.Header().Set("X-Upstream", "yes")
 		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("upstream body"))
+		}
 	}))
 	t.Cleanup(backend.Close)
 	store := session.NewMemoryStore()
@@ -71,5 +75,42 @@ func TestHeadProbesStillRequireProxyAuth(t *testing.T) {
 	}
 	if len(*seen) != 0 {
 		t.Errorf("backend saw %v, want nothing", *seen)
+	}
+}
+
+// Clients list models before a run (OpenCode's LM Studio provider asks
+// GET /api/v1/models every time). A model listing carries no conversation,
+// so it is forwarded, body and all, without a session.
+func TestModelListRequestsAreForwardedWithoutASession(t *testing.T) {
+	h, manager, seen := newProbeProxy(t, "")
+	for _, path := range []string{"/api/v1/models", "/v1/models", "/v1/models/gpt-x"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK || w.Header().Get("X-Upstream") != "yes" || w.Body.String() != "upstream body" {
+			t.Errorf("GET %s: status %d, body %q; want the backend's reply", path, w.Code, w.Body.String())
+		}
+	}
+	if len(*seen) != 3 {
+		t.Errorf("backend saw %v, want three model requests", *seen)
+	}
+	if n := len(manager.ListAll()); n != 0 {
+		t.Errorf("%d sessions after model listings, want 0", n)
+	}
+}
+
+// Only listings are sessionless: other GETs, and POSTs to a models path,
+// still belong to a session.
+func TestOtherRequestsStillCreateSessions(t *testing.T) {
+	h, manager, _ := newProbeProxy(t, "")
+	for _, r := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/v1/files", nil),
+		httptest.NewRequest(http.MethodPost, "/v1/models", strings.NewReader(`{}`)),
+		httptest.NewRequest(http.MethodGet, "/v1/models/a/b", nil),
+	} {
+		r.Header.Set("X-Session-ID", "s-"+r.Method+strings.ReplaceAll(r.URL.Path, "/", "-"))
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	if n := len(manager.ListAll()); n != 3 {
+		t.Errorf("%d sessions, want 3", n)
 	}
 }
