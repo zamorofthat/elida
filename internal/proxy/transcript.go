@@ -45,7 +45,7 @@ func newestUserText(body []byte, trustedTagRegexs []*regexp.Regexp) string {
 // (Anthropic content blocks, OpenAI choices, Ollama message), a server-sent
 // event stream (Anthropic text_delta, OpenAI choices[].delta) or Ollama's
 // newline-delimited JSON stream. Tool calls and other non-text parts are left
-// out; an unrecognised body yields "".
+// out; an unrecognized body yields "".
 func assistantText(body string) string {
 	body = strings.TrimSpace(body)
 	if body == "" {
