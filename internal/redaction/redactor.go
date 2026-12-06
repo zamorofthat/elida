@@ -87,6 +87,13 @@ func hasDigit(s string) bool {
 // be lower case. It looks for the rarest-first byte with IndexByte, which is
 // vectorized, instead of running a regexp over the whole text.
 func containsFold(s, lit string) bool {
+	return containsFoldWith(s, lit, strings.IndexByte)
+}
+
+// containsFoldWith is containsFold with the byte search supplied, so tests can
+// count the bytes it scans: linearity is asserted on that count, not on the
+// clock, which the race detector and coverage instrumentation stretch.
+func containsFoldWith(s, lit string, indexByte func(string, byte) int) bool {
 	n := len(lit)
 	if n == 0 {
 		return true
@@ -107,14 +114,14 @@ func containsFold(s, lit string) bool {
 	nextLower, nextUpper := -1, -1
 	for i := 0; i+n <= len(s); i++ {
 		if nextLower < i {
-			if j := strings.IndexByte(s[i:], first); j < 0 {
+			if j := indexByte(s[i:], first); j < 0 {
 				nextLower = len(s)
 			} else {
 				nextLower = i + j
 			}
 		}
 		if nextUpper < i {
-			if j := strings.IndexByte(s[i:], upper); j < 0 {
+			if j := indexByte(s[i:], upper); j < 0 {
 				nextUpper = len(s)
 			} else {
 				nextUpper = i + j
