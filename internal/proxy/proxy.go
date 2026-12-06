@@ -806,9 +806,7 @@ func (p *Proxy) isStreamingRequest(r *http.Request, body []byte) bool {
 
 // createBackendRequest creates a new request to the backend
 func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *router.Backend) *http.Request {
-	targetURL := *backend.URL
-	targetURL.Path = r.URL.Path
-	targetURL.RawQuery = r.URL.RawQuery
+	targetURL := router.ForwardURL(backend.URL, r.URL)
 
 	req, _ := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(body))
 
