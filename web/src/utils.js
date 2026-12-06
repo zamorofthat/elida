@@ -35,8 +35,18 @@ export function formatDurationStr(str) {
   return str
 }
 
+// ID_TAIL is how much of a long ID's end truncateId keeps. IDs from one
+// client often share a long prefix (OpenCode's ses_db63...), so the end is
+// what tells two sessions apart.
+const ID_TAIL = 7
+
+// truncateId shortens a long ID to its first `length` characters and its last
+// ID_TAIL, joined by an ellipsis. An ID only a few characters longer than
+// that is shown whole.
 export function truncateId(id, length = 8) {
-  return id ? id.substring(0, length) + '...' : '-'
+  if (!id) return '-'
+  if (id.length <= length + ID_TAIL + 3) return id
+  return id.slice(0, length) + '…' + id.slice(-ID_TAIL)
 }
 
 // The label shown for a session's User-Agent: its first product token, capped.

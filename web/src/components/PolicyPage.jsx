@@ -201,7 +201,7 @@ export function PolicyPage() {
                 <span class="policy-violation-time">
                   {v.timestamp ? new Date(v.timestamp).toLocaleTimeString() : ''}
                 </span>
-                <span class="mono policy-violation-session">{truncateId(v.session_id)}</span>
+                <span class="mono policy-violation-session" title={v.session_id}>{truncateId(v.session_id)}</span>
                 <SeverityBadge severity={v.severity} />
                 <span class="policy-violation-rule">{v.rule_name}</span>
                 {v.matched_text && (
