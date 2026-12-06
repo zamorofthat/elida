@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main, master, "features/**"]
+    branches: [main, master, staging, "features/**"]
     tags: ["v*"]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, staging]
   workflow_call:
 
 # Restrict permissions to read-only by default (supply chain security)
@@ -550,8 +550,9 @@ jobs:
     # the parity gate. The image builds its own copy, which the Dockerfile
     # checks against the same pins.
     needs: [lint, security, test, sbom, model]
-    # Only run on main branch or tags (release Docker builds are in release.yml)
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    # Only run on main, staging or tags: main and staging publish a moving branch tag
+    # (plus the short sha); release Docker builds are in release.yml.
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' || startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
       packages: write
