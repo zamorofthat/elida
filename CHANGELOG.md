@@ -8,32 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- With `proxy.auth` enabled, a WebSocket upgrade was handed to the WebSocket
-  handler before the auth check ran, so a caller with no key, or a wrong one,
-  could open a WebSocket to the proxy. The auth check now runs first, so an
-  upgrade needs a valid key (or a trusted-network peer) like any other request.
-  With auth off nothing changes.
-
-### Added
-- The dashboard shows each session's recorded `User-Agent` in the session row
-  (its first product token, with the full value on hover) and in the session
-  detail header. A session whose `User-Agent` differed between requests is
-  marked "changed". The value is self-asserted by the caller, so it is a label
-  and not an identity. The API already returned it as `metadata.user_agent`.
-
-### Fixed
-- The Deploy Docs workflow failed on every run: `mkdocs build --strict` turned
-  a broken relative link in `docs/configuration.md` (`../.env.example`, a file
-  outside the docs tree) into an error. The link now points at the file on
-  GitHub, and the strict build passes.
-- The Release workflow never started on a tag (`startup_failure`), so no tag
-  has produced release binaries, a Docker Hub image or SLSA provenance. Its CI
-  job calls the reusable `ci.yml`, whose jobs need `security-events`,
-  `packages` and `id-token` write access, but the workflow grants no
-  permissions at the top and the CI job added none, and a called workflow
-  cannot use more than its caller grants. The CI job now grants exactly what
-  `ci.yml` declares. The GitHub release and its notes were unaffected, because
-  semantic-release publishes them from a separate workflow.
+- `GET /control/flagged` and `GET /control/flagged/{id}` served a flagged
+  session's captured request and response bodies, and its violations' match and
+  source text, as captured. Redaction ran only when the record was saved to
+  history, so a credential in a request was readable through the control API
+  (and the dashboard's flagged view) until the session ended. The same redactor
+  now runs on what these endpoints serve. The engine's stored capture is not
+  changed, and with redaction disabled nothing changes.
 - The dashboard's session rows showed a session's risk score as the raw float,
   for example `9.999997301660365` for a session at 10. The row now shows a whole
   number, as the session detail does, and picks its colour from the rounded

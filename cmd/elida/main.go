@@ -1426,6 +1426,12 @@ func (a *app) initControlAPI() {
 	if a.cfg.Control.Auth.Enabled {
 		controlOpts = append(controlOpts, control.WithAuth(a.cfg.Control.Auth.APIKey))
 	}
+	// The same redactor that scrubs stored records scrubs flagged content
+	// served live. Checked here so a nil *PatternRedactor never becomes a
+	// non-nil interface.
+	if a.redactor != nil {
+		controlOpts = append(controlOpts, control.WithRedactor(a.redactor))
+	}
 	// Deprecated compatibility shim, deliberately an environment variable and
 	// not a config key: it is temporary, it changes nothing at runtime, and it
 	// should not grow a home in the settings API. It restores the detector
