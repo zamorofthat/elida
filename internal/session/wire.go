@@ -187,6 +187,13 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 		sess.ToolCallHistory = make([]ToolCallRecord, len(hist))
 		for i, r := range hist {
 			sess.ToolCallHistory[i] = ToolCallRecord{Timestamp: r.Timestamp, ToolName: r.ToolName, ToolType: r.ToolType, RequestID: r.RequestID}
+			// Calls still in the history stay counted after a store round trip.
+			if r.RequestID != "" {
+				if sess.seenToolCallIDs == nil {
+					sess.seenToolCallIDs = make(map[string]struct{})
+				}
+				sess.seenToolCallIDs[r.RequestID] = struct{}{}
+			}
 		}
 	}
 	return sess

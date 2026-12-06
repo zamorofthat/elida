@@ -610,10 +610,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Record the request's tool calls (tools being defined or tool results
-	// being sent), parsed once above.
+	// Record the calls the request carries, parsed once above. Tools the
+	// request only offers the model are not calls; calls re-sent in the
+	// conversation are counted once by ID in RecordToolCallOnce.
 	for _, tc := range toolCalls {
-		sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+		if tc.Definition {
+			continue
+		}
+		sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 	}
 
 	// Capture request body for capture-all mode (policy-independent)
@@ -624,6 +628,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Path:        r.URL.Path,
 			RequestBody: string(requestBody),
 		})
+		p.recordUserTurn(sess, requestBody, backend.Name)
 	}
 
 	// Determine if this is a streaming request
@@ -806,9 +811,7 @@ func (p *Proxy) isStreamingRequest(r *http.Request, body []byte) bool {
 
 // createBackendRequest creates a new request to the backend
 func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *router.Backend) *http.Request {
-	targetURL := *backend.URL
-	targetURL.Path = r.URL.Path
-	targetURL.RawQuery = r.URL.RawQuery
+	targetURL := router.ForwardURL(backend.URL, r.URL)
 
 	req, _ := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(body))
 
@@ -944,7 +947,7 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req *http.Request, sess *s
 	// Extract tool calls from response (when model decides to call tools)
 	if toolCalls := ExtractToolCallsFromResponse(responseBody); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 		}
 		// Evaluate tool calls against tool call policy rules
 		if p.policy != nil {
@@ -964,6 +967,7 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req *http.Request, sess *s
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, string(responseBody), resp.StatusCode)
+		p.recordAssistantTurn(sess, string(responseBody), backend.Name)
 	}
 
 	// Log response (truncated for large responses)
@@ -1087,7 +1091,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	if p.policy != nil && len(responseBody) > 0 {
 		if toolCalls := ExtractToolCallsFromResponse([]byte(responseBody)); len(toolCalls) > 0 {
 			for _, tc := range toolCalls {
-				sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+				sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 			}
 			policyToolCalls := proxyToolCallsToPolicyToolCalls(toolCalls)
 			if result := p.policy.EvaluateToolCalls(sess.ID, policyToolCalls); result != nil {
@@ -1108,6 +1112,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseBody, resp.StatusCode)
+		p.recordAssistantTurn(sess, responseBody, backend.Name)
 	}
 
 	// Copy response headers and send buffered content
@@ -1162,6 +1167,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 
 	var totalBytes int64
 	var chunks []string // For logging and capture
+	reply := p.newReplyCollector()
 	buf := make([]byte, streamReadBufSize)
 
 	for {
@@ -1210,6 +1216,8 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 				}
 				// Just flagged - continue streaming, will capture at end
 			}
+
+			reply.Write(chunk)
 
 			// Store chunk for logging (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1270,6 +1278,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, reconstructed, resp.StatusCode)
+		p.recordStreamedAssistantTurn(sess, reply, reconstructed, backend.Name)
 	}
 
 	// Capture response for flagged sessions
@@ -1309,6 +1318,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 
 	// Buffer for collecting chunks for logging and async scanning
 	var chunks []string
+	reply := p.newReplyCollector()
 	var totalBytes int64
 
 	// Read and forward chunks
@@ -1322,7 +1332,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 			abortContent := joinChunks(chunks)
 			if toolCalls := ExtractToolCallsFromResponse([]byte(abortContent)); len(toolCalls) > 0 {
 				for _, tc := range toolCalls {
-					sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+					sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 				}
 			}
 			abortSnap := sess.Snapshot()
@@ -1335,6 +1345,8 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 		if n > 0 {
 			totalBytes += int64(n)
 			chunk := buf[:n]
+
+			reply.Write(chunk)
 
 			// Store chunk for logging and async scanning (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1383,13 +1395,14 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseContent, resp.StatusCode)
+		p.recordStreamedAssistantTurn(sess, reply, responseContent, backend.Name)
 	}
 
 	// Record tool calls on the live session before launching the async goroutine
 	// to avoid mutating session state from a detached goroutine
 	if toolCalls := ExtractToolCallsFromResponse([]byte(responseContent)); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 		}
 	}
 

@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
 import { apiFetch } from '../apiFetch'
-import { formatBytes, formatDuration, truncateId } from '../utils'
+import { fetchFlaggedSessions } from '../flaggedSessions'
+import { formatBytes, formatDuration, truncateId, hourlySeries } from '../utils'
 import { killSessionRequest } from '../killSession'
 import { StateBadge } from './shared/Badge'
 import { KillControl } from './KillControl'
@@ -10,8 +11,9 @@ import { SessionDetailModal } from './SessionDetailModal'
 // Simple SVG line chart — requests over time
 // ---------------------------------------------------------------------------
 
-function RequestsChart({ points }) {
-  if (!points || points.length < 2) {
+export function RequestsChart({ points: raw, now }) {
+  const points = hourlySeries(raw, now)
+  if (points.every(p => p.request_count === 0)) {
     return <div class="chart-empty">No data for the last 24 hours</div>
   }
 
@@ -133,7 +135,7 @@ function KPICard({ label, value, sub, className, sparkline, sparkColor }) {
 
 export function DashboardPage() {
   const [stats, setStats] = useState({})
-  const [flaggedStats, setFlaggedStats] = useState({})
+  const [flagged, setFlagged] = useState([])
   const [timeseries, setTimeseries] = useState([])
   const [sessions, setSessions] = useState([])
   const [detailSession, setDetailSession] = useState(null)
@@ -148,9 +150,9 @@ export function DashboardPage() {
 
   const fetchAll = async () => {
     try {
-      const [statsRes, flaggedRes, tsRes, sessRes] = await Promise.all([
+      const [statsRes, flaggedList, tsRes, sessRes] = await Promise.all([
         apiFetch('/control/stats'),
-        apiFetch('/control/flagged/stats'),
+        fetchFlaggedSessions().catch(() => null),
         apiFetch('/control/history/timeseries?interval=hour'),
         apiFetch('/control/sessions'),
       ])
@@ -161,10 +163,9 @@ export function DashboardPage() {
         pushSparkline('active', data.active || 0)
         pushSparkline('requests', data.total_requests || 0)
       }
-      if (flaggedRes.ok) {
-        const data = await flaggedRes.json()
-        setFlaggedStats(data)
-        pushSparkline('flagged', data.total_flagged || 0)
+      if (flaggedList) {
+        setFlagged(flaggedList)
+        pushSparkline('flagged', flaggedList.length)
       }
       if (tsRes.ok) {
         const data = await tsRes.json()
@@ -216,7 +217,9 @@ export function DashboardPage() {
   const backendRows = Object.entries(backendMap).sort((a, b) => b[1].requests - a[1].requests)
 
   const totalRequests = stats.total_requests || 0
-  const flaggedKilled = (flaggedStats.total_flagged || 0) + (stats.killed || 0)
+  // The same flags the Flagged page lists, ended sessions included.
+  const flaggedKilled = flagged.length + (stats.killed || 0)
+  const anyCritical = flagged.some(f => f.max_severity === 'critical')
 
   return (
     <div class="dashboard-page">
@@ -239,8 +242,8 @@ export function DashboardPage() {
         <KPICard
           label="Flagged / Killed"
           value={flaggedKilled}
-          sub={`${flaggedStats.total_flagged || 0} flagged \u00B7 ${stats.killed || 0} killed`}
-          className={flaggedStats.critical > 0 ? 'kpi-danger' : ''}
+          sub={`${flagged.length} flagged \u00B7 ${stats.killed || 0} killed`}
+          className={anyCritical ? 'kpi-danger' : ''}
           sparkline={sparklines.current.flagged}
           sparkColor="#ef4444"
         />
