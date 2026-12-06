@@ -1729,8 +1729,22 @@ func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Se
 	}
 	ctx := originalReq.Context()
 
-	// Get next available backend
-	fallbackInfo, err := p.failover.HandleFailover(ctx, sess, failedBackend.Name, failureType)
+	// Read the model up front: which backends can take over depends on it.
+	originalModel, err := originalModelFromRequest(originalReq)
+	if err != nil {
+		slog.Error("failed to read original request for failover model resolution",
+			"session_id", sess.ID,
+			"error", err,
+		)
+		return nil, nil, false
+	}
+
+	// Get next available backend that can serve this request. Backends that
+	// cannot are passed over here, before selection, so they are neither
+	// contacted nor counted as failed attempts.
+	fallbackInfo, err := p.failover.HandleFailoverAmong(ctx, sess, failedBackend.Name, failureType, func(candidate *Backend) bool {
+		return p.canFailOverTo(sess, candidate.Name, clientFormat, originalModel)
+	})
 	if err != nil {
 		slog.Warn("failover failed",
 			"session_id", sess.ID,
@@ -1750,41 +1764,16 @@ func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Se
 		return nil, nil, false
 	}
 
-	// Never send a request to a backend that speaks another API: the path,
-	// body and the client's own provider credential would all reach a
-	// provider that cannot use them.
-	if format := apiFormat(fallbackBackend.Type); format != clientFormat {
-		slog.Warn("failover skipped backend: different API format",
-			"session_id", sess.ID,
-			"backend", fallbackBackend.Name,
-			"backend_format", format,
-			"client_format", clientFormat,
-		)
-		sess.AddFailedBackend(fallbackBackend.Name)
-		return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
-	}
-
-	// Resolve which model to send to the target backend before doing
-	// anything else - never send a request the backend can't understand.
-	originalModel, err := originalModelFromRequest(originalReq)
-	if err != nil {
-		slog.Error("failed to read original request for failover model resolution",
-			"session_id", sess.ID,
-			"target_backend", fallbackBackend.Name,
-			"error", err,
-		)
-		return nil, nil, false
-	}
-
+	// Resolve which model to send to the target backend - never send a
+	// request the backend can't understand.
 	newModel, ok := ResolveFailoverModel(originalModel, fallbackBackend)
 	if !ok {
-		slog.Error("failover skipped backend: no compatible model",
+		slog.Error("failover backend has no compatible model",
 			"session_id", sess.ID,
 			"original_model", originalModel,
 			"backend", fallbackBackend.Name,
 		)
-		sess.AddFailedBackend(fallbackBackend.Name)
-		return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
+		return nil, nil, false
 	}
 
 	// Get session state for rehydration
@@ -1849,6 +1838,36 @@ func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Se
 		return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
 	}
 	return resp, fallbackBackend, true
+}
+
+// canFailOverTo reports whether the named backend can serve a request that
+// arrived in clientFormat for originalModel. A request is never sent to a
+// backend that speaks another API (the path, body and the client's own
+// provider credential would all reach a provider that cannot use them) or
+// that has no model compatible with the one requested.
+func (p *Proxy) canFailOverTo(sess *session.Session, name, clientFormat, originalModel string) bool {
+	backend, ok := p.router.GetBackend(name)
+	if !ok {
+		return false
+	}
+	if format := apiFormat(backend.Type); format != clientFormat {
+		slog.Warn("failover skipped backend: different API format",
+			"session_id", sess.ID,
+			"backend", name,
+			"backend_format", format,
+			"client_format", clientFormat,
+		)
+		return false
+	}
+	if _, ok := ResolveFailoverModel(originalModel, backend); !ok {
+		slog.Warn("failover skipped backend: no compatible model",
+			"session_id", sess.ID,
+			"original_model", originalModel,
+			"backend", name,
+		)
+		return false
+	}
+	return true
 }
 
 // isHealthEndpoint returns true if the path is a health check endpoint

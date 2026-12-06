@@ -107,7 +107,7 @@ func TestFailoverSkipsBackendsOfAnotherType(t *testing.T) {
 	p := newFailoverProxy(t, []failoverBackend{
 		{name: "primary", srv: primary, cfg: config.BackendConfig{URL: primary.URL, Type: "anthropic", Default: true, Models: []string{"claude-*"}}},
 		{name: "openai", srv: openai, cfg: config.BackendConfig{URL: openai.URL, Type: "openai", Model: "gpt-x"}},
-		{name: "backup", srv: backup, cfg: config.BackendConfig{URL: backup.URL, Type: "anthropic", Models: []string{"claude-*"}}},
+		{name: "backup", srv: backup, cfg: config.BackendConfig{URL: backup.URL, Type: "anthropic", Model: "claude-backup"}},
 	})
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages",
@@ -253,5 +253,42 @@ func TestFailoverDoesNotSendThePrimarysAPIKeyToTheFallback(t *testing.T) {
 	}
 	if auth := got[0].header.Get("Authorization"); auth != "Bearer client-key" {
 		t.Errorf("fallback Authorization = %q, want the client's %q", auth, "Bearer client-key")
+	}
+}
+
+// Backends that are skipped were never tried, so they must not use up the
+// retry budget: a compatible backup listed after several incompatible
+// backends is still reached.
+func TestSkippedBackendsDoNotUseUpTheRetryBudget(t *testing.T) {
+	primary, _ := recordingBackend(t, http.StatusInternalServerError, `{}`)
+	backup, backupSeen := recordingBackend(t, http.StatusOK, `{"type":"message","content":[]}`)
+
+	backends := []failoverBackend{
+		{name: "primary", srv: primary, cfg: config.BackendConfig{URL: primary.URL, Type: "anthropic", Default: true, Models: []string{"claude-*"}}},
+	}
+	var otherSeen []func() []seenRequest
+	for _, name := range []string{"openai-1", "openai-2", "openai-3", "openai-4"} {
+		srv, seen := recordingBackend(t, http.StatusOK, `{"choices":[]}`)
+		otherSeen = append(otherSeen, seen)
+		backends = append(backends, failoverBackend{name: name, srv: srv, cfg: config.BackendConfig{URL: srv.URL, Type: "openai", Model: "gpt-x"}})
+	}
+	backends = append(backends, failoverBackend{name: "backup", srv: backup, cfg: config.BackendConfig{URL: backup.URL, Type: "anthropic", Model: "claude-backup"}})
+	p := newFailoverProxy(t, backends)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-test","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, req)
+
+	for i, seen := range otherSeen {
+		if n := len(seen()); n != 0 {
+			t.Errorf("openai-%d received %d request(s); want none", i+1, n)
+		}
+	}
+	if n := len(backupSeen()); n != 1 {
+		t.Fatalf("anthropic backup received %d requests, want 1 (status=%d body=%s)", n, w.Code, w.Body.String())
+	}
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", w.Code)
 	}
 }
