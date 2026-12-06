@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"elida/internal/instruction"
@@ -1041,6 +1042,10 @@ func (s *SQLiteStore) GetTimeSeries(since time.Time, interval string) ([]TimeSer
 	// and unify the T/space date separator — so strftime() can bucket every format,
 	// with no data migration required. See .kerno/FINDINGS.md (F-4).
 	//
+	// The bucket string is a wall-clock time in the zone the rows were written
+	// in, not UTC. Each bucket's zone is read back from one of its rows' stored
+	// timestamps, so the returned Timestamp is the bucket's actual instant.
+	//
 	// The SQL below is a single static statement: the bucket granularity is
 	// supplied as strftime()'s format via a bind parameter, so no part of the
 	// query is assembled from Go values.
@@ -1050,7 +1055,8 @@ func (s *SQLiteStore) GetTimeSeries(since time.Time, interval string) ([]TimeSer
 			COUNT(*) as session_count,
 			COALESCE(SUM(request_count), 0) as request_count,
 			COALESCE(SUM(bytes_in), 0) as bytes_in,
-			COALESCE(SUM(bytes_out), 0) as bytes_out
+			COALESCE(SUM(bytes_out), 0) as bytes_out,
+			MIN(start_time) as sample_start
 		FROM sessions
 		WHERE replace(substr(start_time, 1, 19), 'T', ' ') >= ?
 		GROUP BY bucket
@@ -1080,18 +1086,36 @@ func (s *SQLiteStore) GetTimeSeries(since time.Time, interval string) ([]TimeSer
 	var points []TimeSeriesPoint
 	for rows.Next() {
 		var point TimeSeriesPoint
-		var bucket string
-		if err := rows.Scan(&bucket, &point.SessionCount, &point.RequestCount, &point.BytesIn, &point.BytesOut); err != nil {
+		var bucket, sample string
+		if err := rows.Scan(&bucket, &point.SessionCount, &point.RequestCount, &point.BytesIn, &point.BytesOut, &sample); err != nil {
 			return nil, err
 		}
-		point.Timestamp, _ = time.Parse("2006-01-02 15:04:05", bucket)
+		loc := storedTimeLocation(sample)
+		point.Timestamp, _ = time.ParseInLocation("2006-01-02 15:04:05", bucket, loc)
 		if point.Timestamp.IsZero() {
-			point.Timestamp, _ = time.Parse("2006-01-02", bucket)
+			point.Timestamp, _ = time.ParseInLocation("2006-01-02", bucket, loc)
 		}
 		points = append(points, point)
 	}
 
 	return points, nil
+}
+
+// storedTimeLocation returns the zone of a start_time as stored: RFC3339 from
+// the current driver ("2026-12-06T00:22:42.26-05:00") or Go's Time.String()
+// from legacy rows ("2026-12-06 00:22:42.26 -0500 EST m=+1.0"). Anything it
+// cannot parse falls back to the server's local zone, which is the zone rows
+// are written in.
+func storedTimeLocation(stored string) *time.Location {
+	if i := strings.Index(stored, " m="); i >= 0 {
+		stored = stored[:i]
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999 -0700 MST", "2006-01-02 15:04:05.999999999-07:00"} {
+		if t, err := time.Parse(layout, stored); err == nil {
+			return t.Location()
+		}
+	}
+	return time.Local
 }
 
 // DB returns the underlying database handle for shared use by subsystems.
