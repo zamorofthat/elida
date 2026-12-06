@@ -624,6 +624,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Path:        r.URL.Path,
 			RequestBody: string(requestBody),
 		})
+		p.recordUserTurn(sess, requestBody, backend.Name)
 	}
 
 	// Determine if this is a streaming request
@@ -964,6 +965,7 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req *http.Request, sess *s
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, string(responseBody), resp.StatusCode)
+		p.recordAssistantTurn(sess, string(responseBody), backend.Name)
 	}
 
 	// Log response (truncated for large responses)
@@ -1108,6 +1110,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseBody, resp.StatusCode)
+		p.recordAssistantTurn(sess, responseBody, backend.Name)
 	}
 
 	// Copy response headers and send buffered content
@@ -1162,6 +1165,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 
 	var totalBytes int64
 	var chunks []string // For logging and capture
+	reply := p.newReplyCollector()
 	buf := make([]byte, streamReadBufSize)
 
 	for {
@@ -1210,6 +1214,8 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 				}
 				// Just flagged - continue streaming, will capture at end
 			}
+
+			reply.Write(chunk)
 
 			// Store chunk for logging (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1270,6 +1276,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, reconstructed, resp.StatusCode)
+		p.recordStreamedAssistantTurn(sess, reply, reconstructed, backend.Name)
 	}
 
 	// Capture response for flagged sessions
@@ -1309,6 +1316,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 
 	// Buffer for collecting chunks for logging and async scanning
 	var chunks []string
+	reply := p.newReplyCollector()
 	var totalBytes int64
 
 	// Read and forward chunks
@@ -1335,6 +1343,8 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 		if n > 0 {
 			totalBytes += int64(n)
 			chunk := buf[:n]
+
+			reply.Write(chunk)
 
 			// Store chunk for logging and async scanning (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1383,6 +1393,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseContent, resp.StatusCode)
+		p.recordStreamedAssistantTurn(sess, reply, responseContent, backend.Name)
 	}
 
 	// Record tool calls on the live session before launching the async goroutine
