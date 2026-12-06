@@ -1130,3 +1130,25 @@ func TestSQLiteStore_ListSessionsFlaggedOnly(t *testing.T) {
 		t.Errorf("CountSessions = %d, %v; want 2", n, err)
 	}
 }
+
+// A bucket is an instant, not a wall-clock label. Sessions stored at 00:22 in a
+// UTC-5 zone happened at 05:22 UTC, so their hourly bucket is 05:00 UTC. The
+// bucket used to come back as 00:00 UTC, five hours early, and a dashboard in
+// any zone but UTC drew the hour in the wrong place.
+func TestSQLiteStore_GetTimeSeriesBucketsAreInstants(t *testing.T) {
+	est := time.FixedZone("EST", -5*3600)
+	start := time.Date(2026, 12, 6, 0, 22, 0, 0, est)
+	store := newTimeSeriesStore(t, start, start.Add(10*time.Minute))
+
+	points, err := store.GetTimeSeries(start.Add(-time.Hour), "hour")
+	if err != nil {
+		t.Fatalf("GetTimeSeries: %v", err)
+	}
+	if len(points) != 1 {
+		t.Fatalf("got %d buckets, want 1: %+v", len(points), points)
+	}
+	want := time.Date(2026, 12, 6, 5, 0, 0, 0, time.UTC)
+	if !points[0].Timestamp.Equal(want) {
+		t.Errorf("bucket = %s, want the instant %s", points[0].Timestamp.UTC().Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+}

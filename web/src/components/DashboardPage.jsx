@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
 import { apiFetch } from '../apiFetch'
 import { fetchFlaggedSessions } from '../flaggedSessions'
-import { formatBytes, formatDuration, truncateId } from '../utils'
+import { formatBytes, formatDuration, truncateId, hourlySeries } from '../utils'
 import { killSessionRequest } from '../killSession'
 import { StateBadge } from './shared/Badge'
 import { KillControl } from './KillControl'
@@ -11,8 +11,9 @@ import { SessionDetailModal } from './SessionDetailModal'
 // Simple SVG line chart — requests over time
 // ---------------------------------------------------------------------------
 
-function RequestsChart({ points }) {
-  if (!points || points.length < 2) {
+export function RequestsChart({ points: raw, now }) {
+  const points = hourlySeries(raw, now)
+  if (points.every(p => p.request_count === 0)) {
     return <div class="chart-empty">No data for the last 24 hours</div>
   }
 

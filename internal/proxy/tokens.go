@@ -18,6 +18,10 @@ type ToolCallInfo struct {
 	Type      string `json:"type"` // "function", "code_interpreter", etc.
 	ID        string `json:"id"`
 	Arguments string `json:"arguments"` // JSON-encoded arguments string
+	// Definition marks a tool the request offers the model, not a call the
+	// model made. Definitions are reported for visibility but never recorded
+	// as calls.
+	Definition bool `json:"definition,omitempty"`
 }
 
 // ExtractTokenUsage extracts token usage from an LLM API response body.
@@ -131,8 +135,9 @@ func ExtractToolCalls(body []byte) []ToolCallInfo {
 		for _, tool := range openaiToolsDef.Tools {
 			if tool.Function.Name != "" {
 				result = append(result, ToolCallInfo{
-					Name: tool.Function.Name,
-					Type: tool.Type,
+					Name:       tool.Function.Name,
+					Type:       tool.Type,
+					Definition: true,
 				})
 			}
 		}

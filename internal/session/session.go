@@ -103,6 +103,10 @@ type Session struct {
 	// Tool call history (who called what)
 	ToolCallHistory []ToolCallRecord `json:"tool_call_history,omitempty"`
 
+	// seenToolCallIDs holds the call IDs RecordToolCallOnce has counted.
+	// Bounded by maxSeenToolCallIDs.
+	seenToolCallIDs map[string]struct{}
+
 	// Shadow-mode semantic decisions, newest first, capped at
 	// MaxSemanticShadow. Never contributes to risk.
 	SemanticShadow []SemanticShadow `json:"semantic_shadow,omitempty"`
@@ -319,11 +323,42 @@ func (s *Session) GetTokens() (in, out int64) {
 	return s.TokensIn, s.TokensOut
 }
 
-// RecordToolCall records a tool/function call
-func (s *Session) RecordToolCall(toolName, toolType, requestID, argsJSON string) {
+// maxSeenToolCallIDs bounds the per-session set of counted call IDs. Past it
+// the set starts over, so a call re-sent after that many newer ones could be
+// counted twice; a session that long has far outlived the counts' precision.
+const maxSeenToolCallIDs = 4096
+
+// RecordToolCallOnce records a call the proxy saw on the wire, identified by
+// the provider's call ID (tool_use id, tool_calls id). Every request re-sends
+// the conversation, so the same call arrives in the response that makes it
+// and again in each later request: a call whose ID was already recorded is
+// skipped, and false is returned. A call without an ID cannot be matched and
+// is always recorded.
+func (s *Session) RecordToolCallOnce(toolName, toolType, callID, argsJSON string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if callID != "" {
+		if _, seen := s.seenToolCallIDs[callID]; seen {
+			return false
+		}
+		if s.seenToolCallIDs == nil || len(s.seenToolCallIDs) >= maxSeenToolCallIDs {
+			s.seenToolCallIDs = make(map[string]struct{})
+		}
+		s.seenToolCallIDs[callID] = struct{}{}
+	}
+	s.recordToolCallLocked(toolName, toolType, callID, argsJSON)
+	return true
+}
+
+// RecordToolCall records a tool/function call unconditionally.
+func (s *Session) RecordToolCall(toolName, toolType, requestID, argsJSON string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recordToolCallLocked(toolName, toolType, requestID, argsJSON)
+}
+
+func (s *Session) recordToolCallLocked(toolName, toolType, requestID, argsJSON string) {
 	s.ToolCalls++
 
 	if s.ToolCallCounts == nil {
