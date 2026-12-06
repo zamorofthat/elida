@@ -33,6 +33,25 @@ export function correlationSummary(flaggedStats) {
   }
 }
 
+const SEVERITY_RANK = { info: 1, warning: 2, critical: 3 }
+
+function maxSeverity(violations) {
+  return (violations || []).reduce(
+    (max, v) => ((SEVERITY_RANK[v.severity] || 0) > (SEVERITY_RANK[max] || 0) ? v.severity : max), '')
+}
+
+// mergeFlagged combines the engine's live flagged sessions with flagged
+// sessions from the last 24 hours of history. The engine forgets a flagged
+// session when it ends, so without history every flag left this page five
+// idle minutes after its session. A session in both is shown once, live.
+export function mergeFlagged(live, history) {
+  const seen = new Set(live.map(f => f.session_id))
+  const ended = (history || [])
+    .filter(s => !seen.has(s.id) && (s.violations || []).length > 0)
+    .map(s => ({ session_id: s.id, violations: s.violations, max_severity: maxSeverity(s.violations), ended: true }))
+  return [...live, ...ended]
+}
+
 export function PolicyPage() {
   const [config, setConfig] = useState(null)
   const [flaggedStats, setFlaggedStats] = useState({})
@@ -41,17 +60,21 @@ export function PolicyPage() {
 
   const fetchAll = async () => {
     try {
-      const [cfgRes, statsRes, flaggedRes] = await Promise.all([
+      const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString()
+      const [cfgRes, statsRes, flaggedRes, historyRes] = await Promise.all([
         apiFetch('/control/policy'),
         apiFetch('/control/flagged/stats'),
         apiFetch('/control/flagged'),
+        // History may be disabled (503); the live list still renders.
+        apiFetch('/control/history?flagged=true&limit=100&since=' + encodeURIComponent(since)).catch(() => null),
       ])
 
       if (cfgRes.ok) setConfig(await cfgRes.json())
       if (statsRes.ok) setFlaggedStats(await statsRes.json())
       if (flaggedRes.ok) {
         const data = await flaggedRes.json()
-        setFlagged(data.flagged || [])
+        const history = historyRes && historyRes.ok ? ((await historyRes.json()).sessions || []) : []
+        setFlagged(mergeFlagged(data.flagged || [], history))
       }
     } catch (err) {
       console.error('Policy fetch error:', err)
@@ -82,6 +105,9 @@ export function PolicyPage() {
     violationCounts[v.rule_name] = (violationCounts[v.rule_name] || 0) + 1
   })
 
+  // Live and ended flagged sessions (last 24 hours), as listed below.
+  const criticalCount = flagged.filter(f => f.max_severity === 'critical').length
+
   const rules = config?.rules || []
   const mode = config?.mode || 'unknown'
   const riskLadder = config?.risk_ladder || {}
@@ -110,9 +136,9 @@ export function PolicyPage() {
         <div class="policy-preset-card">
           <div class="policy-preset-label">Flagged Sessions</div>
           <div class="policy-preset-value">
-            {flaggedStats.total_flagged || 0}
-            {(flaggedStats.critical || 0) > 0 && (
-              <span class="policy-critical-count"> ({flaggedStats.critical} critical)</span>
+            {flagged.length}
+            {criticalCount > 0 && (
+              <span class="policy-critical-count"> ({criticalCount} critical)</span>
             )}
           </div>
         </div>

@@ -809,7 +809,14 @@ type ListSessionsOptions struct {
 	Backend string // Filter by backend
 	Since   *time.Time
 	Until   *time.Time
+	// Flagged keeps only sessions that recorded at least one violation. A
+	// flagged session's state is how it ended, so state cannot select them.
+	Flagged bool
 }
+
+// flaggedClause matches rows whose violations column holds a non-empty JSON
+// array. SaveSession writes "[]" for none; older rows may hold NULL or "null".
+const flaggedClause = " AND violations IS NOT NULL AND violations NOT IN ('', '[]', 'null')"
 
 // CountSessions returns the total number of sessions matching the filter options (ignoring Limit/Offset)
 func (s *SQLiteStore) CountSessions(opts ListSessionsOptions) (int, error) {
@@ -823,6 +830,9 @@ func (s *SQLiteStore) CountSessions(opts ListSessionsOptions) (int, error) {
 	if opts.Backend != "" {
 		query += " AND backend = ?"
 		args = append(args, opts.Backend)
+	}
+	if opts.Flagged {
+		query += flaggedClause
 	}
 	if opts.Since != nil {
 		query += " AND start_time >= ?"
@@ -855,6 +865,9 @@ func (s *SQLiteStore) ListSessions(opts ListSessionsOptions) ([]SessionRecord, e
 	if opts.Backend != "" {
 		query += " AND backend = ?"
 		args = append(args, opts.Backend)
+	}
+	if opts.Flagged {
+		query += flaggedClause
 	}
 	if opts.Since != nil {
 		query += " AND start_time >= ?"

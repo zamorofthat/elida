@@ -1092,3 +1092,41 @@ func TestSQLiteStore_GetTimeSeriesSinceFilter(t *testing.T) {
 		t.Errorf("expected no buckets for a future window, got %d: %+v", len(empty), empty)
 	}
 }
+
+// The Flagged page lists sessions that ended with violations. A flagged
+// session's stored state is how it ended (timeout, completed), not "flagged",
+// so the filter is on the violations themselves.
+func TestSQLiteStore_ListSessionsFlaggedOnly(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Now()
+	for i, v := range [][]storage.Violation{
+		nil,
+		{{RuleName: "secret_in_request", Severity: "critical", Action: "flag"}},
+		{},
+		{{RuleName: "prompt_injection_ignore", Severity: "warning", Action: "flag"}},
+	} {
+		if err := store.SaveSession(storage.SessionRecord{
+			ID: fmt.Sprintf("flagfilter-%d", i), State: "timeout",
+			StartTime: now.Add(time.Duration(i) * time.Minute), EndTime: now.Add(time.Hour),
+			Backend: "b", ClientAddr: "c", Violations: v,
+		}); err != nil {
+			t.Fatalf("SaveSession %d: %v", i, err)
+		}
+	}
+
+	opts := storage.ListSessionsOptions{Flagged: true}
+	got, err := store.ListSessions(opts)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	ids := []string{}
+	for _, s := range got {
+		ids = append(ids, s.ID)
+	}
+	if len(ids) != 2 || ids[0] != "flagfilter-3" || ids[1] != "flagfilter-1" {
+		t.Errorf("flagged sessions = %v, want [flagfilter-3 flagfilter-1]", ids)
+	}
+	if n, err := store.CountSessions(opts); err != nil || n != 2 {
+		t.Errorf("CountSessions = %d, %v; want 2", n, err)
+	}
+}

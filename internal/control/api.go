@@ -1373,6 +1373,8 @@ func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
 		Limit:   50,
 		State:   query.Get("state"),
 		Backend: query.Get("backend"),
+		// flagged=true keeps only sessions that recorded a violation.
+		Flagged: query.Get("flagged") == "true",
 	}
 
 	if limitStr := query.Get("limit"); limitStr != "" {
@@ -1404,6 +1406,14 @@ func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
 		slog.Error("failed to list history", "error", err)
 		http.Error(w, "Failed to retrieve history", http.StatusInternalServerError)
 		return
+	}
+
+	// The flagged listing is polled by the Flagged page and needs only the
+	// violations: captured bodies stay behind /control/history/{id}.
+	if opts.Flagged {
+		for i := range sessions {
+			sessions[i].CapturedContent = nil
+		}
 	}
 
 	totalCount, err := h.historyStore.CountSessions(opts)
