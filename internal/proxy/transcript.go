@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -130,4 +131,86 @@ func (p *Proxy) recordAssistantTurn(sess *session.Session, body, backend string)
 		return
 	}
 	sess.AppendTranscript("assistant", assistantText(body), backend)
+}
+
+// maxPendingReplyLine bounds the partial SSE line a replyCollector holds
+// between reads; a longer line is dropped rather than buffered.
+const maxPendingReplyLine = 1 << 20
+
+// replyCollector gathers a streamed reply's text as the stream passes
+// through. The proxy keeps only the first storage.max_captured_chunks reads
+// of a stream, and a reasoning model can spend all of them before it writes
+// the reply. A nil collector (capture-all off) ignores writes.
+type replyCollector struct {
+	pending []byte
+	text    strings.Builder
+	full    bool
+}
+
+// newReplyCollector returns a collector when the proxy records conversation
+// text, nil otherwise.
+func (p *Proxy) newReplyCollector() *replyCollector {
+	if !p.captureAll {
+		return nil
+	}
+	return &replyCollector{}
+}
+
+// Write takes the next read of the stream. SSE lines split across reads are
+// joined before they are parsed.
+func (c *replyCollector) Write(chunk []byte) {
+	if c == nil || c.full {
+		return
+	}
+	c.pending = append(c.pending, chunk...)
+	start := 0
+	for {
+		i := bytes.IndexByte(c.pending[start:], '\n')
+		if i < 0 {
+			break
+		}
+		c.addLine(c.pending[start : start+i])
+		start += i + 1
+	}
+	n := copy(c.pending, c.pending[start:])
+	c.pending = c.pending[:n]
+	if len(c.pending) > maxPendingReplyLine {
+		c.pending = c.pending[:0]
+	}
+}
+
+func (c *replyCollector) addLine(line []byte) {
+	line = bytes.TrimSpace(line)
+	line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+	if len(line) == 0 || line[0] != '{' {
+		return
+	}
+	if t, ok := replyText(line); ok {
+		c.text.WriteString(t)
+	}
+	// A transcript entry is capped in runes; a rune is at most 4 bytes.
+	if c.text.Len() >= 4*session.MaxTranscriptEntryRunes {
+		c.full = true
+	}
+}
+
+// recordStreamedAssistantTurn adds a streamed response's reply to the
+// session's display transcript. It uses the text the collector gathered and
+// falls back to the stored chunks when the collector found none (a stream
+// that is not SSE, such as one JSON body).
+func (p *Proxy) recordStreamedAssistantTurn(sess *session.Session, reply *replyCollector, stored, backend string) {
+	if !p.captureAll {
+		return
+	}
+	if reply != nil {
+		if len(reply.pending) > 0 {
+			reply.addLine(reply.pending)
+			reply.pending = reply.pending[:0]
+		}
+		if text := reply.text.String(); strings.TrimSpace(text) != "" {
+			sess.AppendTranscript("assistant", text, backend)
+			return
+		}
+	}
+	sess.AppendTranscript("assistant", assistantText(stored), backend)
 }

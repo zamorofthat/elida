@@ -1165,6 +1165,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 
 	var totalBytes int64
 	var chunks []string // For logging and capture
+	reply := p.newReplyCollector()
 	buf := make([]byte, streamReadBufSize)
 
 	for {
@@ -1213,6 +1214,8 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 				}
 				// Just flagged - continue streaming, will capture at end
 			}
+
+			reply.Write(chunk)
 
 			// Store chunk for logging (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1273,7 +1276,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, reconstructed, resp.StatusCode)
-		p.recordAssistantTurn(sess, reconstructed, backend.Name)
+		p.recordStreamedAssistantTurn(sess, reply, reconstructed, backend.Name)
 	}
 
 	// Capture response for flagged sessions
@@ -1313,6 +1316,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 
 	// Buffer for collecting chunks for logging and async scanning
 	var chunks []string
+	reply := p.newReplyCollector()
 	var totalBytes int64
 
 	// Read and forward chunks
@@ -1339,6 +1343,8 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 		if n > 0 {
 			totalBytes += int64(n)
 			chunk := buf[:n]
+
+			reply.Write(chunk)
 
 			// Store chunk for logging and async scanning (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1387,7 +1393,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseContent, resp.StatusCode)
-		p.recordAssistantTurn(sess, responseContent, backend.Name)
+		p.recordStreamedAssistantTurn(sess, reply, responseContent, backend.Name)
 	}
 
 	// Record tool calls on the live session before launching the async goroutine
