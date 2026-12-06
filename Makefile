@@ -1,4 +1,4 @@
-.PHONY: build model test-model run stop restart run-policy run-demo test clean docker check hooks
+.PHONY: build model test-model run stop restart run-policy run-demo test clean docker check hooks test-replay live-suite
 
 # Build variables
 BINARY_NAME=elida
@@ -83,6 +83,16 @@ test:
 # Run integration tests (requires Redis)
 test-integration: redis-up
 	go test -v ./test/integration/...
+
+# Replay Claude Code and OpenCode traffic through the elida binary (no Redis,
+# no API keys; about 40 seconds while sessions time out)
+test-replay:
+	go test -v -count=1 -run TestReplay ./test/integration/...
+
+# Live Claude Code and OpenCode runs through a running ELIDA (manual check;
+# see the script's header for prerequisites)
+live-suite:
+	./scripts/live-suite.sh
 
 # Run all tests
 test-all: redis-up
