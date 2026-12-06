@@ -307,7 +307,10 @@ func parseTTSRequest(provider string, body []byte) *TTSRequestInfo {
 
 // ServeHTTP handles incoming requests
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Proxy authentication check (skip health endpoints)
+	// Proxy authentication check (skip health endpoints). A request that
+	// authenticates with a per-client key is that client (authClient); the
+	// shared key and a trusted network carry no client name.
+	authClient := ""
 	if p.config.Proxy.Auth.Enabled && !isHealthEndpoint(r.URL.Path) {
 		if p.isTrustedClient(r) {
 			slog.Debug("proxy auth bypassed for trusted network client", "remote_addr", r.RemoteAddr)
