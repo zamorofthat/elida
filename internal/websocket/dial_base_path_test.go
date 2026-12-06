@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// A WebSocket backend configured with a base path must be dialled under it.
+// A WebSocket backend configured with a base path must be dialed under it.
 func TestBuildBackendURLKeepsTheBackendBasePath(t *testing.T) {
 	base, _ := url.Parse("wss://voice.example.com/realtime")
 	orig, _ := url.Parse("/v1/stream?model=x")
