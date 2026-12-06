@@ -1,0 +1,33 @@
+#!/bin/sh
+# Go build gate for git commits. `make hooks` chains this into the clone's
+# pre-commit and pre-merge-commit hooks; git runs it from the repository
+# (or worktree) root.
+#
+# A commit that touches Go code must leave the module compiling, tests
+# included: `go build ./...` builds every package and `go test -run '^$'`
+# compiles every test binary without running a test. Commits that stage no
+# Go files are not slowed down. The check runs against the working tree, so
+# unstaged edits to Go files take part in it.
+#
+# Bypass once with ELIDA_SKIP_BUILD_GATE=1 (or `git commit --no-verify`).
+set -u
+
+if [ "${ELIDA_SKIP_BUILD_GATE:-0}" = "1" ]; then
+  exit 0
+fi
+
+if ! git diff --cached --name-only --diff-filter=ACDMR -- '*.go' go.mod go.sum | grep -q .; then
+  exit 0
+fi
+
+if ! command -v go >/dev/null 2>&1; then
+  echo "go-build-gate: go is not on PATH; skipping the compile check" >&2
+  exit 0
+fi
+
+echo "go-build-gate: compiling packages and tests (make check)" >&2
+if go build ./... && go test -count=1 -run '^$' ./... >/dev/null; then
+  exit 0
+fi
+echo "go-build-gate: the Go code does not compile; fix it before committing (ELIDA_SKIP_BUILD_GATE=1 bypasses once)" >&2
+exit 1
