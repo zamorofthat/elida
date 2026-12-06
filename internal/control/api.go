@@ -1152,16 +1152,23 @@ func (h *Handler) getSessionTurns(w http.ResponseWriter, r *http.Request, id str
 	snap := sess.Snapshot()
 	full := r.URL.Query().Get("full") == "true"
 
-	// Build turns from messages
-	turns := make([]TurnEntry, 0, len(snap.Messages)+len(snap.ToolCallHistory))
-	for _, msg := range snap.Messages {
-		turns = append(turns, TurnEntry{
-			Timestamp: msg.Timestamp,
-			Type:      "message",
-			Role:      msg.Role,
-			Content:   msg.Content,
-			Backend:   msg.Backend,
-		})
+	// Build turns from the display transcript (redacted here, like captured
+	// content) and any recorded failover history.
+	turns := make([]TurnEntry, 0, len(snap.Transcript)+len(snap.Messages)+len(snap.ToolCallHistory))
+	for _, msgs := range [][]session.Message{snap.Transcript, snap.Messages} {
+		for _, msg := range msgs {
+			content := msg.Content
+			if h.redactor != nil {
+				content = h.redactor.Redact(content)
+			}
+			turns = append(turns, TurnEntry{
+				Timestamp: msg.Timestamp,
+				Type:      "message",
+				Role:      msg.Role,
+				Content:   content,
+				Backend:   msg.Backend,
+			})
+		}
 	}
 
 	// Add tool calls

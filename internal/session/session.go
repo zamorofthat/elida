@@ -123,7 +123,16 @@ type Session struct {
 	CorrelationShadowDropped int `json:"correlation_shadow_dropped,omitempty"`
 
 	// Conversation history for failover/replay
-	Messages     []Message `json:"messages,omitempty"`
+	Messages []Message `json:"messages,omitempty"`
+
+	// Transcript is the conversation as the dashboard shows it: each user
+	// message as it first arrives and each assistant reply, newest last,
+	// capped at MaxTranscriptEntries entries of MaxTranscriptEntryRunes. It is
+	// display-only and deliberately separate from Messages: failover rebuilds
+	// the upstream request from Messages, and a truncated transcript without
+	// tool results must never be replayed to a backend. Content is stored as
+	// sent and redacted when served. Never sent to Redis or history.
+	Transcript   []Message `json:"transcript,omitempty"`
 	SystemPrompt string    `json:"system_prompt,omitempty"`
 
 	// Failed backends for this session (for failover)
@@ -811,6 +820,33 @@ func sanitizeUserAgent(raw string) string {
 	return string(b)
 }
 
+// MaxTranscriptEntries caps Session.Transcript; the oldest entries go first.
+const MaxTranscriptEntries = 100
+
+// MaxTranscriptEntryRunes caps one transcript entry's content.
+const MaxTranscriptEntryRunes = 4000
+
+// AppendTranscript adds a conversation entry for display. Empty content and
+// a repeat of the newest entry (a retried request) are ignored.
+func (s *Session) AppendTranscript(role, content, backend string) {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return
+	}
+	if r := []rune(content); len(r) > MaxTranscriptEntryRunes {
+		content = string(r[:MaxTranscriptEntryRunes]) + "…"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := len(s.Transcript); n > 0 && s.Transcript[n-1].Role == role && s.Transcript[n-1].Content == content {
+		return
+	}
+	s.Transcript = append(s.Transcript, Message{Role: role, Content: content, Timestamp: time.Now(), Backend: backend})
+	if over := len(s.Transcript) - MaxTranscriptEntries; over > 0 {
+		s.Transcript = append([]Message(nil), s.Transcript[over:]...)
+	}
+}
+
 // RecordMessage adds a message to the conversation history
 func (s *Session) RecordMessage(role, content, backend string) {
 	s.mu.Lock()
@@ -954,6 +990,10 @@ func (s *Session) Snapshot() Session {
 	if s.ToolCallHistory != nil {
 		snap.ToolCallHistory = make([]ToolCallRecord, len(s.ToolCallHistory))
 		copy(snap.ToolCallHistory, s.ToolCallHistory)
+	}
+	if s.Transcript != nil {
+		snap.Transcript = make([]Message, len(s.Transcript))
+		copy(snap.Transcript, s.Transcript)
 	}
 	if s.SemanticShadow != nil {
 		snap.SemanticShadow = make([]SemanticShadow, len(s.SemanticShadow))
