@@ -1,0 +1,31 @@
+#!/bin/sh
+# Install the Go build gate into this clone's git hooks. Run via `make hooks`.
+#
+# Appends a call to scripts/githooks/go-build-gate to .git/hooks/pre-commit
+# and .git/hooks/pre-merge-commit, after whatever those hooks already do, so
+# other tools' hooks keep working. The hooks live in the clone's common git
+# dir, so every worktree of the clone gets the gate; a worktree whose branch
+# does not carry the script yet is left alone. Re-running is a no-op.
+set -eu
+
+hooks_dir="$(git rev-parse --git-path hooks)"
+mkdir -p "$hooks_dir"
+
+for hook in pre-commit pre-merge-commit; do
+  file="$hooks_dir/$hook"
+  if [ -f "$file" ] && grep -q 'elida go-build gate' "$file"; then
+    echo "$hook: go-build gate already installed"
+    continue
+  fi
+  if [ ! -f "$file" ]; then
+    printf '#!/bin/sh\n' > "$file"
+  fi
+  cat >> "$file" <<'HOOK'
+# >>> elida go-build gate (installed by `make hooks`) >>>
+elida_gate="$(git rev-parse --show-toplevel)/scripts/githooks/go-build-gate"
+if [ -x "$elida_gate" ]; then "$elida_gate" || exit 1; fi
+# <<< elida go-build gate <<<
+HOOK
+  chmod +x "$file"
+  echo "$hook: go-build gate installed"
+done

@@ -195,6 +195,8 @@ See the [API Reference](docs/API.md) for all endpoints.
 make build              # Build binary
 make test               # Run unit tests
 make test-all           # All tests (requires Redis)
+make check              # Compile every package and every test binary
+make hooks              # Make git run `make check` before every commit and merge
 make run-demo           # Run with policy + storage + capture
 make docker             # Build Docker image
 make up                 # Full stack (Redis + Jaeger + ELIDA)

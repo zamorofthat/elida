@@ -1,4 +1,4 @@
-.PHONY: build model test-model run stop restart run-policy run-demo test clean docker
+.PHONY: build model test-model run stop restart run-policy run-demo test clean docker check hooks
 
 # Build variables
 BINARY_NAME=elida
@@ -110,6 +110,17 @@ fmt:
 # Lint code (requires golangci-lint)
 lint:
 	golangci-lint run
+
+# Compile check: every package and every test binary must build (no test
+# runs). This is what the commit gate runs.
+check:
+	go build ./...
+	go test -count=1 -run '^$$' ./... >/dev/null
+
+# Install the compile check into this clone's pre-commit and pre-merge-commit
+# hooks (chained after any existing hook; shared by all worktrees of the clone)
+hooks:
+	@sh scripts/githooks/install
 
 # Download dependencies
 deps:
