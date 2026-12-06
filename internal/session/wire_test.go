@@ -15,6 +15,7 @@ import (
 var wireExcluded = map[string]string{
 	"Messages":         "conversation content",
 	"SystemPrompt":     "conversation content",
+	"Transcript":       "conversation content, display only",
 	"RequestTimes":     "rate-limit window; already non-functional under Redis (follow-up)",
 	"SystemPromptHash": "session-local cache, json:\"-\"",
 }

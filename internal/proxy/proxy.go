@@ -624,6 +624,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Path:        r.URL.Path,
 			RequestBody: string(requestBody),
 		})
+		p.recordUserTurn(sess, requestBody, backend.Name)
 	}
 
 	// Determine if this is a streaming request
@@ -964,6 +965,7 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req *http.Request, sess *s
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, string(responseBody), resp.StatusCode)
+		p.recordAssistantTurn(sess, string(responseBody), backend.Name)
 	}
 
 	// Log response (truncated for large responses)
@@ -1108,6 +1110,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseBody, resp.StatusCode)
+		p.recordAssistantTurn(sess, responseBody, backend.Name)
 	}
 
 	// Copy response headers and send buffered content
@@ -1270,6 +1273,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, reconstructed, resp.StatusCode)
+		p.recordAssistantTurn(sess, reconstructed, backend.Name)
 	}
 
 	// Capture response for flagged sessions
@@ -1383,6 +1387,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseContent, resp.StatusCode)
+		p.recordAssistantTurn(sess, responseContent, backend.Name)
 	}
 
 	// Record tool calls on the live session before launching the async goroutine
