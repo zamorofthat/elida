@@ -1,8 +1,8 @@
 # Proposal: failover that keeps an agent's session alive across providers
 
-**Status:** draft for discussion, not implemented. Depends on
-`fix/failover-retry-path` (failover only retries on backends that speak the
-client's API, and addresses them correctly), which this builds on.
+**Status:** draft for discussion, not implemented. Builds on
+`fix/failover-retry-path`, which makes streaming requests fail over and
+limits failover to backends that speak the client's API.
 
 ## Why
 
@@ -20,33 +20,27 @@ at turn 14.**
 
 ## Where things stand today
 
-- Failover only runs for **non-streaming** requests (`handleStandard`).
-  Streaming requests (`handleStreaming`) never call `DetectFailure`, so a 5xx
-  or 429 on a stream goes straight to the client. Claude Code and OpenCode
-  always stream, so failover never applies to agent traffic today.
-- After `fix/failover-retry-path`, failover only retries on a backend of the
-  same API format and skips the rest. There is no translation between
-  formats.
+- After `fix/failover-retry-path`, streaming and non-streaming requests both
+  fail over when the backend fails before the first byte reaches the client,
+  but only to a backend of the same API format; the rest are skipped. There is
+  no translation between formats.
 - The rehydrators (`internal/proxy/rehydrate.go`) only re-label the client's
   body for the target model; `state.Messages` is always empty in production,
   so they never rebuild a conversation.
-- The failover response is buffered (`io.ReadAll`) and relayed as-is.
+- The fallback's reply is relayed as-is (buffered for non-streaming
+  requests, streamed for streaming ones).
 
 ## Goals
 
-1. **Streaming failover.** A streaming request whose backend fails *before
-   the first byte reaches the client* is retried on a fallback, and the
-   fallback's stream is relayed. This is required for any agent traffic and
-   is worth shipping on its own, before any translation.
-2. **Anthropic Messages ↔ OpenAI Chat Completions translation**, both
+1. **Anthropic Messages ↔ OpenAI Chat Completions translation**, both
    directions, for requests, non-streaming responses, streaming responses,
    and errors. This pair covers Claude Code ↔ OpenAI-compatible backends
    (LM Studio, OpenCode Zen, Ollama's `/v1`, Groq, Mistral, vLLM) and
    OpenCode ↔ Anthropic.
-3. **Approved-provider policy.** Cross-format failover only goes to backends
+2. **Approved-provider policy.** Cross-format failover only goes to backends
    the operator marked as acceptable for it. Nothing changes for a config
    that doesn't opt in.
-4. **One session, visible switch.** The session keeps its ID, transcript,
+3. **One session, visible switch.** The session keeps its ID, transcript,
    tool history, flags and risk across the switch. The dashboard shows which
    backend served each turn and when the switch happened.
 
@@ -93,7 +87,7 @@ backends:
 ### Request flow
 
 1. Primary fails before any byte reaches the client (connect error, 5xx,
-   429 without Retry-After) — now for streaming too.
+   429 without Retry-After).
 2. Pick the next fallback in `fallback_order`. Same format: retry as today.
    Different format: only if `cross_format.enabled`, the backend is in
    `allow`, and it has its own `api_key`; else skip.
@@ -159,9 +153,8 @@ The reverse direction maps `content_block_delta` text and
 
 ## Delivery
 
-1. `fix`: streaming failover, same format only (goal 1). Useful immediately.
-2. `feat`: `internal/translate` package with tests, not wired in.
-3. `feat`: cross-format failover behind `failover.cross_format`, plus session
+1. `feat`: `internal/translate` package with tests, not wired in.
+2. `feat`: cross-format failover behind `failover.cross_format`, plus session
    record and dashboard.
 
 ## Open questions
