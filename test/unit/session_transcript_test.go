@@ -169,3 +169,17 @@ func TestConversationTurnsAreRedactedWhenServed(t *testing.T) {
 		}
 	}
 }
+
+// Claude Code appends a role "system" message (hook context) after the user's
+// prompt, so the prompt is the newest message that is not a system message.
+func TestUserTurnIsFoundBeforeTrailingSystemMessages(t *testing.T) {
+	rig := newTranscriptRig(t, true, "application/json", `{"content":[{"type":"text","text":"Hello"}]}`)
+	rig.post(t, "trail", "/v1/messages", `{"model":"claude-x","messages":[
+		{"role":"user","content":[{"type":"text","text":"Say hello in one word."}]},
+		{"role":"system","content":[{"type":"text","text":"SessionStart hook additional context"}]}]}`)
+
+	got := rig.messages(t, "trail")
+	if len(got) != 2 || got[0] != (turn{Role: "user", Content: "Say hello in one word."}) {
+		t.Errorf("conversation = %+v, want the user prompt then the reply", got)
+	}
+}

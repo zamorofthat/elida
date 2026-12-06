@@ -8,11 +8,13 @@ import (
 	"elida/internal/session"
 )
 
-// newestUserText returns the text of a chat request's newest message when it
-// is a user message, with trusted tags (client-injected context such as
-// <system-reminder>) stripped. Every request re-sends the conversation, so
-// only the newest message can be new. A newest message that only returns
-// tool results, or one from another role, yields "".
+// newestUserText returns the text of a chat request's newest non-system
+// message when it is a user message, with trusted tags (client-injected
+// context such as <system-reminder>) stripped. Every request re-sends the
+// conversation, so only the newest message can be new; trailing system
+// messages (Claude Code appends hook context after the prompt) are passed
+// over. A newest message that only returns tool results, or one from the
+// assistant, yields "".
 func newestUserText(body []byte, trustedTagRegexs []*regexp.Regexp) string {
 	var req struct {
 		Messages []struct {
@@ -23,7 +25,11 @@ func newestUserText(body []byte, trustedTagRegexs []*regexp.Regexp) string {
 	if json.Unmarshal(body, &req) != nil || len(req.Messages) == 0 {
 		return ""
 	}
-	last := req.Messages[len(req.Messages)-1]
+	i := len(req.Messages) - 1
+	for i > 0 && req.Messages[i].Role == "system" {
+		i--
+	}
+	last := req.Messages[i]
 	if last.Role != "user" {
 		return ""
 	}
