@@ -31,6 +31,18 @@ at turn 14.**
   so after a failover the next request in the session goes back to the
   failed primary, fails again, and fails over again. `sess.Backend` records
   the last backend used but nothing routes on it.
+- A session remembers every backend that failed for it and never forgets:
+  one blip excludes that backend from failover for the rest of the session.
+- Failure detection is narrow. A 429 carrying `Retry-After` is not a
+  failure (and provider rate limits normally carry it); there is no
+  time-to-first-byte timeout, so a backend that accepts the connection and
+  then says nothing never fails over; and nothing in production marks a
+  backend unhealthy, so each session discovers an outage for itself.
+- A fallback is chosen without regard to size. A request larger than the
+  fallback's context window is sent anyway and comes back as a 400, which is
+  not a failure, so the client receives it.
+- `failover_exhausted` is ELIDA's own JSON with a 502, whatever format the
+  client speaks.
 - The fallback's reply is relayed as-is (buffered for non-streaming
   requests, streamed for streaming ones).
 
@@ -44,7 +56,12 @@ at turn 14.**
 2. **Approved-provider policy.** Cross-format failover only goes to backends
    the operator marked as acceptable for it. Nothing changes for a config
    that doesn't opt in.
-3. **One session, visible switch.** The session keeps its ID, transcript,
+3. **Only fail over to a backend that fits.** A fallback whose context
+   window is smaller than the session is skipped, like one that speaks
+   another API.
+4. **Catch the failures that matter.** Hung backends and long rate-limit
+   waits fail over, not only connection errors and 5xx.
+5. **One session, visible switch.** The session keeps its ID, transcript,
    tool history, flags and risk across the switch. The dashboard shows which
    backend served each turn and when the switch happened.
 
@@ -52,6 +69,9 @@ at turn 14.**
 
 - Ollama's native `/api/chat` format, the OpenAI Responses API, Gemini's
   native API. Each is another format pair; add later if wanted.
+- Active health checks (pinging backends, as an SBC does with OPTIONS) and
+  sharing one session's discovery of an outage with others. Each session
+  still finds out for itself; worth a follow-up.
 - Failing over a stream that already started sending to the client. Once
   bytes have gone out, the turn fails as it does today.
 - Matching model quality. A local model picking up a Claude session will be
@@ -76,6 +96,8 @@ at turn 14.**
 failover:
   enabled: true
   fallback_order: [anthropic, zen, lmstudio]
+  first_byte_timeout: 30s   # no response headers by then = failed (0 = off)
+  max_retry_after: 10s      # a 429 asking to wait longer than this = failed
   cross_format:
     enabled: false          # opt-in; off keeps today's same-format-only rule
     allow: [zen]            # backends that may receive translated traffic
@@ -86,7 +108,13 @@ backends:
     type: openai
     api_key: "${ZEN_API_KEY}"   # required for cross-format; never the client's key
     model: "big-pickle"         # model to use when taking over a session
+    context_window: 128000      # tokens; unset = unknown, treated as large enough
 ```
+
+`context_window` is the source of truth for how much a backend can take.
+(An A2A agent card has no standard field for it, and the plain
+OpenAI-compatible `/v1/models` list does not report it. LM Studio's and
+Ollama's native APIs do, so auto-detection for those can follow later.)
 
 ### Decisions
 
@@ -98,25 +126,62 @@ backends:
   same-format and cross-format failover alike. Ordinary (non-retry) requests
   on a cross-format fallback are therefore translated too, not only the
   failover retry.
+- **Failure memory is per request, the pin is per session.** Which backends
+  were already tried is tracked for the request being retried, not kept on
+  the session forever. The session keeps one thing: the backend it is pinned
+  to. If the pinned backend later fails, failover runs again from there and
+  the pin moves.
+- **An operator can unpin.** `POST /control/sessions/{id}/unpin` sends the
+  session's next request back through normal routing.
 - **Thinking blocks: drop and log.** They are stripped from translated
   requests; the count is logged and recorded on the session. The model is not
   told.
 
 ### Request flow
 
-1. Primary fails before any byte reaches the client (connect error, 5xx,
-   429 without Retry-After).
-2. Pick the next fallback in `fallback_order`. Same format: retry as today.
-   Different format: only if `cross_format.enabled`, the backend is in
-   `allow`, and it has its own `api_key`; else skip.
-3. Translate the client's request into the fallback's format and send it to
-   the fallback's endpoint for that format (`/v1/chat/completions` or
-   `/v1/messages` under its base path).
-4. Translate the response back into the client's format, streaming event by
-   event, and relay it.
-5. Record the switch on the session and pin the session to the fallback.
-6. Later requests in the session skip routing and go to the pinned backend,
-   translated in both directions when its format differs from the client's.
+1. Route the request and find its session as today (sessions are keyed by
+   client and routed backend, so routing comes first). If the session is
+   pinned, the pinned backend replaces the routed one.
+2. The backend fails before any byte reaches the client: a connection
+   error, a 5xx, no response headers within `first_byte_timeout`, or a 429
+   with no `Retry-After` or one longer than `max_retry_after`.
+3. Pick the next fallback in `fallback_order` that can serve the request.
+   A backend is passed over, without being contacted or counted as an
+   attempt, when:
+   - it has no model compatible with the one requested;
+   - its `context_window` is smaller than the session's size, taken from
+     the input-token count of the session's last reply (or estimated from
+     the request body when there is none yet);
+   - it speaks another API and `cross_format` is off, or it is not in
+     `allow`, or it has no `api_key` of its own.
+4. Same format: re-address the client's request to the fallback. Other
+   format: translate the request and send it to the fallback's endpoint for
+   that format (`/v1/chat/completions` or `/v1/messages` under its base
+   path), with headers built from scratch (see Credentials).
+5. Relay the reply, translated back into the client's format event by event
+   when the formats differ.
+6. Record the switch on the session and pin the session to the fallback.
+7. If no fallback can serve the request, answer in the client's own error
+   format: for an Anthropic client an `overloaded_error` with status 529,
+   for an OpenAI client a 503 error object, so the agent's own retry logic
+   applies.
+
+### Credentials
+
+A same-format retry starts from the client's headers, as normal forwarding
+does. A translated request does not copy the client's headers at all: it
+carries only `Content-Type`, `Accept`, the fallback's own credential
+(`x-api-key` plus `anthropic-version` for Anthropic, `Authorization: Bearer`
+otherwise) and ELIDA's tracing headers. The client's `Authorization`,
+`x-api-key`, `anthropic-beta` and provider-specific headers never cross.
+
+### Other endpoints on a pinned cross-format session
+
+Only the chat call is translated. For an Anthropic client pinned to an
+OpenAI-format backend, `POST /v1/messages/count_tokens` is answered by
+ELIDA with an estimate (the same estimate used for the context check);
+everything else returns a 404 in the client's error format. Model-list and
+HEAD probes are already forwarded without a session and are unaffected.
 
 ### Translation (Anthropic ↔ OpenAI Chat Completions)
 
@@ -136,6 +201,25 @@ request, response, stream (a stateful event converter), and error.
 | `stop_reason` | `finish_reason` | `end_turn`↔`stop`, `tool_use`↔`tool_calls`, `max_tokens`↔`length` |
 | `usage.input/output_tokens` | `usage.prompt/completion_tokens` | |
 | image blocks (base64) | `image_url` data URL | |
+
+**Rules beyond the table:**
+
+- *Turn structure.* Anthropic requires alternating user/assistant turns and
+  a `tool_result` directly after its `tool_use`: consecutive OpenAI messages
+  of one role are merged, and `role: tool` messages are folded into one user
+  turn. System messages after the first are appended to `system`.
+- *Tool-call IDs* pass through unchanged where the target accepts them and
+  are otherwise rewritten through a per-session map (Mistral requires nine
+  alphanumeric characters), so results still match their calls.
+- *Tool errors.* `is_error: true` becomes a tool message whose content is
+  prefixed `Error: `; nothing maps back.
+- *Usage.* Requests to OpenAI-format backends set
+  `stream_options.include_usage` so token accounting survives the switch.
+- *Model name.* Replies carry the model the client asked for, not the
+  fallback's; the real one is on the session record. A fallback has one
+  `model`, so every model the client uses maps to it.
+- *Limits.* `max_tokens` is capped to what the fallback accepts; the
+  `thinking` request option is removed along with thinking blocks.
 
 **Dropped, with a log line:** `thinking` / `redacted_thinking` blocks (their
 signatures can't be produced or verified by another provider), `cache_control`,
@@ -168,16 +252,31 @@ The reverse direction maps `content_block_delta` text and
   primary returns 529 mid-session, fallback is a fake OpenAI server; assert
   the client receives a valid Anthropic stream with a tool call, the session
   stays one session, and the fallback never sees the client's key.
+- Selection: a request larger than a fallback's `context_window` skips it;
+  a hung backend fails over after `first_byte_timeout`; a 429 with a long
+  `Retry-After` fails over and one with a short wait does not; skipped
+  backends never use the retry budget; a blip on a backend does not exclude
+  it from later requests.
+- Credentials: in both directions, no client credential or
+  provider-specific header reaches a backend of another format.
 - Live: `scripts/live-suite.sh` run with Claude Code against an Anthropic
   primary that is made to fail, LM Studio as the approved fallback.
 
 ## Delivery
 
-1. `fix`: sticky failover, same format only: a session that failed over
-   stays on its fallback.
-2. `feat`: `internal/translate` package with tests, not wired in.
-3. `feat`: cross-format failover behind `failover.cross_format`, plus session
-   record and dashboard.
+Each step ships on its own and leaves failover working.
+
+1. `fix`: sticky failover, same format only. The session is pinned to its
+   fallback; failure memory becomes per request; the unpin control call.
+2. `fix`: failure detection and fit. `first_byte_timeout`,
+   `max_retry_after`, `context_window`, and `failover_exhausted` in the
+   client's error format.
+3. `feat`: `internal/translate` (requests, replies, streams, errors) with
+   table, round-trip and golden-stream tests, not wired in.
+4. `feat`: cross-format failover behind `failover.cross_format`: the allow
+   list, from-scratch headers, pinned-session translation, `count_tokens`,
+   the session record and the dashboard. The README's cross-provider claim
+   returns here.
 
 ## Open questions
 
