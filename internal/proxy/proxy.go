@@ -610,10 +610,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Record the request's tool calls (tools being defined or tool results
-	// being sent), parsed once above.
+	// Record the calls the request carries, parsed once above. Tools the
+	// request only offers the model are not calls; calls re-sent in the
+	// conversation are counted once by ID in RecordToolCallOnce.
 	for _, tc := range toolCalls {
-		sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+		if tc.Definition {
+			continue
+		}
+		sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 	}
 
 	// Capture request body for capture-all mode (policy-independent)
@@ -944,7 +948,7 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req *http.Request, sess *s
 	// Extract tool calls from response (when model decides to call tools)
 	if toolCalls := ExtractToolCallsFromResponse(responseBody); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 		}
 		// Evaluate tool calls against tool call policy rules
 		if p.policy != nil {
@@ -1087,7 +1091,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	if p.policy != nil && len(responseBody) > 0 {
 		if toolCalls := ExtractToolCallsFromResponse([]byte(responseBody)); len(toolCalls) > 0 {
 			for _, tc := range toolCalls {
-				sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+				sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 			}
 			policyToolCalls := proxyToolCallsToPolicyToolCalls(toolCalls)
 			if result := p.policy.EvaluateToolCalls(sess.ID, policyToolCalls); result != nil {
@@ -1322,7 +1326,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 			abortContent := joinChunks(chunks)
 			if toolCalls := ExtractToolCallsFromResponse([]byte(abortContent)); len(toolCalls) > 0 {
 				for _, tc := range toolCalls {
-					sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+					sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 				}
 			}
 			abortSnap := sess.Snapshot()
@@ -1389,7 +1393,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// to avoid mutating session state from a detached goroutine
 	if toolCalls := ExtractToolCallsFromResponse([]byte(responseContent)); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 		}
 	}
 
