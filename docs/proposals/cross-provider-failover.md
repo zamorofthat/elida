@@ -213,9 +213,11 @@ request, response, stream (a stateful event converter), and error.
   a `tool_result` directly after its `tool_use`: consecutive OpenAI messages
   of one role are merged, and `role: tool` messages are folded into one user
   turn. System messages after the first are appended to `system`.
-- *Tool-call IDs* pass through unchanged where the target accepts them and
-  are otherwise rewritten through a per-session map (Mistral requires nine
-  alphanumeric characters), so results still match their calls.
+- *Tool-call IDs* pass through unchanged where the target accepts them
+  (Mistral requires nine alphanumeric characters; Anthropic letters, digits,
+  `_` and `-`). One the target would reject is replaced by an ID derived
+  from it by hashing, the same way every time, so results still match their
+  calls and no per-session table is needed.
 - *Tool errors.* `is_error: true` becomes a tool message whose content is
   prefixed `Error: `; nothing maps back.
 - *Usage.* Requests to OpenAI-format backends set
@@ -225,6 +227,16 @@ request, response, stream (a stateful event converter), and error.
   `model`, so every model the client uses maps to it.
 - *Limits.* `max_tokens` is capped to what the fallback accepts; the
   `thinking` request option is removed along with thinking blocks.
+
+- *System messages inside the conversation.* Claude Code sends
+  `role: system` messages partway through a conversation, some carrying
+  `tool_addition` blocks that add tools. Their text joins the leading
+  system message (not every OpenAI-compatible server accepts a system
+  message mid-conversation) and the added tools join `tools`.
+- *A stream that stops early.* If the backend's stream ends without a
+  finish reason, an Anthropic client gets an `error` event and an OpenAI
+  client gets no `finish_reason` and no `[DONE]`. Half a reply is never
+  closed as a whole one.
 
 **Dropped, with a log line:** `thinking` / `redacted_thinking` blocks (their
 signatures can't be produced or verified by another provider), `cache_control`,
@@ -252,7 +264,11 @@ The reverse direction maps `content_block_delta` text and
 - `internal/translate`: table tests per mapping row, and round-trip tests
   (Anthropic → OpenAI → Anthropic preserves text, tool calls and results).
 - Golden streams: real recorded Claude Code and OpenCode SSE, translated and
-  checked event by event.
+  checked event by event (`internal/translate/testdata`).
+- Your own traffic: `ELIDA_TRANSLATE_CAPTURES=captures.jsonl go test
+  ./internal/translate -run TestCapturedTraffic` translates every captured
+  request and reply stream and checks the results are well formed and carry
+  the same text and tool calls.
 - End-to-end in `test/integration`: Claude Code-shaped streaming session,
   primary returns 529 mid-session, fallback is a fake OpenAI server; assert
   the client receives a valid Anthropic stream with a tool call, the session
@@ -276,7 +292,7 @@ Each step ships on its own and leaves failover working.
 2. Done. `fix`: failure detection and fit. `first_byte_timeout`,
    `max_retry_after`, `context_window`, and `failover_exhausted` in the
    client's error format.
-3. `feat`: `internal/translate` (requests, replies, streams, errors) with
+3. Done. `feat`: `internal/translate` (requests, replies, streams, errors) with
    table, round-trip and golden-stream tests, not wired in.
 4. `feat`: cross-format failover behind `failover.cross_format`: the allow
    list, from-scratch headers, pinned-session translation, `count_tokens`,
