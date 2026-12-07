@@ -1,18 +1,6 @@
 import { useState, useEffect } from 'preact/hooks'
 import { apiFetch } from '../apiFetch'
-
-// Risk tiers for tool calls — matches the design plan
-const TOOL_TIERS = {
-  // Read-only (neutral)
-  Read: 'safe', Glob: 'safe', Grep: 'safe', WebFetch: 'safe', WebSearch: 'safe',
-  // File modification (caution)
-  Edit: 'modify', Write: 'modify', MultiEdit: 'modify', NotebookEdit: 'modify',
-  // Delegation (elevated)
-  Agent: 'delegate', Task: 'delegate', TaskCreate: 'delegate', TeamCreate: 'delegate',
-  Skill: 'delegate',
-  // Shell / dangerous (high)
-  Bash: 'danger', Execute: 'danger',
-}
+import { toolTier } from '../toolTiers'
 
 const TIER_STYLES = {
   safe:     { border: '#71717a', bg: 'rgba(113,113,122,0.15)', text: '#a1a1aa' },
@@ -153,7 +141,7 @@ export function SessionTurns({ sessionId, preloadedTurns }) {
         }
 
         if (turn.type === 'tool_call') {
-          const tier = TOOL_TIERS[turn.tool_name] || 'unknown'
+          const tier = toolTier(turn.tool_name)
           const style = TIER_STYLES[tier]
           const detail = toolDetail(turn.tool_name, turn.arguments)
           return (
