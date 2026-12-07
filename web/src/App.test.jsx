@@ -227,4 +227,21 @@ describe('History session details failover record', () => {
     expect(event.querySelector('.detail-failover-translated')).not.toBeNull()
     expect(r.container.querySelector('.detail-failover-dropped').textContent).toContain('option:thinking')
   })
+  it('shows the saved record of an ended session the policy engine still holds', async () => {
+    const row = { id: 'sess-fo2', state: 'killed', backend: 'local', client_addr: 'c', request_count: 1 }
+    const violation = { rule_name: 'r1', severity: 'critical', description: 'd', timestamp: '2026-12-07T10:14:00Z' }
+    routes['/control/history?limit=50&offset=0'] = () => json({ sessions: [row], total_count: 1 })
+    routes['/control/flagged/sess-fo2'] = () => json({ session_id: 'sess-fo2', violations: [violation] })
+    routes['/control/history/sess-fo2'] = () => json({
+      ...row, violations: [violation],
+      failover_events: [{ time: '2026-12-07T10:15:00Z', from: 'anthropic', to: 'local', reason: 'timeout', translated: true }],
+    })
+    const r = render(<App />)
+    await waitFor(() => expect(r.container.querySelector('.topnav')).toBeTruthy())
+    fireEvent.click([...r.container.querySelectorAll('.topnav-item')].find((b) => b.textContent.includes('History')))
+    await waitFor(() => expect(r.container.querySelector('tr.clickable')).toBeTruthy())
+    fireEvent.click(r.container.querySelector('tr.clickable'))
+    await waitFor(() => expect(r.container.querySelector('.violation-item')).toBeTruthy())
+    await waitFor(() => expect(r.container.querySelector('.detail-failover-event')).toBeTruthy())
+  })
 })

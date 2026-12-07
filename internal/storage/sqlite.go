@@ -386,7 +386,9 @@ func SemanticDecisionsFromPolicy(in []policy.SemanticDecision, notBefore time.Ti
 	return out
 }
 
-// failoverColumn is the JSON stored in the failover column.
+// failoverColumn is the JSON stored in the failover column. Like the
+// token counts and the backend, it describes the latest session saved under
+// an ID: a reused ID replaces it rather than carrying it in prior_history.
 type failoverColumn struct {
 	Events  []session.FailoverEvent `json:"events,omitempty"`
 	Dropped map[string]int          `json:"dropped,omitempty"`
