@@ -2094,6 +2094,8 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		RequestCount: snap.RequestCount,
 		BytesIn:      snap.BytesIn,
 		BytesOut:     snap.BytesOut,
+		TokensIn:     snap.TokensIn,
+		TokensOut:    snap.TokensOut,
 		Backend:      backendName,
 		ClientAddr:   snap.ClientAddr,
 		// Shadow decisions carry no content, so they need no redaction.

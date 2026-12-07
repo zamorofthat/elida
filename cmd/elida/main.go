@@ -423,6 +423,8 @@ func (a *app) initSessionEndCallback() {
 			RequestCount: snap.RequestCount,
 			BytesIn:      snap.BytesIn,
 			BytesOut:     snap.BytesOut,
+			TokensIn:     snap.TokensIn,
+			TokensOut:    snap.TokensOut,
 			Backend:      snap.Backend,
 			ClientAddr:   snap.ClientAddr,
 			Metadata:     snap.Metadata,
