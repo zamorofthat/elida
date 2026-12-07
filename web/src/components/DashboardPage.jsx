@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
 import { apiFetch } from '../apiFetch'
 import { fetchFlaggedSessions } from '../flaggedSessions'
-import { formatBytes, formatDuration, truncateId, hourlySeries } from '../utils'
+import { formatBytes, formatDuration, formatDurationStr, truncateId, hourlySeries } from '../utils'
 import { killSessionRequest } from '../killSession'
 import { StateBadge } from './shared/Badge'
 import { KillControl } from './KillControl'
@@ -310,10 +310,10 @@ export function DashboardPage() {
               <tbody>
                 {sessions.map(s => (
                   <tr key={s.id} class="dashboard-session-row" onClick={() => setDetailSession(s)}>
-                    <td class="mono">{truncateId(s.id)}</td>
+                    <td class="mono" title={s.id}>{truncateId(s.id)}</td>
                     <td><StateBadge state={s.state} /></td>
                     <td>{s.request_count}</td>
-                    <td>{s.duration}</td>
+                    <td>{formatDurationStr(s.duration)}</td>
                     <td>
                       {s.state === 'active' && (
                         <KillControl size="xs" onKill={(block) => killSession(s.id, block)} />
