@@ -57,6 +57,7 @@ func fullWireSession() *Session {
 		killChan:          make(chan struct{}),
 		TokensIn:          31,
 		TokensOut:         32,
+		TokensCached:      16,
 		ToolCalls:         2,
 		ToolCallCounts:    map[string]int{"bash": 2},
 		Messages:          []Message{{Role: "user", Content: "hi", Timestamp: wireTime(4)}},
