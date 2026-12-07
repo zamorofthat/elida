@@ -252,7 +252,7 @@ export function ToolUsePage() {
 
                 return (
                   <tr key={s.id} class="dashboard-session-row" onClick={() => setDetailSession(s)}>
-                    <td class="mono">{truncateId(s.id)}</td>
+                    <td class="mono" title={s.id}>{truncateId(s.id)}</td>
                     <td><StateBadge state={s.state} /></td>
                     <td>{s.tool_calls || 0}</td>
                     <td class="tool-pills-cell">
