@@ -28,7 +28,7 @@ func OpenAIResponseToAnthropic(body []byte, opts ResponseOptions) ([]byte, error
 	}
 	choice := in.Choices[0]
 	id := anthropicMessageID(in.ID)
-	content, err := assistantToAnthropic(choice.Message, strings.TrimPrefix(id, "msg_"), nil)
+	content, err := assistantToAnthropic(choice.Message, strings.TrimPrefix(id, "msg_"), nil, Dropped{})
 	if err != nil {
 		return nil, fmt.Errorf("translate: reading the OpenAI reply: %w", err)
 	}

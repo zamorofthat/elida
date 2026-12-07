@@ -27,6 +27,7 @@ type OpenAIStreamToAnthropic struct {
 	// written, or -1. Anthropic clients read one block at a time.
 	next, open  int
 	openTool    *streamedCall
+	heldText    strings.Builder       // text waiting for the open call to finish
 	calls       map[int]*streamedCall // the latest call at each OpenAI index
 	order       []*streamedCall       // every call, in order of appearance
 	calledTools bool
@@ -38,6 +39,7 @@ type OpenAIStreamToAnthropic struct {
 type streamedCall struct {
 	id, name string
 	held     strings.Builder // arguments not yet written to the client
+	args     strings.Builder // all its arguments so far
 	opened   bool
 	closed   bool
 	complete bool // another call has taken its index: no more is coming
@@ -172,6 +174,12 @@ func (s *OpenAIStreamToAnthropic) start(id string) {
 }
 
 func (s *OpenAIStreamToAnthropic) text(text string) {
+	// Text in the middle of a call's arguments waits for the call: closing
+	// the call here would cut its arguments in half.
+	if s.openTool != nil && s.openTool.unfinished() {
+		s.heldText.WriteString(text)
+		return
+	}
 	if s.open == -1 || s.openTool != nil {
 		// Text after tool calls: the calls come first, as they did.
 		s.writeCalls(true)
@@ -189,8 +197,16 @@ func (s *OpenAIStreamToAnthropic) text(text string) {
 // another, but nothing stops one from interleaving them.
 func (s *OpenAIStreamToAnthropic) toolCall(index int, fragment openAIToolCall) {
 	call := s.calls[index]
-	// Some servers give every call index 0; a new ID means a new call.
-	if call == nil || (fragment.ID != "" && call.id != "" && fragment.ID != call.id) {
+	// Some servers give every call index 0. A fragment starts a new call
+	// when it carries a new ID, or, having no ID to go by, a name: for a
+	// call that was already closed, for a call of another name, or for a
+	// call whose arguments are already whole. (A server that repeats the
+	// name with every fragment repeats it over unfinished arguments.)
+	name := fragment.Function.Name
+	sameID := fragment.ID != "" && call != nil && fragment.ID == call.id
+	newID := fragment.ID != "" && call != nil && call.id != "" && fragment.ID != call.id
+	named := name != "" && call != nil && call.name != "" && !sameID
+	if call == nil || newID || (named && (call.closed || fragment.ID == "" && call.args.Len() > 0 && (name != call.name || !call.unfinished()))) {
 		if call != nil {
 			call.complete = true
 		}
@@ -217,7 +233,26 @@ func (s *OpenAIStreamToAnthropic) toolCall(index int, fragment openAIToolCall) {
 		return
 	}
 	call.held.WriteString(arguments)
+	call.args.WriteString(arguments)
 	s.writeCalls(false)
+	if s.heldText.Len() > 0 && (s.openTool == nil || !s.openTool.unfinished()) {
+		s.writeHeldText()
+	}
+}
+
+// unfinished reports whether the call has arguments that are not yet a
+// whole JSON value.
+func (c *streamedCall) unfinished() bool {
+	return c.args.Len() > 0 && !json.Valid([]byte(c.args.String()))
+}
+
+// writeHeldText writes the text that was waiting for a call to finish.
+func (s *OpenAIStreamToAnthropic) writeHeldText() {
+	text := s.heldText.String()
+	s.heldText.Reset()
+	s.writeCalls(true)
+	s.openBlock(map[string]any{"type": "text", "text": ""})
+	s.emit("content_block_delta", map[string]any{"index": s.open, "delta": map[string]any{"type": "text_delta", "text": text}})
 }
 
 // writeCalls writes what can be written of the tool calls, in the order
@@ -252,8 +287,10 @@ func (s *OpenAIStreamToAnthropic) writeCalls(all bool) {
 			s.emit("content_block_delta", map[string]any{"index": s.open, "delta": map[string]any{"type": "input_json_delta", "partial_json": call.held.String()}})
 			call.held.Reset()
 		}
-		if !all && !call.complete {
-			return // more of this call may come; later calls wait behind it
+		// A call whose arguments are whole is over once another has
+		// begun; until then more of it may come, and later calls wait.
+		if !all && !call.complete && (n == len(s.order)-1 || call.args.Len() == 0 || call.unfinished()) {
+			return
 		}
 		s.closeBlock()
 	}
@@ -285,6 +322,9 @@ func (s *OpenAIStreamToAnthropic) end() {
 	}
 	s.start("")
 	s.writeCalls(true)
+	if s.heldText.Len() > 0 {
+		s.writeHeldText()
+	}
 	s.closeBlock()
 	s.emit("message_delta", map[string]any{
 		"delta": map[string]any{"stop_reason": stopReason(s.finish, s.calledTools), "stop_sequence": nil},
