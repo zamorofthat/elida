@@ -295,7 +295,7 @@ Each step ships on its own and leaves failover working.
    client's error format.
 3. Done. `feat`: `internal/translate` (requests, replies, streams, errors) with
    table, round-trip and golden-stream tests, not wired in.
-4. Done. `feat`: cross-format failover behind `failover.cross_format`: the allow
+4. Built, not yet merged. `feat`: cross-format failover behind `failover.cross_format`: the allow
    list, from-scratch headers, pinned-session translation, `count_tokens`,
    the session record and the dashboard. The README's cross-provider claim
    returns here.
@@ -305,7 +305,27 @@ Each step ships on its own and leaves failover working.
    and the failover record (`failover_events`, `translation_dropped`) is
    kept on the live session and in the control API, not in the SQLite
    session history.
+   Also as built: a fallback of another API that refuses a translated
+   request with 401, 403 or 404, or answers with something that is not a
+   reply, counts as failed, whether the session is moving to it or already
+   pinned there; and `max_tokens_field` sends the reply limit as
+   `max_completion_tokens` for models that only accept that name.
+
+Steps 2, 3 and 4 are built and reviewed but not yet merged; step 4 needs
+2 and 3 first.
 
 ## Open questions
 
-None outstanding; see Decisions.
+None of design; see Decisions. Left to check or decide after delivery:
+
+- **Not yet run against a real model.** Every live check used a fake
+  OpenAI-compatible fallback (with the real Claude Code CLI as the client).
+  A session against a real local model or provider is still to be run.
+- **Which providers reject `max_tokens`.** `max_tokens_field` exists for
+  them, but no provider was called to confirm which need it.
+- **A fallback that stalls after its stream headers.** ELIDA waits for the
+  first event to judge whether the stream is a reply, and that wait has no
+  limit of its own: `first_byte_timeout` covers only the headers. The
+  request is held until the client gives up, as it was before this work.
+- **The failover record is not in session history.** Whether to persist
+  `failover_events` and `translation_dropped` to SQLite.
