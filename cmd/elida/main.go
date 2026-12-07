@@ -529,13 +529,12 @@ func (a *app) enrichRecordFromCaptureBuffer(record *storage.SessionRecord, sessi
 	if a.proxyCaptureBuf == nil || !a.proxyCaptureBuf.HasContent(sessionID) {
 		return
 	}
-	capturedAll := a.proxyCaptureBuf.GetContent(sessionID)
-	if len(record.CapturedContent) > 0 {
-		// Policy captures take priority (they include violation context)
-		return
-	}
-	for _, c := range capturedAll {
-		record.CapturedContent = append(record.CapturedContent, storage.CapturedRequest{
+	// A flagged session already has the policy engine's captures, cut to the
+	// engine's own limit; the buffer has every forwarded request at
+	// storage.max_capture_size. Keep the fuller copy of each.
+	var all []storage.CapturedRequest
+	for _, c := range a.proxyCaptureBuf.GetContent(sessionID) {
+		all = append(all, storage.CapturedRequest{
 			Timestamp:    c.Timestamp,
 			Method:       c.Method,
 			Path:         c.Path,
@@ -544,6 +543,7 @@ func (a *app) enrichRecordFromCaptureBuffer(record *storage.SessionRecord, sessi
 			StatusCode:   c.StatusCode,
 		})
 	}
+	record.CapturedContent = storage.MergeCaptures(all, record.CapturedContent)
 }
 
 // redactRecord applies redaction to all sensitive fields in a session record
