@@ -8,7 +8,7 @@ Session-aware reverse proxy for AI agent governance. Think Session Border Contro
 
 - **Kill runaway agents mid-session** — one API call terminates a session instantly
 - **40+ OWASP LLM Top 10 rules** — prompt injection, PII leaks, tool abuse, all caught in-line
-- **Session-aware failover** — route across providers (OpenAI, Anthropic, Ollama, Mistral) with sticky sessions
+- **Session-aware failover** — retry a failed request on another backend that speaks the same API (OpenAI-compatible, Anthropic or Ollama), with sticky sessions
 - **Complete audit trail** — every session logged with request/response capture and PII redaction
 - **Real-time dashboard** — watch every request, token burn, and policy violation as it happens
 

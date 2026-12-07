@@ -14,7 +14,7 @@ Think Session Border Controller (SBC) from telecom — but instead of managing V
 
 - **Kill runaway agents mid-session** — one API call terminates a session instantly
 - **40+ OWASP LLM Top 10 rules** — prompt injection, PII leaks, tool abuse, all caught in-line
-- **Session-aware failover** — route across providers (OpenAI, Anthropic, Ollama, Mistral) with sticky sessions
+- **Session-aware failover** — retry a failed request on another backend that speaks the same API (OpenAI-compatible, Anthropic or Ollama), with sticky sessions
 - **AI Session Detail Records** — reconstruct full human/agent session timelines, not just isolated tool calls
 - **Real-time dashboard** — watch every request, token burn, and policy violation as it happens
 

@@ -175,6 +175,12 @@ func (fc *FailoverController) RegisterBackend(name, url, backendType string, pri
 
 // SelectFallback chooses the next available backend
 func (fc *FailoverController) SelectFallback(sess *session.Session, failedBackend string) (*Backend, error) {
+	return fc.selectFallback(sess, failedBackend, nil)
+}
+
+// selectFallback is SelectFallback restricted to backends eligible accepts.
+// A nil eligible accepts every backend.
+func (fc *FailoverController) selectFallback(sess *session.Session, failedBackend string, eligible func(*Backend) bool) (*Backend, error) {
 	failedBackends := sess.GetFailedBackends()
 
 	// If explicit fallback order is configured, use it
@@ -186,7 +192,7 @@ func (fc *FailoverController) SelectFallback(sess *session.Session, failedBacken
 			if contains(failedBackends, name) {
 				continue
 			}
-			if backend, ok := fc.backends[name]; ok && backend.Healthy {
+			if backend, ok := fc.backends[name]; ok && backend.Healthy && (eligible == nil || eligible(backend)) {
 				return backend, nil
 			}
 		}
@@ -202,6 +208,9 @@ func (fc *FailoverController) SelectFallback(sess *session.Session, failedBacken
 			continue
 		}
 		if !backend.Healthy {
+			continue
+		}
+		if eligible != nil && !eligible(backend) {
 			continue
 		}
 		if bestBackend == nil || backend.Priority < bestBackend.Priority {
@@ -222,6 +231,20 @@ func (fc *FailoverController) HandleFailover(
 	sess *session.Session,
 	failedBackend string,
 	failureType FailureType,
+) (*Backend, error) {
+	return fc.HandleFailoverAmong(ctx, sess, failedBackend, failureType, nil)
+}
+
+// HandleFailoverAmong is HandleFailover restricted to backends eligible
+// accepts. Backends it rejects are passed over without being recorded as
+// failed, so they do not use up the session's retry budget. A nil eligible
+// accepts every backend.
+func (fc *FailoverController) HandleFailoverAmong(
+	ctx context.Context,
+	sess *session.Session,
+	failedBackend string,
+	failureType FailureType,
+	eligible func(*Backend) bool,
 ) (*Backend, error) {
 	if !fc.config.Enabled {
 		return nil, errors.New("failover not enabled")
@@ -244,7 +267,7 @@ func (fc *FailoverController) HandleFailover(
 	}
 
 	// Select fallback
-	fallback, err := fc.SelectFallback(sess, failedBackend)
+	fallback, err := fc.selectFallback(sess, failedBackend, eligible)
 	if err != nil {
 		return nil, err
 	}
