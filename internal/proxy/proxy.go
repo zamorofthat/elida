@@ -421,6 +421,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// state, not this live struct; see Manager.Persist. TrackRequest also lets
 	// the manager write it periodically while the request runs.
 	defer p.manager.TrackRequest(sess)()
+
+	// A session that failed over stays on its fallback: its requests go
+	// straight there, not to the routed backend first. forwardBody is what
+	// the backend receives (the pinned backend's own model name); policy,
+	// capture and the transcript keep reading the client's requestBody.
+	forwardBody := requestBody
+	if pinned, body, ok := p.pinnedBackend(sess, backend, r, requestBody); ok {
+		backend, forwardBody = pinned, body
+	}
+	// Failover retries start from the client's own body, whichever backend
+	// the first attempt went to.
+	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(requestBody)), nil }
+
 	sess.TouchAndRecord(int64(len(requestBody)), backend.Name)
 	if authClient != "" {
 		sess.SetMetadata("client", authClient)
@@ -649,7 +662,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer span.End()
 
 	// Create the backend request with context
-	backendReq := p.createBackendRequest(r, requestBody, backend).WithContext(ctx)
+	backendReq := p.createBackendRequest(r, forwardBody, backend).WithContext(ctx)
 
 	// Log the request
 	slog.Info("proxying request",
@@ -1044,7 +1057,7 @@ func (p *Proxy) handleStreaming(w http.ResponseWriter, req, clientReq *http.Requ
 		if resp != nil {
 			_ = resp.Body.Close()
 		}
-		fallbackResp, fallbackBackend, ok := p.nextFailoverResponse(failoverRequest(req, clientReq), sess, backend, apiFormat(backend.Type), failureType, 0)
+		fallbackResp, fallbackBackend, ok := p.nextFailoverResponse(failoverRequest(req, clientReq), sess, backend, apiFormat(backend.Type), failureType, nil)
 		if !ok {
 			slog.Warn("failover exhausted: no backend could serve the stream",
 				"session_id", sess.ID,
@@ -1711,14 +1724,60 @@ func (p *Proxy) ReverseProxy() *httputil.ReverseProxy {
 
 // failoverRequest returns the request failover starts from: the client's own
 // URL and headers, so nothing the primary backend's request added (its base
-// path, its injected API key) carries over to a fallback, with the body of
-// backendReq, which can be re-read through GetBody after the failed attempt.
+// path, its injected API key) carries over to a fallback. The body is the
+// client's own too when it can be re-read (a pinned session's backend request
+// carries the pinned backend's model name), otherwise backendReq's, which
+// GetBody re-reads after the failed attempt.
 func failoverRequest(backendReq, clientReq *http.Request) *http.Request {
 	out := backendReq.Clone(backendReq.Context())
 	u := *clientReq.URL
 	out.URL = &u
 	out.Header = clientReq.Header.Clone()
+	if clientReq.GetBody != nil {
+		if body, err := clientReq.GetBody(); err == nil {
+			out.Body, out.GetBody = body, clientReq.GetBody
+		}
+	}
 	return out
+}
+
+// pinnedBackend returns the backend a failed-over session is pinned to and
+// the request body addressed to it, when the pin applies to this request.
+// A pin to the routed backend itself is dropped: the session is back where
+// routing puts it. A pin that cannot serve the request (the backend is gone,
+// speaks another API, or has no compatible model) is ignored for the request.
+func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *http.Request, body []byte) (*router.Backend, []byte, bool) {
+	name := sess.GetPinnedBackend()
+	if name == "" {
+		return nil, nil, false
+	}
+	if name == routed.Name {
+		sess.SetPinnedBackend("")
+		return nil, nil, false
+	}
+	if p.failover == nil || !p.failover.IsEnabled() {
+		return nil, nil, false
+	}
+	model := extractModelFromBody(body)
+	if !p.canFailOverTo(sess, name, apiFormat(routed.Type), model) {
+		return nil, nil, false
+	}
+	pinned, _ := p.router.GetBackend(name)
+	newModel, _ := ResolveFailoverModel(model, pinned)
+
+	src := r.Clone(r.Context())
+	src.Body = io.NopCloser(bytes.NewReader(body))
+	rebuilt, err := GetRehydrator(pinned.Type).Rehydrate(sess.Serialize(), src, newModel)
+	if err != nil {
+		slog.Warn("pinned backend skipped: cannot address the request to it", "session_id", sess.ID, "backend", name, "error", err)
+		return nil, nil, false
+	}
+	pinnedBody, err := io.ReadAll(rebuilt.Body)
+	if err != nil {
+		return nil, nil, false
+	}
+	slog.Debug("request sent to the session's pinned backend", "session_id", sess.ID, "routed", routed.Name, "pinned", name)
+	return pinned, pinnedBody, true
 }
 
 // attemptFailover tries to failover to another backend after a failure and
@@ -1726,7 +1785,7 @@ func failoverRequest(backendReq, clientReq *http.Request) *http.Request {
 // Returns (statusCode, bytesOut, retried); retried is false when no fallback
 // could serve the request and nothing was written.
 func (p *Proxy) attemptFailover(w http.ResponseWriter, originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, failureType FailureType) (int, int64, bool) {
-	resp, fallbackBackend, ok := p.nextFailoverResponse(originalReq, sess, failedBackend, apiFormat(failedBackend.Type), failureType, 0)
+	resp, fallbackBackend, ok := p.nextFailoverResponse(originalReq, sess, failedBackend, apiFormat(failedBackend.Type), failureType, nil)
 	if !ok {
 		return 0, 0, false
 	}
@@ -1789,8 +1848,12 @@ func apiFormat(backendType string) string {
 // clientFormat is the API format of the backend the request was first sent
 // to, which is the format the client speaks; fallbacks of any other format
 // are skipped.
-func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, clientFormat string, failureType FailureType, depth int) (resp *http.Response, backend *router.Backend, ok bool) {
-	if depth >= maxFailoverRetries {
+func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, clientFormat string, failureType FailureType, tried []string) (resp *http.Response, backend *router.Backend, ok bool) {
+	// The backends that have failed for this request, this one last. The
+	// list lives for the request only: a backend that failed for an earlier
+	// request of the session is tried again.
+	tried = append(tried, failedBackend.Name)
+	if len(tried) > maxFailoverRetries {
 		slog.Error("failover exhausted max retries",
 			"session_id", sess.ID,
 			"max_retries", maxFailoverRetries,
@@ -1813,7 +1876,7 @@ func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Se
 	// Get next available backend that can serve this request. Backends that
 	// cannot are passed over here, before selection, so they are neither
 	// contacted nor counted as failed attempts.
-	fallbackInfo, err := p.failover.HandleFailoverAmong(ctx, sess, failedBackend.Name, failureType, func(candidate *Backend) bool {
+	fallbackInfo, err := p.failover.NextFallback(ctx, sess, tried, failureType, func(candidate *Backend) bool {
 		return p.canFailOverTo(sess, candidate.Name, clientFormat, originalModel)
 	})
 	if err != nil {
@@ -1888,7 +1951,7 @@ func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Se
 		failureType := DetectFailure(resp, err)
 		if failureType != FailureNone {
 			// Try next fallback
-			return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
+			return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, tried)
 		}
 		slog.Error("failover request failed",
 			"session_id", sess.ID,
@@ -1906,8 +1969,11 @@ func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Se
 	// recurse to the next backend); chain to the next fallback instead.
 	if failureType := DetectFailure(resp, nil); failureType != FailureNone {
 		_ = resp.Body.Close()
-		return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, depth+1)
+		return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, tried)
 	}
+	// The session stays on the backend that answered: its later requests go
+	// straight there.
+	sess.SetPinnedBackend(fallbackBackend.Name)
 	return resp, fallbackBackend, true
 }
 

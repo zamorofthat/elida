@@ -181,48 +181,86 @@ func (fc *FailoverController) SelectFallback(sess *session.Session, failedBacken
 // selectFallback is SelectFallback restricted to backends eligible accepts.
 // A nil eligible accepts every backend.
 func (fc *FailoverController) selectFallback(sess *session.Session, failedBackend string, eligible func(*Backend) bool) (*Backend, error) {
-	failedBackends := sess.GetFailedBackends()
+	return fc.pickFallback(append(sess.GetFailedBackends(), failedBackend), eligible)
+}
+
+// pickFallback chooses the first healthy, eligible backend not in excluded:
+// by the configured fallback order, then by priority.
+func (fc *FailoverController) pickFallback(excluded []string, eligible func(*Backend) bool) (*Backend, error) {
+	usable := func(b *Backend) bool {
+		return b.Healthy && !contains(excluded, b.Name) && (eligible == nil || eligible(b))
+	}
 
 	// If explicit fallback order is configured, use it
-	if len(fc.config.FallbackOrder) > 0 {
-		for _, name := range fc.config.FallbackOrder {
-			if name == failedBackend {
-				continue
-			}
-			if contains(failedBackends, name) {
-				continue
-			}
-			if backend, ok := fc.backends[name]; ok && backend.Healthy && (eligible == nil || eligible(backend)) {
-				return backend, nil
-			}
+	for _, name := range fc.config.FallbackOrder {
+		if backend, ok := fc.backends[name]; ok && usable(backend) {
+			return backend, nil
 		}
 	}
 
 	// Otherwise, select by priority
 	var bestBackend *Backend
 	for _, backend := range fc.backends {
-		if backend.Name == failedBackend {
-			continue
-		}
-		if contains(failedBackends, backend.Name) {
-			continue
-		}
-		if !backend.Healthy {
-			continue
-		}
-		if eligible != nil && !eligible(backend) {
+		if !usable(backend) {
 			continue
 		}
 		if bestBackend == nil || backend.Priority < bestBackend.Priority {
 			bestBackend = backend
 		}
 	}
-
 	if bestBackend == nil {
 		return nil, errors.New("no available fallback backends")
 	}
-
 	return bestBackend, nil
+}
+
+// NextFallback picks the backend to retry one request on. tried lists the
+// backends that have failed for this request, the one that just failed last;
+// they are passed over, and their number is what max_retries limits. Nothing
+// is remembered between requests: a backend that failed for an earlier
+// request of the session is a candidate again. Backends eligible rejects are
+// passed over without counting as attempts; a nil eligible accepts every
+// backend.
+func (fc *FailoverController) NextFallback(
+	ctx context.Context,
+	sess *session.Session,
+	tried []string,
+	failureType FailureType,
+	eligible func(*Backend) bool,
+) (*Backend, error) {
+	if !fc.config.Enabled {
+		return nil, errors.New("failover not enabled")
+	}
+	if len(tried) == 0 {
+		return nil, errors.New("no failed backend to fail over from")
+	}
+	failed := tried[len(tried)-1]
+	// Kept on the session as a record for operators only.
+	sess.AddFailedBackend(failed)
+
+	slog.Info("failover triggered",
+		"session_id", sess.ID,
+		"failed_backend", failed,
+		"failure_type", failureType.String(),
+		"attempt", len(tried),
+	)
+	if len(tried) > fc.config.MaxRetries {
+		return nil, fmt.Errorf("max failover retries exceeded (%d)", fc.config.MaxRetries)
+	}
+
+	fallback, err := fc.pickFallback(tried, eligible)
+	if err != nil {
+		return nil, err
+	}
+	if fc.config.RetryDelay > 0 {
+		select {
+		case <-time.After(fc.config.RetryDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	slog.Info("failover selected", "session_id", sess.ID, "from", failed, "to", fallback.Name)
+	return fallback, nil
 }
 
 // HandleFailover attempts to failover to another backend

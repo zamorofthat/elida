@@ -138,8 +138,14 @@ type Session struct {
 	Transcript   []Message `json:"transcript,omitempty"`
 	SystemPrompt string    `json:"system_prompt,omitempty"`
 
-	// Failed backends for this session (for failover)
+	// Backends that have failed for this session: a record for operators.
+	// Failover does not exclude a backend because it is listed here.
 	FailedBackends []string `json:"failed_backends,omitempty"`
+
+	// PinnedBackend is the backend this session failed over to. While it is
+	// set the session's requests go straight there, not to the routed
+	// backend. Empty when the session is on its routed backend.
+	PinnedBackend string `json:"pinned_backend,omitempty"`
 }
 
 // ToolCallRecord tracks a single tool/function call
@@ -909,6 +915,20 @@ func (s *Session) AddFailedBackend(backend string) {
 	s.FailedBackends = append(s.FailedBackends, backend)
 }
 
+// GetPinnedBackend returns the backend the session is pinned to, or "".
+func (s *Session) GetPinnedBackend() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.PinnedBackend
+}
+
+// SetPinnedBackend pins the session to a backend; "" removes the pin.
+func (s *Session) SetPinnedBackend(backend string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.PinnedBackend = backend
+}
+
 // GetFailedBackends returns the list of failed backends
 func (s *Session) GetFailedBackends() []string {
 	s.mu.RLock()
@@ -1026,5 +1046,6 @@ func (s *Session) Snapshot() Session {
 		snap.FailedBackends = make([]string, len(s.FailedBackends))
 		copy(snap.FailedBackends, s.FailedBackends)
 	}
+	snap.PinnedBackend = s.PinnedBackend
 	return snap
 }

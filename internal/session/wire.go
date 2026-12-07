@@ -56,6 +56,7 @@ type sessionData struct {
 	ToolCallCounts  map[string]int `json:"tool_call_counts,omitempty"`
 	ToolCallHistory []toolCallWire `json:"tool_call_history,omitempty"`
 	FailedBackends  []string       `json:"failed_backends,omitempty"`
+	PinnedBackend   string         `json:"pinned_backend,omitempty"`
 
 	// The shadow structs are numbers, enums, identifiers and timestamps;
 	// TestSemanticShadow_CarriesNoContentFields proves the first content-free.
@@ -117,6 +118,7 @@ func sessionToData(sess *Session) *sessionData {
 		ToolCalls:         sess.ToolCalls,
 		ToolCallCounts:    maps.Clone(sess.ToolCallCounts),
 		FailedBackends:    slices.Clone(sess.FailedBackends),
+		PinnedBackend:     sess.PinnedBackend,
 		SemanticShadow:    slices.Clone(sess.SemanticShadow),
 		CorrelationShadow: cloneCorrelationShadow(sess.CorrelationShadow),
 
@@ -169,6 +171,7 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 		ToolCalls:         sd.ToolCalls,
 		ToolCallCounts:    sd.ToolCallCounts,
 		FailedBackends:    sd.FailedBackends,
+		PinnedBackend:     sd.PinnedBackend,
 		SemanticShadow:    clampHead(sd.SemanticShadow, MaxSemanticShadow),
 		CorrelationShadow: clampHead(sd.CorrelationShadow, MaxCorrelationShadow),
 

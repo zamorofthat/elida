@@ -730,6 +730,20 @@ func (m *Manager) Resume(id string) bool {
 	return true
 }
 
+// Unpin removes a session's failover pin, so its next request goes through
+// normal routing again. It reports whether the session was pinned.
+func (m *Manager) Unpin(id string) bool {
+	sess, ok := m.store.Get(id)
+	if !ok || sess.GetPinnedBackend() == "" {
+		return false
+	}
+	from := sess.GetPinnedBackend()
+	sess.SetPinnedBackend("")
+	m.store.Put(sess)
+	slog.Info("session unpinned", "session_id", id, "was_pinned_to", from)
+	return true
+}
+
 // Terminate permanently kills a session (cannot be resumed)
 // Use this for malicious or runaway agents
 func (m *Manager) Terminate(id string) bool {

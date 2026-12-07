@@ -63,6 +63,7 @@ func fullWireSession() *Session {
 		Messages:          []Message{{Role: "user", Content: "hi", Timestamp: wireTime(4)}},
 		SystemPrompt:      "be nice",
 		FailedBackends:    []string{"b9"},
+		PinnedBackend:     "b7",
 	}
 	for i := 0; i < maxToolCallHistory; i++ {
 		s.ToolCallHistory = append(s.ToolCallHistory, ToolCallRecord{

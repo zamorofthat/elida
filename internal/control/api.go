@@ -864,6 +864,8 @@ func (h *Handler) handleSession(w http.ResponseWriter, r *http.Request) {
 			h.terminateSession(w, sessionID)
 		case "resume":
 			h.resumeSession(w, sessionID)
+		case "unpin":
+			h.unpinSession(w, sessionID)
 		default:
 			http.Error(w, "Unknown action", http.StatusBadRequest)
 		}
@@ -950,6 +952,21 @@ func (h *Handler) killSession(w http.ResponseWriter, r *http.Request, id string)
 	}
 }
 
+// unpinSession handles POST /control/sessions/{id}/unpin: a session that
+// failed over stays on its fallback; this sends its next request back
+// through normal routing.
+func (h *Handler) unpinSession(w http.ResponseWriter, id string) {
+	if _, ok := h.manager.Get(id); !ok {
+		http.Error(w, "Session not found", http.StatusNotFound)
+		return
+	}
+	status := "not_pinned"
+	if h.manager.Unpin(id) {
+		status = "unpinned"
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": status, "session_id": id})
+}
+
 // resumeSession handles POST /control/sessions/{id}/resume
 func (h *Handler) resumeSession(w http.ResponseWriter, id string) {
 	slog.Info("resume request received", "session_id", id)
@@ -1025,6 +1042,7 @@ type SessionInfo struct {
 	RiskScore      float64        `json:"risk_score,omitempty"`
 	CurrentAction  string         `json:"current_action,omitempty"`
 	FailedBackends []string       `json:"failed_backends,omitempty"`
+	PinnedBackend  string         `json:"pinned_backend,omitempty"`
 	Terminated     bool           `json:"terminated,omitempty"`
 	MessageCount   int            `json:"message_count"`
 
@@ -1080,6 +1098,7 @@ func (h *Handler) buildSessionInfo(snap *session.Session, sess *session.Session)
 		TokensOut:      snap.TokensOut,
 		TokensCached:   snap.TokensCached,
 		FailedBackends: snap.FailedBackends,
+		PinnedBackend:  snap.PinnedBackend,
 		Terminated:     snap.Terminated,
 		MessageCount:   len(snap.Messages),
 	}
