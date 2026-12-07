@@ -83,6 +83,27 @@ func TestStreamUsageIgnoresStreamsWithoutUsage(t *testing.T) {
 	}
 }
 
+// The part of the prompt served from the provider's cache is reported apart
+// from the total, so the two can be told apart. Anthropic names it
+// cache_read_input_tokens; the OpenAI APIs put it in the usage details.
+func TestUsageReportsCachedPromptTokens(t *testing.T) {
+	cases := map[string]*TokenUsage{
+		"anthropic stream": collect(anthropicUsageStream),
+		"openai stream":    collect(`data: {"choices":[],"usage":{"prompt_tokens":3112,"completion_tokens":9,"total_tokens":3121,"prompt_tokens_details":{"cached_tokens":3000}}}` + "\n\n"),
+		"responses stream": collect(`data: {"type":"response.completed","response":{"usage":{"input_tokens":3112,"output_tokens":8,"input_tokens_details":{"cached_tokens":3000}}}}` + "\n\n"),
+		"anthropic body":   ExtractTokenUsage([]byte(`{"type":"message","usage":{"input_tokens":12,"cache_creation_input_tokens":100,"cache_read_input_tokens":3000,"output_tokens":57}}`)),
+		"openai body":      ExtractTokenUsage([]byte(`{"choices":[],"usage":{"prompt_tokens":3112,"completion_tokens":9,"total_tokens":3121,"prompt_tokens_details":{"cached_tokens":3000}}}`)),
+	}
+	for name, got := range cases {
+		if got == nil || got.PromptTokens != 3112 || got.CachedTokens != 3000 {
+			t.Errorf("%s: usage = %+v, want 3112 prompt tokens of which 3000 cached", name, got)
+		}
+	}
+	if got := collect(openAIUsageStream); got == nil || got.CachedTokens != 0 {
+		t.Errorf("a reply that reports no cached tokens: usage = %+v, want 0 cached", got)
+	}
+}
+
 // A non-streaming Anthropic reply counts cached prompt tokens the same way.
 func TestExtractTokenUsageCountsAnthropicCachedPromptTokens(t *testing.T) {
 	wantUsage(t, ExtractTokenUsage([]byte(`{"type":"message","usage":{"input_tokens":12,"cache_creation_input_tokens":100,"cache_read_input_tokens":3000,"output_tokens":57}}`)), 3112, 57)
@@ -101,7 +122,22 @@ func streamedSessionTokens(t *testing.T, p *Proxy, path, body string) (in, out i
 	if len(all) != 1 {
 		t.Fatalf("got %d sessions, want 1", len(all))
 	}
-	return all[0].GetTokens()
+	in, out = all[0].GetTokens()
+	if snap := all[0].Snapshot(); snap.TokensCached > in {
+		t.Errorf("cached tokens %d exceed prompt tokens %d", snap.TokensCached, in)
+	}
+	return in, out
+}
+
+func TestStreamedReplyAddsItsCachedTokensToTheSession(t *testing.T) {
+	backend, _ := recordingBackendWithType(t, http.StatusOK, "text/event-stream", anthropicUsageStream)
+	p := newFailoverProxy(t, []failoverBackend{
+		{name: "anthropic", srv: backend, cfg: config.BackendConfig{URL: backend.URL, Type: "anthropic", Default: true}},
+	})
+	streamedSessionTokens(t, p, "/v1/messages", `{"model":"claude-x","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if got := p.manager.ListAll()[0].Snapshot().TokensCached; got != 3000 {
+		t.Errorf("session cached tokens = %d, want 3000", got)
+	}
 }
 
 // Agents always stream, so a session's token counts must come from streams.

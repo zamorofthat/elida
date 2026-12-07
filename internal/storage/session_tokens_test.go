@@ -17,22 +17,22 @@ func TestSessionTokensAreSavedToHistory(t *testing.T) {
 	defer store.Close()
 
 	now := time.Now()
-	if err = store.SaveSession(SessionRecord{ID: "s1", State: "timeout", StartTime: now.Add(-time.Minute), EndTime: now, Backend: "b", ClientAddr: "c", TokensIn: 4072, TokensOut: 60}); err != nil {
+	if err = store.SaveSession(SessionRecord{ID: "s1", State: "timeout", StartTime: now.Add(-time.Minute), EndTime: now, Backend: "b", ClientAddr: "c", TokensIn: 4072, TokensOut: 60, TokensCached: 4000}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.GetSession("s1")
 	if err != nil || got == nil {
 		t.Fatalf("GetSession: %v %v", got, err)
 	}
-	if got.TokensIn != 4072 || got.TokensOut != 60 {
-		t.Errorf("GetSession tokens = %d / %d, want 4072 / 60", got.TokensIn, got.TokensOut)
+	if got.TokensIn != 4072 || got.TokensOut != 60 || got.TokensCached != 4000 {
+		t.Errorf("GetSession tokens = %d / %d (%d cached), want 4072 / 60 (4000 cached)", got.TokensIn, got.TokensOut, got.TokensCached)
 	}
 	list, err := store.ListSessions(ListSessionsOptions{Limit: 10})
 	if err != nil || len(list) != 1 {
 		t.Fatalf("ListSessions: %d %v", len(list), err)
 	}
-	if list[0].TokensIn != 4072 || list[0].TokensOut != 60 {
-		t.Errorf("ListSessions tokens = %d / %d, want 4072 / 60", list[0].TokensIn, list[0].TokensOut)
+	if list[0].TokensIn != 4072 || list[0].TokensOut != 60 || list[0].TokensCached != 4000 {
+		t.Errorf("ListSessions tokens = %d / %d (%d cached), want 4072 / 60 (4000 cached)", list[0].TokensIn, list[0].TokensOut, list[0].TokensCached)
 	}
 }
 
@@ -54,7 +54,7 @@ func TestSessionTokenColumnsAreAddedToAnExistingDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, col := range []string{"tokens_in", "tokens_out"} {
+	for _, col := range []string{"tokens_in", "tokens_out", "tokens_cached"} {
 		if _, err = db.Exec("ALTER TABLE sessions DROP COLUMN " + col); err != nil {
 			t.Fatalf("dropping %s to imitate an old database: %v", col, err)
 		}

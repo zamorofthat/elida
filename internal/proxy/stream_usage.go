@@ -15,6 +15,7 @@ import (
 type streamUsage struct {
 	pending []byte
 	in, out int64
+	cached  int64
 	found   bool
 }
 
@@ -28,6 +29,19 @@ type usageCounts struct {
 	CacheReadTokens     int64 `json:"cache_read_input_tokens"`
 	PromptTokens        int64 `json:"prompt_tokens"`
 	CompletionTokens    int64 `json:"completion_tokens"`
+	// The OpenAI APIs report the cached part of the prompt in a details
+	// object: prompt_tokens_details (chat) or input_tokens_details (responses).
+	PromptDetails struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	InputDetails struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+}
+
+// cached is the part of prompt() served from the provider's prompt cache.
+func (u *usageCounts) cached() int64 {
+	return u.CacheReadTokens + u.PromptDetails.CachedTokens + u.InputDetails.CachedTokens
 }
 
 func (u *usageCounts) prompt() int64 {
@@ -85,21 +99,22 @@ func (c *streamUsage) addLine(line []byte) {
 	if json.Unmarshal(line, &v) != nil {
 		return
 	}
-	c.see(v.PromptEvalCount, v.EvalCount)
+	c.see(v.PromptEvalCount, v.EvalCount, 0)
 	for _, u := range []*usageCounts{v.Usage, v.Message.Usage, v.Response.Usage} {
 		if u != nil {
-			c.see(u.prompt(), u.completion())
+			c.see(u.prompt(), u.completion(), u.cached())
 		}
 	}
 }
 
-func (c *streamUsage) see(in, out int64) {
+func (c *streamUsage) see(in, out, cached int64) {
 	if in <= 0 && out <= 0 {
 		return
 	}
 	c.found = true
 	c.in = max(c.in, in)
 	c.out = max(c.out, out)
+	c.cached = max(c.cached, cached)
 }
 
 // Usage returns the reply's token usage, or nil when the stream reported
@@ -112,7 +127,7 @@ func (c *streamUsage) Usage() *TokenUsage {
 	if !c.found {
 		return nil
 	}
-	return &TokenUsage{PromptTokens: c.in, CompletionTokens: c.out, TotalTokens: c.in + c.out}
+	return &TokenUsage{PromptTokens: c.in, CompletionTokens: c.out, TotalTokens: c.in + c.out, CachedTokens: min(c.cached, c.in)}
 }
 
 // streamedTokenUsage reads the usage out of a stream held in full.

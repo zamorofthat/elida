@@ -12,6 +12,9 @@ type TokenUsage struct {
 	PromptTokens     int64 `json:"prompt_tokens"`
 	CompletionTokens int64 `json:"completion_tokens"`
 	TotalTokens      int64 `json:"total_tokens"`
+	// CachedTokens is the part of PromptTokens the provider served from its
+	// prompt cache.
+	CachedTokens int64 `json:"cached_tokens,omitempty"`
 }
 
 // ToolCallInfo represents extracted tool/function call information
@@ -36,9 +39,8 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 	// Try OpenAI format
 	var openaiResp struct {
 		Usage struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
-			CompletionTokens int64 `json:"completion_tokens"`
-			TotalTokens      int64 `json:"total_tokens"`
+			usageCounts
+			TotalTokens int64 `json:"total_tokens"`
 		} `json:"usage"`
 	}
 	if json.Unmarshal(body, &openaiResp) == nil && openaiResp.Usage.TotalTokens > 0 {
@@ -46,6 +48,7 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 			PromptTokens:     openaiResp.Usage.PromptTokens,
 			CompletionTokens: openaiResp.Usage.CompletionTokens,
 			TotalTokens:      openaiResp.Usage.TotalTokens,
+			CachedTokens:     openaiResp.Usage.cached(),
 		}
 	}
 
@@ -60,6 +63,7 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 				PromptTokens:     u.prompt(),
 				CompletionTokens: u.completion(),
 				TotalTokens:      u.prompt() + u.completion(),
+				CachedTokens:     u.cached(),
 			}
 		}
 	}
@@ -86,6 +90,7 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 func addTokenUsage(sess *session.Session, u *TokenUsage) {
 	if u != nil {
 		sess.AddTokens(u.PromptTokens, u.CompletionTokens)
+		sess.AddCachedTokens(u.CachedTokens)
 	}
 }
 

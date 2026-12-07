@@ -425,6 +425,7 @@ func (a *app) initSessionEndCallback() {
 			BytesOut:     snap.BytesOut,
 			TokensIn:     snap.TokensIn,
 			TokensOut:    snap.TokensOut,
+			TokensCached: snap.TokensCached,
 			Backend:      snap.Backend,
 			ClientAddr:   snap.ClientAddr,
 			Metadata:     snap.Metadata,
