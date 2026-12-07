@@ -2,9 +2,14 @@ import { apiFetch } from './apiFetch'
 
 const SEVERITY_RANK = { info: 1, warning: 2, critical: 3 }
 
+// maxSeverity mirrors the engine's calculateMaxSeverity: the highest
+// source-weighted severity among violations that contributed risk. Rows stored
+// before the weighted severity was kept fall back to the rule's own.
 function maxSeverity(violations) {
-  return (violations || []).reduce(
-    (max, v) => ((SEVERITY_RANK[v.severity] || 0) > (SEVERITY_RANK[max] || 0) ? v.severity : max), '')
+  return (violations || [])
+    .filter(v => !v.evidence_only)
+    .map(v => v.effective_severity || v.severity)
+    .reduce((max, sev) => ((SEVERITY_RANK[sev] || 0) > (SEVERITY_RANK[max] || 0) ? sev : max), 'info')
 }
 
 // mergeFlagged combines the engine's live flagged sessions with flagged

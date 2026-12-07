@@ -409,8 +409,17 @@ export function SessionDetailModal({ session, onClose, onKill }) {
         .catch(() => { newest('turns', t, () => setTurns(prev => prev || [])) })
         .then(() => { if (attempt === EAGER) h.eager = false })
     }
+    // The engine drops its flag data when a session ends, so for a session
+    // that was already over when the modal opened it can only answer 404
+    // (history has the violations). It is still asked when the session list
+    // showed a policy entry retained past the end (a block or a risk score).
+    const askEngine = !session.state || session.state === 'active' ||
+      !!session.current_action || (session.risk_score || 0) > 0
     const refreshHeavy = (sig, first) => {
-      for (const [h, fetch] of [[heavy.flagged, fetchFlagged], [heavy.turns, fetchTurns]]) {
+      const halves = askEngine
+        ? [[heavy.flagged, fetchFlagged], [heavy.turns, fetchTurns]]
+        : [[heavy.turns, fetchTurns]]
+      for (const [h, fetch] of halves) {
         if (h.sig === EAGER) h.sig = sig // adopt the first detail's signal
         else if (h.sig !== sig && !(first && h.eager)) fetch(sig) // the eager fetch in flight commits the first signal
       }
@@ -435,7 +444,7 @@ export function SessionDetailModal({ session, onClose, onKill }) {
         })
         .catch(() => {})
 
-      if (first) { fetchFlagged(EAGER); fetchTurns(EAGER) }
+      if (first) { if (askEngine) fetchFlagged(EAGER); fetchTurns(EAGER) }
     }
 
     pollLive(true)
@@ -502,6 +511,9 @@ export function SessionDetailModal({ session, onClose, onKill }) {
   const hasEvidence = evidenceCount > 0 || semanticShadow.length > 0 || correlationShadow.length > 0
   const showEvidence = hasEvidence
   const riskScore = flagged?.risk_score || s.risk_score || 0
+  // The messages in the conversation shown below; the session's own counter
+  // is only filled for clients that send their history explicitly.
+  const messageCount = Math.max(s.message_count || 0, (turns || []).filter(t => t.type === 'message').length)
   const currentAction = flagged?.current_action || s.current_action || ''
 
   // Compute tool summary from session data
@@ -575,7 +587,7 @@ export function SessionDetailModal({ session, onClose, onKill }) {
           </div>
           <div class="detail-metric">
             <span class="detail-metric-label">Messages</span>
-            <span class="detail-metric-value">{s.message_count || 0}</span>
+            <span class="detail-metric-value">{messageCount}</span>
           </div>
           <div class="detail-metric">
             <span class="detail-metric-label">Tools</span>
@@ -641,6 +653,14 @@ export function SessionDetailModal({ session, onClose, onKill }) {
                     <div class="detail-violation-header">
                       <SeverityBadge severity={v.severity} />
                       <strong>{v.rule_name}</strong>
+                      {v.effective_severity && v.effective_severity !== v.severity && (
+                        <span
+                          class="detail-violation-weighted"
+                          title="A rule's severity is weighted by where the matched text came from. This is the severity counted for the session."
+                        >
+                          counted as {v.effective_severity}{v.source_role ? ` (from ${v.source_role})` : ''}
+                        </span>
+                      )}
                       <span class="detail-violation-time">
                         {v.timestamp ? new Date(v.timestamp).toLocaleTimeString() : ''}
                       </span>

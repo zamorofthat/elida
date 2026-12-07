@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
 import { formatBytes, formatDuration, formatDurationStr, truncateId, userAgentInfo, formatRisk } from '../utils'
-import { StateBadge, FingerprintBadge } from './shared/Badge'
+import { StateBadge, FingerprintBadge, SeverityBadge } from './shared/Badge'
 import { SessionTurns } from './SessionTurns'
 import { KillControl, killBlockLabel } from './KillControl'
 
@@ -26,7 +26,9 @@ function DurationTicker({ startTime, durationMs, duration, state }) {
   return <span class="mono duration">{formatDurationStr(duration)}</span>
 }
 
-export function SessionRow({ session, onKill, onViewDetail }) {
+// flagSeverity is the highest severity the session was flagged at. It stands
+// in for the risk score once the session has ended and the score is gone.
+export function SessionRow({ session, flagSeverity, onKill, onViewDetail }) {
   const [expanded, setExpanded] = useState(false)
 
   const formatBackends = (s) => {
@@ -44,7 +46,9 @@ export function SessionRow({ session, onKill, onViewDetail }) {
 
   const ua = userAgentInfo(session.metadata)
   const riskScore = formatRisk(session.risk_score)
-  const riskClass = riskScore >= 30 ? 'risk-high' : riskScore >= 10 ? 'risk-med' : ''
+  const showFlag = !(riskScore > 0) && !!flagSeverity
+  const riskClass = riskScore >= 30 ? 'risk-high' : riskScore >= 10 ? 'risk-med'
+    : !showFlag ? '' : flagSeverity === 'critical' ? 'risk-high' : flagSeverity === 'warning' ? 'risk-med' : ''
 
   return (
     <div class={'session-row-wrapper' + (expanded ? ' expanded' : '')}>
@@ -84,6 +88,11 @@ export function SessionRow({ session, onKill, onViewDetail }) {
           {riskScore > 0 && (
             <span class={'session-row-risk ' + riskClass}>
               {riskScore}
+            </span>
+          )}
+          {showFlag && (
+            <span class="session-row-flag" title="Flagged by policy">
+              <SeverityBadge severity={flagSeverity} />
             </span>
           )}
           <FingerprintBadge bucket={session.fingerprint_bucket} distance={session.fingerprint_distance} />
