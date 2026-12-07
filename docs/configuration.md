@@ -364,7 +364,9 @@ client yet and one of these happens:
   starts answering, so a long pause in the middle of a stream is not a failure. Non-streaming
   requests are exempt: their headers arrive only when the whole reply is ready, so a slow one is
   a model at work. Set it comfortably above the slowest start you expect, for example a local
-  model that has to load before it answers.
+  model that has to load before it answers. For a fallback of another API (see "Failing over to
+  another API"), the same limit also covers the wait for the stream's first event, since ELIDA
+  reads that event to tell a reply from an error.
 
 Both settings are off by default.
 
@@ -486,7 +488,8 @@ ends in `/v1` is not given a second one), and asks for at most `max_output_token
 
 A backend of another API that refuses a translated request at the door (401, 403 or 404: a wrong
 key, or no chat endpoint under its base path) or answers with something that is not a reply (a web
-page, a stream with no reply in it, a stream nobody asked for) is treated as failed. A session is
+page, a stream with no reply in it, a stream nobody asked for, or, with `first_byte_timeout` set,
+a stream that sends no event within it) is treated as failed. A session is
 not moved to it and the next fallback is tried; a session already pinned to it fails over from it,
 back to its own provider if that has recovered. A misconfigured fallback therefore shows up in the
 log (`failover backend of another API gave no usable reply`), not as a confusing error in the

@@ -318,14 +318,16 @@ Steps 2, 3 and 4 are built and reviewed but not yet merged; step 4 needs
 
 None of design; see Decisions. Left to check or decide after delivery:
 
-- **Not yet run against a real model.** Every live check used a fake
-  OpenAI-compatible fallback (with the real Claude Code CLI as the client).
-  A session against a real local model or provider is still to be run.
+- **Run against one real model only.** Besides the fake fallbacks, the
+  real Claude Code CLI completed a tool-call task through ELIDA against a
+  real local model (`google/gemma-4-e4b` in LM Studio). No hosted
+  OpenAI-compatible provider has been tried.
 - **Which providers reject `max_tokens`.** `max_tokens_field` exists for
   them, but no provider was called to confirm which need it.
 - **A fallback that stalls after its stream headers.** ELIDA waits for the
-  first event to judge whether the stream is a reply, and that wait has no
-  limit of its own: `first_byte_timeout` covers only the headers. The
-  request is held until the client gives up, as it was before this work.
+  first event to judge whether the stream is a reply. With
+  `first_byte_timeout` set, that limit covers this wait too, and a stalled
+  fallback is left for the next one. With it unset (the default) the wait
+  has no limit, as before this work.
 - **The failover record is not in session history.** Whether to persist
   `failover_events` and `translation_dropped` to SQLite.

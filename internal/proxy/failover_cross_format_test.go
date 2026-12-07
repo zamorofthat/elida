@@ -868,3 +868,45 @@ func TestRepliesLeftBehindByFailoverAreClosed(t *testing.T) {
 		}
 	}
 }
+
+// A fallback of another API is judged by its first event, so a stream that
+// sends its headers and then nothing must not hold the request: with
+// first_byte_timeout set, the wait for that event is limited too.
+func TestCrossFormatStreamThatStallsAfterItsHeadersIsLeft(t *testing.T) {
+	primary := newSwitchBackend(t, "application/json", anthropicReply)
+	second := newSwitchBackend(t, "text/event-stream", "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	release := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(release); stalled.Close() })
+	p := newFailoverProxyWith(t, []failoverBackend{
+		{name: "primary", srv: primary.srv, cfg: config.BackendConfig{URL: primary.srv.URL, Type: "anthropic", Default: true, Models: []string{"claude-*"}}},
+		{name: "stalled", srv: stalled, cfg: config.BackendConfig{URL: stalled.URL, Type: "openai", Model: "fb-model", APIKey: "k"}},
+		{name: "second", srv: second.srv, cfg: config.BackendConfig{URL: second.srv.URL, Type: "anthropic", Model: "claude-fb"}},
+	}, func(c *FailoverConfig) {
+		c.CrossFormat, c.CrossFormatAllow = true, []string{"stalled"}
+		c.FallbackOrder = []string{"primary", "stalled", "second"}
+		c.FirstByteTimeout = 300 * time.Millisecond
+	})
+	primary.down.Store(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	w := serve(p, claudeRequest(true).WithContext(ctx))
+
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "msg_2") || time.Since(start) > 2*time.Second {
+		t.Errorf("status=%d after %v body=%s; want the second fallback's stream within the limit", w.Code, time.Since(start).Round(time.Millisecond), w.Body.String())
+	}
+	sess, _ := p.manager.Get("s1")
+	if pinned := sess.GetPinnedBackend(); pinned != "second" {
+		t.Errorf("pinned to %q, want second", pinned)
+	}
+}

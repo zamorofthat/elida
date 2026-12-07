@@ -274,8 +274,20 @@ func translateReply(resp *http.Response) (ok bool) {
 		resp.Header, resp.ContentLength = header, -1
 		stream := &translatedStream{src: resp.Body, conv: conv, sess: cf.sess}
 		resp.Body = stream
-		// Whether this is a reply at all shows in its first event.
+		// Whether this is a reply at all shows in its first event. A
+		// backend that sends its headers and then nothing would hold the
+		// request here, so the first-byte limit covers this wait too:
+		// when it runs out the stream is closed, which ends the wait.
+		var timer *time.Timer
+		if limit, _ := resp.Request.Context().Value(firstByteLimitKey{}).(time.Duration); limit > 0 {
+			src := stream.src
+			timer = time.AfterFunc(limit, func() { _ = src.Close() })
+		}
 		ok = stream.startsAsAReply(toAnthropic)
+		if timer != nil && !timer.Stop() {
+			slog.Warn("backend of another API sent no event within first_byte_timeout", "session_id", cf.sess.ID)
+			ok = false
+		}
 		return ok
 	}
 
