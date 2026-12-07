@@ -435,11 +435,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A request that is not the chat call cannot be translated for a
 	// backend of another API; once the session's gates below have passed,
 	// ELIDA answers it itself.
-	answerWithoutBackend := false
+	answeredFor := "" // the pinned backend, when ELIDA answers instead of it
 	if pinned, body, ok := p.pinnedBackend(sess, backend, r, requestBody); ok {
 		backend, forwardBody = pinned, body
 	} else if !isChatRequest(r, clientFormat) {
-		answerWithoutBackend = p.pinnedToAnotherFormat(sess, backend, requestBody)
+		answeredFor = p.pinnedToAnotherFormat(sess, backend, requestBody)
 	}
 	// Failover retries start from the client's own body, whichever backend
 	// the first attempt went to.
@@ -448,8 +448,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A request ELIDA answers itself is sent to no backend; it belongs
 	// with the backend the session is on.
 	activityBackend := backend.Name
-	if answerWithoutBackend {
-		activityBackend = sess.GetPinnedBackend()
+	if answeredFor != "" {
+		activityBackend = answeredFor
 	}
 	sess.TouchAndRecord(int64(len(requestBody)), activityBackend)
 	if authClient != "" {
@@ -484,7 +484,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if answerWithoutBackend {
+	if answeredFor != "" {
 		p.answerWithoutBackend(w, r, sess, clientFormat, requestBody)
 		return
 	}
@@ -966,6 +966,9 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
 		statusCode, bytesOut, retried := p.attemptFailover(w, failoverRequest(req, clientReq), sess, backend, clientFormat, failureType)
 		if retried {
+			// The failed backend's reply was replaced; give its
+			// connection back.
+			closeResponse(resp)
 			return statusCode, bytesOut
 		}
 	}

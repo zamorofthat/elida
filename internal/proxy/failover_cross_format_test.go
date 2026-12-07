@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"elida/internal/config"
 )
@@ -806,5 +808,63 @@ func TestLocallyAnsweredRequestIsNotBookedToTheRoutedBackend(t *testing.T) {
 	after := sess.Snapshot()
 	if after.Backend != "fallback" || after.BackendsUsed["primary"] != before.BackendsUsed["primary"] {
 		t.Errorf("backend=%q used=%v (before %v), want the request kept off the primary's books", after.Backend, after.BackendsUsed, before.BackendsUsed)
+	}
+}
+
+// What a reply says is not what it is: text that mentions an error event is
+// still a reply.
+func TestCrossFormatStreamThatTalksAboutErrorsIsAReply(t *testing.T) {
+	stream := `data: {"id":"c9","choices":[{"index":0,"delta":{"role":"assistant","content":"SSE sends\nevent: error\non failure, and \"error\": in JSON"}}]}` + "\n\n" +
+		`data: {"id":"c9","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+	stream = strings.ReplaceAll(stream, "SSE sends\nevent: error\non", `SSE sends\nevent: error\non`)
+	p, primary, _ := crossPair(t, http.StatusOK, "text/event-stream", stream, allowCrossFormat("fallback"), approvedFallback)
+	primary.down.Store(true)
+
+	w := serve(p, claudeRequest(true))
+
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "event: message_stop") || !strings.Contains(w.Body.String(), "on failure") {
+		t.Errorf("status=%d body=%s, want the reply relayed", w.Code, w.Body.String())
+	}
+}
+
+// Every reply that is not relayed must be closed, or its connection is
+// never given back: with one connection allowed, the next request to the
+// fallback would wait for it forever.
+func TestRepliesLeftBehindByFailoverAreClosed(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		primary := newSwitchBackend(t, "application/json", anthropicReply)
+		var refuse atomic.Bool
+		var calls atomic.Int32
+		fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if refuse.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":{"message":"bad key"}}`)
+				return
+			}
+			_, _ = io.WriteString(w, openAIReply)
+		}))
+		t.Cleanup(fallback.Close)
+		p := newFailoverProxyWith(t, []failoverBackend{
+			{name: "primary", srv: primary.srv, cfg: config.BackendConfig{URL: primary.srv.URL, Type: "anthropic", Default: true, Models: []string{"claude-*"}}},
+			{name: "fallback", srv: fallback, cfg: config.BackendConfig{URL: fallback.URL, Type: "openai", Model: "fb-model", APIKey: "k"}},
+		}, allowCrossFormat("fallback"))
+		backend, _ := p.router.GetBackend("fallback")
+		backend.Transport.MaxConnsPerHost = 1
+		primary.down.Store(true)
+		serve(p, claudeRequest(false))
+		primary.down.Store(false)
+		refuse.Store(true)
+		serve(p, claudeRequest(stream)) // the fallback refuses; the primary serves
+
+		refuse.Store(false)
+		primary.down.Store(true)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		w := serve(p, claudeRequest(false).WithContext(ctx))
+		cancel()
+		if calls.Load() != 3 || w.Code != http.StatusOK {
+			t.Errorf("stream=%v: the fallback was reached %d times and the last request got %d; a reply was left open", stream, calls.Load(), w.Code)
+		}
 	}
 }

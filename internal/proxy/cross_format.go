@@ -358,7 +358,10 @@ func (t *translatedStream) Read(p []byte) (int, error) {
 func (t *translatedStream) startsAsAReply(toAnthropic bool) bool {
 	t.fill()
 	if toAnthropic {
-		return bytes.Contains(t.ready, []byte("event: message_start")) && !bytes.Contains(t.ready, []byte("event: error"))
+		// Event names are matched only where an event line can start: the
+		// text of a reply is JSON-escaped and never holds a raw newline.
+		lines := append([]byte("\n"), t.ready...)
+		return bytes.Contains(lines, []byte("\nevent: message_start\n")) && !bytes.Contains(lines, []byte("\nevent: error\n"))
 	}
 	return len(t.ready) > 0 && !bytes.Contains(t.ready, []byte(`"error":`))
 }
@@ -389,21 +392,25 @@ func (t *translatedStream) fill() {
 
 func (t *translatedStream) Close() error { return t.src.Close() }
 
-// pinnedToAnotherFormat reports whether the session is pinned to a backend
-// that speaks another API than its client, and the pin would hold for a
-// chat call carrying body. When it would not (the conversation has outgrown
-// the backend, say), the session's requests go to the routed backend.
-func (p *Proxy) pinnedToAnotherFormat(sess *session.Session, routed *router.Backend, body []byte) bool {
+// pinnedToAnotherFormat returns the backend the session is pinned to when
+// that backend speaks another API than its client and the pin would hold
+// for a chat call carrying body, and "" otherwise. When the pin would not
+// hold (the conversation has outgrown the backend, say), the session's
+// requests go to the routed backend.
+func (p *Proxy) pinnedToAnotherFormat(sess *session.Session, routed *router.Backend, body []byte) string {
 	name := sess.GetPinnedBackend()
 	if name == "" || name == routed.Name {
-		return false
+		return ""
 	}
 	pinned, found := p.router.GetBackend(name)
 	clientFormat := apiFormat(routed.Type)
 	if !found || apiFormat(pinned.Type) == clientFormat {
-		return false
+		return ""
 	}
-	return p.canFailOverTo(sess, name, clientFormat, extractModelFromBody(body), int64(len(body)), true)
+	if !p.canFailOverTo(sess, name, clientFormat, extractModelFromBody(body), int64(len(body)), true) {
+		return ""
+	}
+	return name
 }
 
 // answerWithoutBackend answers a request that is not the chat call for a
