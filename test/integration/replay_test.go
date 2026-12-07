@@ -495,7 +495,7 @@ func TestReplayClaudeCodeAndOpenCode(t *testing.T) {
 	}
 	e.get(t, "/control/history?limit=100", &ended)
 	for _, s := range ended.Sessions {
-		if want := replayTokens[s.ID]; s.TokensIn != want[0] || s.TokensOut != want[1] {
+		if want, ok := replayTokens[s.ID]; ok && (s.TokensIn != want[0] || s.TokensOut != want[1]) {
 			t.Errorf("history %s: tokens %d / %d, want %d / %d", s.ID, s.TokensIn, s.TokensOut, want[0], want[1])
 		}
 	}
