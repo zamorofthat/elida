@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // openAIOptionsKept are the OpenAI request fields that reach an Anthropic
@@ -66,7 +67,9 @@ func OpenAIRequestToAnthropic(body []byte, opts RequestOptions) (*Request, error
 				system = append(system, text)
 			}
 		case "assistant":
-			blocks, err := assistantToAnthropic(m, fmt.Sprintf("request_%d", i), &unanswered)
+			// Results answer the calls of the turn before them.
+			unanswered = nil
+			blocks, err := assistantToAnthropic(m, fmt.Sprintf("request_%d", i), &unanswered, d)
 			if err != nil {
 				return nil, fmt.Errorf("translate: reading message %d: %w", i, err)
 			}
@@ -75,6 +78,14 @@ func OpenAIRequestToAnthropic(body []byte, opts RequestOptions) (*Request, error
 			text, err := openAIText(m.Content, "\n")
 			if err != nil {
 				return nil, fmt.Errorf("translate: reading message %d: %w", i, err)
+			}
+			if parts, _ := openAIParts(m.Content); len(parts) > 0 {
+				for _, part := range parts {
+					if part.Type != "text" {
+						// A tool_result built here carries text only.
+						d["tool_result_image"]++
+					}
+				}
 			}
 			id := ToolIDsAnthropic.Map(m.ToolCallID)
 			if m.ToolCallID == "" && len(unanswered) > 0 {
@@ -97,7 +108,7 @@ func OpenAIRequestToAnthropic(body []byte, opts RequestOptions) (*Request, error
 		last := turns[n-1]
 		if block := last.blocks[len(last.blocks)-1]; block["type"] == "text" {
 			text, _ := block["text"].(string)
-			block["text"] = strings.TrimRight(text, " \t\r\n")
+			block["text"] = strings.TrimRightFunc(text, unicode.IsSpace)
 		}
 	}
 	if len(turns) > 0 && turns[0].role != "user" {
@@ -198,7 +209,7 @@ func imageSource(url string) map[string]any {
 // blocks. A tool call that came without an ID is given one made from scope,
 // which must differ between messages; madeUp, when not nil, collects those
 // IDs so the results that answer them can be matched up.
-func assistantToAnthropic(m openAIMessage, scope string, madeUp *[]string) ([]map[string]any, error) {
+func assistantToAnthropic(m openAIMessage, scope string, madeUp *[]string, d Dropped) ([]map[string]any, error) {
 	text, err := openAIText(m.Content, "")
 	if err != nil {
 		return nil, err
@@ -208,6 +219,11 @@ func assistantToAnthropic(m openAIMessage, scope string, madeUp *[]string) ([]ma
 		blocks = append(blocks, map[string]any{"type": "text", "text": text})
 	}
 	for n, call := range m.ToolCalls {
+		if call.Function.Name == "" {
+			// A tool_use block cannot be written without a name.
+			d["unnamed_tool_call"]++
+			continue
+		}
 		id := ToolIDsAnthropic.Map(call.ID)
 		if call.ID == "" {
 			id = madeUpToolID(scope, n)
@@ -288,6 +304,15 @@ func objectSchema(raw json.RawMessage) json.RawMessage {
 	}
 	if present(probe.Type) {
 		return raw
+	}
+	if len(probe.Type) > 0 {
+		// "type": null. Splicing a type in front would leave two.
+		var schema map[string]json.RawMessage
+		if json.Unmarshal(raw, &schema) != nil {
+			return emptySchema
+		}
+		schema["type"] = json.RawMessage(`"object"`)
+		return marshal(schema)
 	}
 	trimmed := bytes.TrimSpace(raw)
 	rest := bytes.TrimSpace(trimmed[1:])

@@ -234,8 +234,8 @@ request, response, stream (a stateful event converter), and error.
   `tool_addition` blocks that add tools. Their text joins the leading
   system message (not every OpenAI-compatible server accepts a system
   message mid-conversation) and the added tools join `tools`.
-- *A stream that stops early.* If the backend's stream ends without a
-  finish reason, an Anthropic client gets an `error` event and an OpenAI
+- *A stream that stops early.* If the backend's stream ends with
+  neither a finish reason nor `[DONE]`, an Anthropic client gets an `error` event and an OpenAI
   client gets no `finish_reason` and no `[DONE]`. Half a reply is never
   closed as a whole one.
 
