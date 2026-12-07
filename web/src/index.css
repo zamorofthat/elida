@@ -1841,6 +1841,11 @@ body {
   flex-wrap: wrap;
 }
 
+.detail-violation-weighted {
+  font-size: 0.6875rem;
+  color: var(--text-dim);
+}
+
 .detail-violation-time {
   margin-left: auto;
   font-size: 0.6875rem;
