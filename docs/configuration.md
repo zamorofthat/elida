@@ -47,6 +47,8 @@ failover:
   retry_delay: 100ms
   fallback_order: []      # e.g. [openai, anthropic] — set explicitly; see recommendation below
   preserve_model: true
+  first_byte_timeout: 0   # e.g. 30s — a stream with no response by then has failed (0 = no limit)
+  max_retry_after: 0      # e.g. 10s — a 429 asking to wait longer has failed (0 = never)
 
 # Session management
 session:
@@ -325,9 +327,11 @@ failover:
     - primary
     - secondary
   preserve_model: true   # default: true
+  first_byte_timeout: 30s  # default: 0 (no limit) — see "What counts as a failure"
+  max_retry_after: 10s     # default: 0 (never) — see "What counts as a failure"
 ```
 
-When a request fails (5xx, timeout, connection error, or a 429 without `Retry-After`), ELIDA
+When a request fails (see "What counts as a failure" below), ELIDA
 retries it against the next backend in `fallback_order`. The retry preserves the original
 request's conversation (its messages, and any system prompt) so the fallback backend sees the
 same content the client sent — not just an empty prompt. When the session has recorded
@@ -339,6 +343,52 @@ failed request.
 `fallback_order` are still eligible — they're simply tried last, in unspecified (map iteration)
 order. For predictable failover, list every backend you want considered, in priority order.
 
+### What counts as a failure
+
+A backend has failed a request, and the request moves to a fallback, when nothing has reached the
+client yet and one of these happens:
+
+- a connection error or a timeout;
+- a 5xx response;
+- a 429 with no `Retry-After`;
+- a 429 whose `Retry-After` is longer than `failover.max_retry_after`. Providers send `Retry-After`
+  with their rate limits, so without this setting a rate-limited backend never fails over: the
+  client receives the 429. With it, a short wait is still left to the client and a long one moves
+  the session to a fallback. If no fallback can take the request, the client receives the
+  provider's own 429 and `Retry-After`, not a failover error;
+- for streaming requests, no response headers within `failover.first_byte_timeout`. This catches
+  a backend that accepts the connection and then says nothing. The limit ends once the backend
+  starts answering, so a long pause in the middle of a stream is not a failure. Non-streaming
+  requests are exempt: their headers arrive only when the whole reply is ready, so a slow one is
+  a model at work. Set it comfortably above the slowest start you expect, for example a local
+  model that has to load before it answers.
+
+Both settings are off by default.
+
+### A fallback must be large enough
+
+Set `context_window` (in tokens) on a backend to keep failover from sending it a conversation it
+cannot hold. Without it, a request that is too large comes back from the fallback as a 400, and
+the client receives that.
+
+```yaml
+backends:
+  local:
+    url: "http://localhost:1234"
+    type: openai
+    model: "qwen/qwen3-coder"
+    context_window: 32000   # tokens; unset = unknown, treated as large enough
+```
+
+A fallback whose `context_window` is smaller than the request is passed over without being
+contacted (logged as `failover skipped backend: request larger than its context window`). The same
+check applies to a session pinned to a fallback: once the conversation outgrows the pinned
+backend, its requests go back through normal routing.
+
+The size of a request is an estimate. ELIDA scales the request's length by the tokens per byte the
+provider last reported for the session, and before any reply has been counted it assumes four
+bytes per token. It compares the prompt only: leave headroom in `context_window` for the reply.
+
 ### Fallbacks must speak the same API
 
 Failover only retries a request on a backend of the same API format as the one it was first sent
@@ -348,8 +398,7 @@ a backend of another format is skipped (logged as `failover skipped backend: dif
 format`) and never receives the request or the client's credential.
 
 Streaming requests fail over too, as long as the failure happens before anything has been sent
-to the client (a connection error, a 5xx, or a 429 without `Retry-After`); the fallback's stream is
-then relayed in its place. A stream that fails after it has started is not retried.
+to the client; the fallback's stream is then relayed in its place. A stream that fails after it has started is not retried.
 
 The retry is addressed the way normal forwarding is: under the fallback's own base path, with the
 fallback's own `api_key` when one is set, otherwise with the client's credential.
@@ -363,7 +412,8 @@ backend it is pinned to as `pinned_backend`.
 - If the pinned backend itself fails later, failover runs again from there and the pin moves to the
   backend that answered. That can be the original backend: a backend that failed earlier in the
   session is tried again, and `max_retries` counts the hops of one request, not of the session.
-- A pin is ignored for a request the pinned backend cannot serve (no compatible model).
+- A pin is ignored for a request the pinned backend cannot serve (no compatible model, or a
+  conversation larger than its `context_window`).
 - To send a session back through normal routing, for example once the primary has recovered:
 
 ```bash
@@ -406,9 +456,21 @@ forwarding. Decision order:
    in `fallback_order`. This prevents forwarding an untranslated model id to a backend that
    can't understand it (previously a 400 from the target backend).
 
-If every candidate is skipped or fails, the client receives a `502` with a JSON body
-(`{"error":"failover_exhausted","message":"All backends unavailable"}`) instead of the last
-attempted backend's raw response.
+### When no backend can serve the request
+
+If every candidate is skipped or fails, the client receives an error in its own API's format, with
+a status its SDK treats as retryable, so the agent's own retry logic applies:
+
+| Client API | Status | Body |
+|------------|--------|------|
+| Anthropic | `529` | `{"type":"error","error":{"type":"overloaded_error","message":"All backends unavailable (failover_exhausted)"}}` |
+| OpenAI-compatible | `503` | `{"error":{"message":"All backends unavailable (failover_exhausted)","type":"server_error","param":null,"code":"failover_exhausted"}}` |
+| Ollama | `503` | `{"error":"All backends unavailable (failover_exhausted)"}` |
+
+The message always names `failover_exhausted`, which tells this error apart from a provider's own.
+(Earlier versions answered every client with a `502` and ELIDA's own
+`{"error":"failover_exhausted",...}` body.) The one exception is a rate limit that carries
+`Retry-After`: see "What counts as a failure".
 
 ## Proxy Authentication
 

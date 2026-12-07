@@ -923,12 +923,14 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 	resp, err := backend.Transport.RoundTrip(req)
 
 	// Check for failover conditions
-	failureType := DetectFailure(resp, err)
+	failureType := p.detectFailure(resp, err)
 	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
 		statusCode, bytesOut, retried := p.attemptFailover(w, failoverRequest(req, clientReq), sess, backend, failureType)
 		if retried {
 			return statusCode, bytesOut
 		}
+	}
+	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() && !rateLimitedWithRetryAfter(resp) {
 		// Failover was attempted but never produced a usable response: every
 		// candidate was exhausted, skipped as model-incompatible (see
 		// ResolveFailoverModel), or an internal failover step failed. Do NOT
@@ -944,8 +946,10 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 			"original_backend", backend.Name,
 			"failed_backends", sess.GetFailedBackends(),
 		)
-		return p.writeFailoverExhaustedResponse(w)
+		return p.writeFailoverExhaustedResponse(w, apiFormat(backend.Type))
 	}
+	// A rate limit nothing else could take is relayed below as the provider
+	// sent it, Retry-After included, so the client waits as long as asked.
 
 	if err != nil {
 		slog.Error("backend request failed",
@@ -1005,7 +1009,7 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 	sess.AddBytes(0, int64(len(responseBody)))
 
 	// Extract token usage from response
-	addTokenUsage(sess, ExtractTokenUsage(responseBody))
+	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp)
 
 	// Extract tool calls from response (when model decides to call tools)
 	if toolCalls := ExtractToolCallsFromResponse(responseBody); len(toolCalls) > 0 {
@@ -1049,24 +1053,34 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 // request built for backend; clientReq is the request as the client sent it,
 // which failover re-addresses to another backend.
 func (p *Proxy) handleStreaming(w http.ResponseWriter, req, clientReq *http.Request, sess *session.Session, backend *router.Backend) (int, int64) {
-	resp, err := backend.Transport.RoundTrip(req)
+	// A stream's headers arrive as soon as the backend starts answering, so
+	// a backend that has sent none within first_byte_timeout is hung. The
+	// limit travels with the request to every fallback tried for it.
+	if p.failover != nil && p.failover.IsEnabled() {
+		req = withFirstByteLimit(req, p.failover.FirstByteTimeout())
+	}
+	resp, err := roundTripWithin(backend.Transport, req)
 
 	// Nothing has reached the client yet, so a failed backend can still be
 	// swapped for a fallback whose stream is relayed in its place.
-	if failureType := DetectFailure(resp, err); failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
-		if resp != nil {
-			_ = resp.Body.Close()
-		}
+	if failureType := p.detectFailure(resp, err); failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
 		fallbackResp, fallbackBackend, ok := p.nextFailoverResponse(failoverRequest(req, clientReq), sess, backend, apiFormat(backend.Type), failureType, nil)
-		if !ok {
+		switch {
+		case ok:
+			closeResponse(resp)
+			resp, err, backend = fallbackResp, nil, fallbackBackend
+		case rateLimitedWithRetryAfter(resp):
+			// Nothing else could take it: relay the provider's own 429,
+			// Retry-After included, so the client waits as long as asked.
+		default:
+			closeResponse(resp)
 			slog.Warn("failover exhausted: no backend could serve the stream",
 				"session_id", sess.ID,
 				"original_backend", backend.Name,
 				"failed_backends", sess.GetFailedBackends(),
 			)
-			return p.writeFailoverExhaustedResponse(w)
+			return p.writeFailoverExhaustedResponse(w, apiFormat(backend.Type))
 		}
-		resp, err, backend = fallbackResp, nil, fallbackBackend
 	}
 
 	if err != nil {
@@ -1149,7 +1163,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	if tokenUsage == nil {
 		tokenUsage = ExtractTokenUsage(buffer.Bytes())
 	}
-	addTokenUsage(sess, tokenUsage)
+	addTokenUsage(sess, tokenUsage, resp)
 
 	// Scan accumulated response against policy rules
 	if p.policy != nil && len(responseBody) > 0 {
@@ -1262,7 +1276,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// Count the reply's tokens however the stream ends: a reply cut short by
 	// a block, a kill or the client leaving was still paid for.
 	var usage streamUsage
-	defer func() { addTokenUsage(sess, usage.Usage()) }()
+	defer func() { addTokenUsage(sess, usage.Usage(), resp) }()
 	buf := make([]byte, streamReadBufSize)
 
 	for {
@@ -1418,7 +1432,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Count the reply's tokens however the stream ends: a reply cut short by
 	// a block, a kill or the client leaving was still paid for.
 	var usage streamUsage
-	defer func() { addTokenUsage(sess, usage.Usage()) }()
+	defer func() { addTokenUsage(sess, usage.Usage(), resp) }()
 	var totalBytes int64
 
 	// Read and forward chunks
@@ -1690,24 +1704,125 @@ func (p *Proxy) writeBlockedResponse(w http.ResponseWriter, message string, term
 	return http.StatusForbidden, int64(len(body))
 }
 
-// writeFailoverExhaustedResponse writes a JSON 502 response indicating that
-// failover was attempted for this request but no backend could serve it -
-// either the retry-depth safety valve tripped, or the failover controller
-// ran out of viable candidates (including candidates skipped for having no
-// compatible model, see ResolveFailoverModel). Callers use this instead of
-// forwarding the last-attempted backend's raw response, which would
-// otherwise be indistinguishable from failover being disabled entirely.
-func (p *Proxy) writeFailoverExhaustedResponse(w http.ResponseWriter) (int, int64) {
+// failoverExhaustedMessage is what a client reads when no backend could
+// serve its request. It names failover_exhausted so the error can be told
+// apart from a provider's own.
+const failoverExhaustedMessage = "All backends unavailable (failover_exhausted)"
+
+// statusOverloaded is Anthropic's "overloaded" status, which net/http has no
+// name for.
+const statusOverloaded = 529
+
+// writeFailoverExhaustedResponse tells the client that failover was
+// attempted for this request but no backend could serve it - either the
+// retry-depth safety valve tripped, or the failover controller ran out of
+// viable candidates (including candidates skipped for having no compatible
+// model, see ResolveFailoverModel). Callers use this instead of forwarding
+// the last-attempted backend's raw response.
+//
+// The error is written in clientFormat's own shape with a status that
+// format's SDKs retry (an Anthropic overloaded_error with 529, otherwise a
+// 503), so the agent's own retry logic applies.
+func (p *Proxy) writeFailoverExhaustedResponse(w http.ResponseWriter, clientFormat string) (int, int64) {
+	status := http.StatusServiceUnavailable
+	var payload any
+	switch clientFormat {
+	case "anthropic":
+		status = statusOverloaded
+		payload = map[string]any{
+			"type":  "error",
+			"error": map[string]string{"type": "overloaded_error", "message": failoverExhaustedMessage},
+		}
+	case "ollama":
+		payload = map[string]string{"error": failoverExhaustedMessage}
+	default:
+		payload = map[string]any{
+			"error": map[string]any{
+				"message": failoverExhaustedMessage,
+				"type":    "server_error",
+				"param":   nil,
+				"code":    "failover_exhausted",
+			},
+		}
+	}
+	body, _ := json.Marshal(payload)
 	w.Header().Set("Content-Type", "application/json")
-	body, _ := json.Marshal(map[string]string{
-		"error":   "failover_exhausted",
-		"message": "All backends unavailable",
-	})
-	w.WriteHeader(http.StatusBadGateway)
+	w.WriteHeader(status)
 	if _, err := w.Write(body); err != nil {
 		slog.Warn("write failed", "context", "failover_exhausted_response", "error", err)
 	}
-	return http.StatusBadGateway, int64(len(body))
+	return status, int64(len(body))
+}
+
+// detectFailure is DetectFailure with the failover settings applied.
+func (p *Proxy) detectFailure(resp *http.Response, err error) FailureType {
+	if p.failover != nil {
+		return p.failover.DetectFailure(resp, err)
+	}
+	return DetectFailure(resp, err)
+}
+
+// rateLimitedWithRetryAfter reports whether resp is a 429 that tells the
+// client how long to wait.
+func rateLimitedWithRetryAfter(resp *http.Response) bool {
+	return resp != nil && resp.StatusCode == http.StatusTooManyRequests && resp.Header.Get("Retry-After") != ""
+}
+
+func closeResponse(resp *http.Response) {
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+}
+
+// firstByteLimitKey carries failover.first_byte_timeout on a request's
+// context.
+type firstByteLimitKey struct{}
+
+// withFirstByteLimit returns req limited to wait limit for response headers
+// from each backend it is sent to. A limit of 0 leaves req as it is.
+func withFirstByteLimit(req *http.Request, limit time.Duration) *http.Request {
+	if limit <= 0 {
+		return req
+	}
+	return req.WithContext(context.WithValue(req.Context(), firstByteLimitKey{}, limit))
+}
+
+// roundTripWithin sends req and gives up with errFirstByteTimeout when the
+// backend has sent no response headers within the request's first-byte
+// limit. Once headers have arrived the limit is over: the body can take as
+// long as it takes.
+func roundTripWithin(rt http.RoundTripper, req *http.Request) (*http.Response, error) {
+	limit, _ := req.Context().Value(firstByteLimitKey{}).(time.Duration)
+	if limit <= 0 {
+		return rt.RoundTrip(req)
+	}
+	ctx, cancel := context.WithCancelCause(req.Context())
+	timer := time.AfterFunc(limit, func() { cancel(errFirstByteTimeout) })
+	resp, err := rt.RoundTrip(req.WithContext(ctx))
+	if !timer.Stop() {
+		// The limit passed. Whatever arrived since is on a canceled request.
+		closeResponse(resp)
+		return nil, fmt.Errorf("%w (%s)", errFirstByteTimeout, limit)
+	}
+	if err != nil {
+		cancel(nil)
+		return nil, err
+	}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
+}
+
+// cancelOnClose releases a response's request context when its body is
+// closed.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelCauseFunc
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel(nil)
+	return err
 }
 
 // ReverseProxy creates a standard reverse proxy using the default backend
@@ -1759,7 +1874,7 @@ func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *
 		return nil, nil, false
 	}
 	model := extractModelFromBody(body)
-	if !p.canFailOverTo(sess, name, apiFormat(routed.Type), model) {
+	if !p.canFailOverTo(sess, name, apiFormat(routed.Type), model, int64(len(body))) {
 		return nil, nil, false
 	}
 	pinned, _ := p.router.GetBackend(name)
@@ -1812,7 +1927,7 @@ func (p *Proxy) attemptFailover(w http.ResponseWriter, originalReq *http.Request
 	sess.AddBytes(0, int64(len(responseBody)))
 
 	// Extract token usage from response
-	addTokenUsage(sess, ExtractTokenUsage(responseBody))
+	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp)
 
 	// Write response
 	w.WriteHeader(resp.StatusCode)
@@ -1864,7 +1979,7 @@ func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Se
 	ctx := originalReq.Context()
 
 	// Read the model up front: which backends can take over depends on it.
-	originalModel, err := originalModelFromRequest(originalReq)
+	originalModel, bodySize, err := originalModelAndSize(originalReq)
 	if err != nil {
 		slog.Error("failed to read original request for failover model resolution",
 			"session_id", sess.ID,
@@ -1877,7 +1992,7 @@ func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Se
 	// cannot are passed over here, before selection, so they are neither
 	// contacted nor counted as failed attempts.
 	fallbackInfo, err := p.failover.NextFallback(ctx, sess, tried, failureType, func(candidate *Backend) bool {
-		return p.canFailOverTo(sess, candidate.Name, clientFormat, originalModel)
+		return p.canFailOverTo(sess, candidate.Name, clientFormat, originalModel, bodySize)
 	})
 	if err != nil {
 		slog.Warn("failover failed",
@@ -1945,10 +2060,10 @@ func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Se
 	sess.RecordBackend(fallbackInfo.Name)
 
 	// Execute request on new backend
-	resp, err = fallbackBackend.Transport.RoundTrip(newReq)
+	resp, err = roundTripWithin(fallbackBackend.Transport, newReq)
 	if err != nil {
 		// Failover also failed - check if we should try another
-		failureType := DetectFailure(resp, err)
+		failureType := p.detectFailure(resp, err)
 		if failureType != FailureNone {
 			// Try next fallback
 			return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, tried)
@@ -1967,7 +2082,7 @@ func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Se
 	// fallback transport errors above. Forwarding it straight to the client
 	// would be inconsistent with how transport errors are handled (they
 	// recurse to the next backend); chain to the next fallback instead.
-	if failureType := DetectFailure(resp, nil); failureType != FailureNone {
+	if failureType := p.detectFailure(resp, nil); failureType != FailureNone {
 		_ = resp.Body.Close()
 		return p.nextFailoverResponse(originalReq, sess, fallbackBackend, clientFormat, failureType, tried)
 	}
@@ -1978,11 +2093,12 @@ func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Se
 }
 
 // canFailOverTo reports whether the named backend can serve a request that
-// arrived in clientFormat for originalModel. A request is never sent to a
-// backend that speaks another API (the path, body and the client's own
-// provider credential would all reach a provider that cannot use them) or
-// that has no model compatible with the one requested.
-func (p *Proxy) canFailOverTo(sess *session.Session, name, clientFormat, originalModel string) bool {
+// arrived in clientFormat for originalModel with a body of bodyBytes. A
+// request is never sent to a backend that speaks another API (the path, body
+// and the client's own provider credential would all reach a provider that
+// cannot use them), that has no model compatible with the one requested, or
+// whose context window is smaller than the request.
+func (p *Proxy) canFailOverTo(sess *session.Session, name, clientFormat, originalModel string, bodyBytes int64) bool {
 	backend, ok := p.router.GetBackend(name)
 	if !ok {
 		return false
@@ -2003,6 +2119,17 @@ func (p *Proxy) canFailOverTo(sess *session.Session, name, clientFormat, origina
 			"backend", name,
 		)
 		return false
+	}
+	if backend.ContextWindow > 0 {
+		if need := sess.EstimatePromptTokens(bodyBytes); need > int64(backend.ContextWindow) {
+			slog.Warn("failover skipped backend: request larger than its context window",
+				"session_id", sess.ID,
+				"backend", name,
+				"estimated_tokens", need,
+				"context_window", backend.ContextWindow,
+			)
+			return false
+		}
 	}
 	return true
 }

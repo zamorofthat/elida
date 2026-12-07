@@ -58,6 +58,13 @@ type failoverBackend struct {
 // the given backends, tried in the order given.
 func newFailoverProxy(t *testing.T, backends []failoverBackend) *Proxy {
 	t.Helper()
+	return newFailoverProxyWith(t, backends, nil)
+}
+
+// newFailoverProxyWith is newFailoverProxy with the failover settings
+// adjusted by tune.
+func newFailoverProxyWith(t *testing.T, backends []failoverBackend, tune func(*FailoverConfig)) *Proxy {
+	t.Helper()
 	cfgs := map[string]config.BackendConfig{}
 	servers := map[string]*httptest.Server{}
 	order := []string{}
@@ -88,7 +95,11 @@ func newFailoverProxy(t *testing.T, backends []failoverBackend) *Proxy {
 	if err != nil {
 		t.Fatalf("failed to create proxy: %v", err)
 	}
-	fc := NewFailoverController(FailoverConfig{Enabled: true, MaxRetries: 3, FallbackOrder: order})
+	fcCfg := FailoverConfig{Enabled: true, MaxRetries: 3, FallbackOrder: order}
+	if tune != nil {
+		tune(&fcCfg)
+	}
+	fc := NewFailoverController(fcCfg)
 	for i, b := range backends {
 		fc.RegisterBackend(b.name, b.srv.URL, b.cfg.Type, i)
 	}

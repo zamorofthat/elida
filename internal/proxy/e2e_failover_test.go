@@ -251,7 +251,8 @@ func TestE2EFailover_FallbackHTTPFailureChainsToNextBackend(t *testing.T) {
 // test/unit/failover_test.go demonstrates). Rather than silently forwarding
 // primary's stale original response in that case (indistinguishable from
 // failover being disabled), handleStandard now recognizes "failover was
-// attempted but never retried" and returns a clear 502 - see
+// attempted but never retried" and returns a clear 503 in the client's
+// (OpenAI) error format - see
 // writeFailoverExhaustedResponse in proxy.go and task-b3-5-report.md for
 // the full writeup of this fix.
 func TestE2EFailover_SkipsUnmappableBackend_AllUnavailable(t *testing.T) {
@@ -317,8 +318,8 @@ func TestE2EFailover_SkipsUnmappableBackend_AllUnavailable(t *testing.T) {
 		t.Error("fallback backend must never be hit: its model is unmappable and it must be skipped")
 	}
 
-	if w.Code != http.StatusBadGateway {
-		t.Errorf("expected 502 (all backends unavailable) after skip-exhaustion, got %d (body=%q)", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503 (all backends unavailable) after skip-exhaustion, got %d (body=%q)", w.Code, w.Body.String())
 	}
 	if !strings.Contains(w.Body.String(), "All backends unavailable") {
 		t.Errorf("expected body to contain \"All backends unavailable\", got %q", w.Body.String())

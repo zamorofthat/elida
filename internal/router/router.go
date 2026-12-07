@@ -18,15 +18,17 @@ import (
 
 // Backend represents a configured backend with its routing rules
 type Backend struct {
-	Name      string
-	URL       *url.URL
-	WSURL     *url.URL // Derived WebSocket URL: ws:// or wss://
-	Type      string   // ollama, openai, anthropic, mistral
-	Models    []string // glob patterns for model matching
-	Default   bool
-	APIKey    string // API key to inject for keyless clients
-	Model     string // model id to substitute when FAILOVER lands on this backend (feedback #8); normal routing never rewrites
-	Transport *http.Transport
+	Name    string
+	URL     *url.URL
+	WSURL   *url.URL // Derived WebSocket URL: ws:// or wss://
+	Type    string   // ollama, openai, anthropic, mistral
+	Models  []string // glob patterns for model matching
+	Default bool
+	APIKey  string // API key to inject for keyless clients
+	Model   string // model id to substitute when FAILOVER lands on this backend (feedback #8); normal routing never rewrites
+	// ContextWindow is the backend's context window in tokens; 0 = unknown.
+	ContextWindow int
+	Transport     *http.Transport
 }
 
 // Router handles routing requests to multiple backends
@@ -75,6 +77,8 @@ func NewRouter(backends map[string]config.BackendConfig, routing config.RoutingC
 			Default: bcfg.Default,
 			APIKey:  bcfg.APIKey,
 			Model:   bcfg.Model,
+
+			ContextWindow: bcfg.ContextWindow,
 			Transport: &http.Transport{
 				MaxIdleConns:          100,
 				MaxIdleConnsPerHost:   100,

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,9 +51,25 @@ func (f FailureType) String() string {
 	}
 }
 
-// DetectFailure determines the type of failure from response/error
+// errFirstByteTimeout is the error of a request whose backend sent no
+// response headers within failover.first_byte_timeout.
+var errFirstByteTimeout = errors.New("no response from the backend within first_byte_timeout")
+
+// DetectFailure determines the type of failure from response/error. A 429
+// that carries Retry-After is not a failure; see DetectFailureWithin.
 func DetectFailure(resp *http.Response, err error) FailureType {
+	return DetectFailureWithin(resp, err, 0)
+}
+
+// DetectFailureWithin is DetectFailure with a limit on Retry-After: a 429
+// asking the client to wait longer than maxRetryAfter is a failure. With
+// maxRetryAfter 0, or a Retry-After that cannot be read, a 429 carrying the
+// header is left to the client.
+func DetectFailureWithin(resp *http.Response, err error, maxRetryAfter time.Duration) FailureType {
 	if err != nil {
+		if errors.Is(err, errFirstByteTimeout) {
+			return FailureTimeout
+		}
 		// Check for timeout
 		if os.IsTimeout(err) {
 			return FailureTimeout
@@ -99,7 +116,11 @@ func DetectFailure(resp *http.Response, err error) FailureType {
 	}
 	if resp.StatusCode == 429 {
 		// Check for retry-after header - if missing, treat as hard failure
-		if resp.Header.Get("Retry-After") == "" {
+		header := resp.Header.Get("Retry-After")
+		if header == "" {
+			return FailureRateLimit
+		}
+		if wait, ok := parseRetryAfter(header, time.Now()); ok && maxRetryAfter > 0 && wait > maxRetryAfter {
 			return FailureRateLimit
 		}
 	}
@@ -115,6 +136,13 @@ type FailoverConfig struct {
 	BackendTimeout time.Duration `yaml:"backend_timeout"`
 	PreserveModel  bool          `yaml:"preserve_model"`
 	FallbackOrder  []string      `yaml:"fallback_order"`
+	// FirstByteTimeout is how long a streaming request waits for a backend's
+	// response headers before the backend counts as failed. 0 = no limit.
+	FirstByteTimeout time.Duration `yaml:"first_byte_timeout"`
+	// MaxRetryAfter is the longest Retry-After on a 429 that is left to the
+	// client; a longer wait counts as a failed backend. 0 = a 429 that
+	// carries Retry-After is never a failure.
+	MaxRetryAfter time.Duration `yaml:"max_retry_after"`
 }
 
 // DefaultFailoverConfig returns sensible defaults
@@ -375,6 +403,9 @@ func BuildFailoverController(cfg config.FailoverConfig, rt *router.Router) *Fail
 		RetryDelay:    cfg.RetryDelay,
 		PreserveModel: cfg.PreserveModel,
 		FallbackOrder: cfg.FallbackOrder,
+
+		FirstByteTimeout: cfg.FirstByteTimeout,
+		MaxRetryAfter:    cfg.MaxRetryAfter,
 	})
 
 	priority := make(map[string]int, len(cfg.FallbackOrder))
@@ -392,6 +423,42 @@ func BuildFailoverController(cfg config.FailoverConfig, rt *router.Router) *Fail
 	}
 
 	return fc
+}
+
+// parseRetryAfter reads a Retry-After header: a number of seconds or an
+// HTTP date. ok is false when the header is absent or unreadable.
+func parseRetryAfter(header string, now time.Time) (wait time.Duration, ok bool) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0, false
+	}
+	if seconds, err := strconv.ParseFloat(header, 64); err == nil {
+		if seconds < 0 || seconds > maxRetryAfterSeconds {
+			return 0, false
+		}
+		return time.Duration(seconds * float64(time.Second)), true
+	}
+	at, err := http.ParseTime(header)
+	if err != nil {
+		return 0, false
+	}
+	return max(at.Sub(now), 0), true
+}
+
+// maxRetryAfterSeconds bounds a numeric Retry-After so it cannot overflow a
+// time.Duration; nothing legitimate asks for more than a year.
+const maxRetryAfterSeconds = 365 * 24 * 3600
+
+// FirstByteTimeout is how long a streaming request waits for a backend's
+// response headers; 0 means no limit.
+func (fc *FailoverController) FirstByteTimeout() time.Duration {
+	return fc.config.FirstByteTimeout
+}
+
+// DetectFailure is the package-level DetectFailure with the controller's
+// max_retry_after applied.
+func (fc *FailoverController) DetectFailure(resp *http.Response, err error) FailureType {
+	return DetectFailureWithin(resp, err, fc.config.MaxRetryAfter)
 }
 
 func contains(slice []string, item string) bool {
