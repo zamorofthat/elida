@@ -40,6 +40,15 @@ func TestToolCallStreamsWithoutIDs(t *testing.T) {
 		"a server that repeats the name with every fragment": {
 			[]string{toolChunk(0, "", "f", `{"a":`), toolChunk(0, "", "f", `1}`)},
 			[]string{`f map[a:1]`}},
+		"a name repeated on a last, empty fragment": {
+			[]string{toolChunk(0, "", "f", `{"a":`), toolChunk(0, "", "f", `1}`), toolChunk(0, "", "f", ``)},
+			[]string{`f map[a:1]`}},
+		"a name repeated without the id, on an empty fragment": {
+			[]string{toolChunk(0, "call_1", "f", `{"a":1}`), toolChunk(0, "", "f", ``)},
+			[]string{`f map[a:1]`}},
+		"another tool at the index of a call that had no arguments": {
+			[]string{toolChunk(0, "", "f", ``), toolChunk(0, "", "g", `{"b":2}`)},
+			[]string{`f map[]`, `g map[b:2]`}},
 		"a call reusing an index after text closed the one before": {
 			[]string{textChunk("one"), toolChunk(0, "", "f", `{}`), textChunk("two"), toolChunk(0, "", "g", `{"q":1}`)},
 			[]string{"text one", `f map[]`, "text two", `g map[q:1]`}},

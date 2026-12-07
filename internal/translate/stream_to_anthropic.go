@@ -197,16 +197,24 @@ func (s *OpenAIStreamToAnthropic) text(text string) {
 // another, but nothing stops one from interleaving them.
 func (s *OpenAIStreamToAnthropic) toolCall(index int, fragment openAIToolCall) {
 	call := s.calls[index]
+	// The arguments are a string of JSON, sent in pieces. A server that
+	// sends them as a JSON object sends the object whole.
+	arguments, isString := asString(fragment.Function.Arguments)
+	if !isString && present(fragment.Function.Arguments) {
+		arguments = string(fragment.Function.Arguments)
+	}
 	// Some servers give every call index 0. A fragment starts a new call
-	// when it carries a new ID, or, having no ID to go by, a name: for a
-	// call that was already closed, for a call of another name, or for a
-	// call whose arguments are already whole. (A server that repeats the
-	// name with every fragment repeats it over unfinished arguments.)
+	// when it carries a new ID or, short of one, a name: of another tool,
+	// for a call already closed, or with more arguments for a call whose
+	// arguments are already whole. A server that repeats the name with
+	// every fragment repeats it over unfinished arguments, or with none.
 	name := fragment.Function.Name
 	sameID := fragment.ID != "" && call != nil && fragment.ID == call.id
 	newID := fragment.ID != "" && call != nil && call.id != "" && fragment.ID != call.id
 	named := name != "" && call != nil && call.name != "" && !sameID
-	if call == nil || newID || (named && (call.closed || fragment.ID == "" && call.args.Len() > 0 && (name != call.name || !call.unfinished()))) {
+	another := named && (name != call.name || call.closed ||
+		fragment.ID == "" && arguments != "" && call.args.Len() > 0 && !call.unfinished())
+	if call == nil || newID || another {
 		if call != nil {
 			call.complete = true
 		}
@@ -219,12 +227,6 @@ func (s *OpenAIStreamToAnthropic) toolCall(index int, fragment openAIToolCall) {
 	}
 	if fragment.Function.Name != "" && call.name == "" {
 		call.name = fragment.Function.Name
-	}
-	// The arguments are a string of JSON, sent in pieces. A server that
-	// sends them as a JSON object sends the object whole.
-	arguments, isString := asString(fragment.Function.Arguments)
-	if !isString && present(fragment.Function.Arguments) {
-		arguments = string(fragment.Function.Arguments)
 	}
 	if call.closed {
 		if arguments != "" {
