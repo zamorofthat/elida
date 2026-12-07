@@ -303,8 +303,8 @@ Each step ships on its own and leaves failover working.
    backend pointed at Ollama's `/v1` is); the reply-length cap comes from a
    new per-backend `max_output_tokens`, falling back to `context_window`;
    and the failover record (`failover_events`, `translation_dropped`) is
-   kept on the live session and in the control API, not in the SQLite
-   session history.
+   kept on the live session and in the control API, and saved with the
+   session to SQLite history when it ends.
    Also as built: a fallback of another API that refuses a translated
    request with 401, 403 or 404, or answers with something that is not a
    reply, counts as failed, whether the session is moving to it or already
@@ -329,5 +329,3 @@ None of design; see Decisions. Left to check or decide after delivery:
   `first_byte_timeout` set, that limit covers this wait too, and a stalled
   fallback is left for the next one. With it unset (the default) the wait
   has no limit, as before this work.
-- **The failover record is not in session history.** Whether to persist
-  `failover_events` and `translation_dropped` to SQLite.

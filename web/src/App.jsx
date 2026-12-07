@@ -15,6 +15,7 @@ import { DashboardPage } from './components/DashboardPage'
 import { ToolUsePage } from './components/ToolUsePage'
 import { PolicyPage } from './components/PolicyPage'
 import { SemanticEvidence, anchorId, anchoredViolations } from './components/SemanticEvidence'
+import { FailoverRecord } from './components/FailoverRecord'
 
 const API_BASE = ''
 
@@ -281,6 +282,13 @@ function SessionDetails({ session, onClose }) {
               </div>
             )}
           </div>
+
+          {flaggedInfo?.failover_events?.length > 0 && (
+            <>
+              <h3>Failover</h3>
+              <FailoverRecord events={flaggedInfo.failover_events} dropped={flaggedInfo.translation_dropped} />
+            </>
+          )}
 
           {violations && violations.length > 0 && (
             <>

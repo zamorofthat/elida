@@ -2424,6 +2424,10 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		// Shadow correlation matches carry no content either. This is a
 		// mid-session save; the session-end save replaces it.
 		CorrelationShadow: storage.CorrelationShadowFromSession(snap.CorrelationShadow),
+		// The failover record carries backend names, reasons and counts,
+		// no content.
+		FailoverEvents:     snap.FailoverEvents,
+		TranslationDropped: snap.TranslationDropped,
 	}
 
 	// Add captured content

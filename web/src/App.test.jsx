@@ -186,3 +186,45 @@ describe('History session details semantic evidence', () => {
     await waitFor(() => expect(r.container.querySelector('.evidence-match')).toBeTruthy())
   })
 })
+
+// History page session details: an ended session's failover record.
+describe('History session details failover record', () => {
+  function json(body, status = 200) {
+    return { status, ok: status < 400, json: () => Promise.resolve(body) }
+  }
+  let routes
+  beforeEach(() => {
+    const storage = { [AUTH_KEY]: 'k' }
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn((k) => storage[k] ?? null),
+      setItem: vi.fn((k, v) => { storage[k] = String(v) }),
+      removeItem: vi.fn((k) => { delete storage[k] }),
+    })
+    routes = {}
+    vi.stubGlobal('fetch', vi.fn((url) => Promise.resolve(routes[url] ? routes[url]() : json({}))))
+  })
+  afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+  it('shows when the session switched backends and what translation left out', async () => {
+    const row = { id: 'sess-fo', state: 'killed', backend: 'local', client_addr: 'c', request_count: 1 }
+    const record = {
+      ...row,
+      failover_events: [{ time: '2026-12-07T10:15:00Z', from: 'anthropic', to: 'local', reason: 'connection_refused', translated: true }],
+      translation_dropped: { 'option:thinking': 1 },
+    }
+    routes['/control/history?limit=50&offset=0'] = () => json({ sessions: [row], total_count: 1 })
+    routes['/control/flagged/sess-fo'] = () => json({}, 404)
+    routes['/control/history/sess-fo'] = () => json(record)
+    const r = render(<App />)
+    await waitFor(() => expect(r.container.querySelector('.topnav')).toBeTruthy())
+    fireEvent.click([...r.container.querySelectorAll('.topnav-item')].find((b) => b.textContent.includes('History')))
+    await waitFor(() => expect(r.container.querySelector('tr.clickable')).toBeTruthy())
+    fireEvent.click(r.container.querySelector('tr.clickable'))
+    await waitFor(() => expect(r.container.querySelector('.detail-failover-event')).toBeTruthy())
+    const event = r.container.querySelector('.detail-failover-event')
+    expect(event.textContent).toContain('anthropic')
+    expect(event.textContent).toContain('connection refused')
+    expect(event.querySelector('.detail-failover-translated')).not.toBeNull()
+    expect(r.container.querySelector('.detail-failover-dropped').textContent).toContain('option:thinking')
+  })
+})

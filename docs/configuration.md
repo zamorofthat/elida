@@ -519,8 +519,9 @@ request, untranslated.
 **Seeing it happen.** Each switch is logged and recorded on the session as an entry in
 `failover_events` (`time`, `from`, `to`, `reason`, `translated`), returned by
 `GET /control/sessions/{id}` and shown under "Backend Routing" in the dashboard's session detail,
-together with what translation left out. The record lives with the live session; it is not written
-to session history.
+together with what translation left out. When the session ends, the record is saved with it in
+session history (`GET /control/history/{id}`, and the same section of the session detail), so it
+outlives the session. It holds backend names, reasons, times and counts, no conversation content.
 
 ### `backends.<name>.model` — failover-only model rewrite
 

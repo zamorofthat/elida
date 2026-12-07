@@ -70,6 +70,21 @@ describe('SessionDetailModal failover record', () => {
     expect(container.querySelector('.detail-failover-dropped')).toBeNull()
   })
 
+  it('shows the record of an ended session from history', async () => {
+    const ended = { id: SID, state: 'timeout', request_count: 3, backend: 'local' }
+    routes['/control/history/' + SID] = () => json({
+      ...ended,
+      failover_events: [{ time: '2026-12-07T10:15:00Z', from: 'anthropic', to: 'local', reason: 'timeout', translated: true }],
+      translation_dropped: { thinking: 2 },
+    })
+    const r = render(<SessionDetailModal session={ended} onClose={() => {}} />)
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve() })
+    const events = r.container.querySelectorAll('.detail-failover-event')
+    expect(events.length).toBe(1)
+    expect(events[0].querySelector('.detail-failover-translated')).not.toBeNull()
+    expect(r.container.querySelector('.detail-failover-dropped').textContent).toContain('thinking')
+  })
+
   it('shows no failover record for a session that never switched', async () => {
     const { container } = await open({ ...base, pinned_backend: '' })
     expect(container.querySelectorAll('.detail-failover-event').length).toBe(0)

@@ -435,6 +435,10 @@ func (a *app) initSessionEndCallback() {
 			// Shadow correlation matches carry no content. Unbind above ran
 			// before this snapshot, so no further match can land on sess.
 			CorrelationShadow: storage.CorrelationShadowFromSession(snap.CorrelationShadow),
+			// The failover record carries backend names, reasons and
+			// counts, no content.
+			FailoverEvents:     snap.FailoverEvents,
+			TranslationDropped: snap.TranslationDropped,
 		}
 
 		a.enrichRecordFromPolicy(&record, snap.ID, snap.StartTime)
