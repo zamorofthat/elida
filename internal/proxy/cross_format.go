@@ -91,7 +91,8 @@ type crossFormat struct {
 	model        string // the model the client asked for
 	includeUsage bool
 	sess         *session.Session
-	done         bool // the reply has been translated
+	dropped      translate.Dropped // what the request's translation left out
+	done         bool              // the reply has been translated
 }
 
 // withoutCrossFormat returns ctx with no translation attached, for a
@@ -123,7 +124,7 @@ func translateRequest(body []byte, backend *router.Backend, clientFormat string)
 	if !ok {
 		return nil, fmt.Errorf("backend %s has no model to serve the request with", backend.Name)
 	}
-	opts := translate.RequestOptions{Model: model, MaxTokens: backend.MaxOutputTokens}
+	opts := translate.RequestOptions{Model: model, MaxTokens: backend.MaxOutputTokens, MaxTokensField: backend.MaxTokensField}
 	if opts.MaxTokens == 0 {
 		// A reply can never be longer than the whole context window.
 		opts.MaxTokens = backend.ContextWindow
@@ -146,7 +147,7 @@ func newCrossFormatRequest(ctx context.Context, tr *translate.Request, backend *
 	target.Path, target.RawPath = chatEndpoint(backend.URL.Path, backendFormat), ""
 	target.RawQuery, target.Fragment = "", ""
 
-	cf := &crossFormat{clientFormat: clientFormat, model: tr.Model, includeUsage: tr.IncludeUsage, sess: sess}
+	cf := &crossFormat{clientFormat: clientFormat, model: tr.Model, includeUsage: tr.IncludeUsage, sess: sess, dropped: tr.Dropped}
 	req, err := http.NewRequestWithContext(context.WithValue(ctx, crossFormatKey{}, cf), http.MethodPost, target.String(), bytes.NewReader(tr.Body))
 	if err != nil {
 		return nil, err
@@ -165,7 +166,6 @@ func newCrossFormatRequest(ctx context.Context, tr *translate.Request, backend *
 		req.Header.Set("Authorization", "Bearer "+backend.APIKey)
 	}
 
-	sess.AddTranslationDropped(tr.Dropped)
 	if len(tr.Dropped) > 0 {
 		slog.Info("request translated for a backend of another API, with parts left out",
 			"session_id", sess.ID, "backend", backend.Name, "dropped", tr.Dropped)
@@ -208,16 +208,25 @@ func writeClientError(w http.ResponseWriter, clientFormat string, status int, me
 
 // translateReply turns the reply to a translated request back into the
 // client's format, in place. It does nothing to any other reply, or to one
-// it has already translated.
-func translateReply(resp *http.Response) {
+// it has already translated. ok is false when the backend claimed success
+// but sent something that is not a reply; resp then holds an error in the
+// client's format.
+func translateReply(resp *http.Response) (ok bool) {
 	if resp == nil || resp.Request == nil {
-		return
+		return true
 	}
 	cf, _ := resp.Request.Context().Value(crossFormatKey{}).(*crossFormat)
 	if cf == nil || cf.done {
-		return
+		return true
 	}
 	cf.done = true
+	ok = true
+	defer func() {
+		// What the request left out counts once the backend has served it.
+		if ok && resp.StatusCode < 400 {
+			cf.sess.AddTranslationDropped(cf.dropped)
+		}
+	}()
 	toAnthropic := cf.clientFormat == formatAnthropic
 	opts := translate.ResponseOptions{Model: cf.model, Created: time.Now().Unix(), IncludeUsage: cf.includeUsage}
 
@@ -239,7 +248,7 @@ func translateReply(resp *http.Response) {
 		header.Set("Cache-Control", "no-cache")
 		resp.Header, resp.ContentLength = header, -1
 		resp.Body = &translatedStream{src: resp.Body, conv: conv, sess: cf.sess}
-		return
+		return true
 	}
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxTranslatedReply))
@@ -262,7 +271,7 @@ func translateReply(resp *http.Response) {
 		if err != nil {
 			slog.Warn("reply from a backend of another API could not be translated", "session_id", cf.sess.ID, "error", err)
 			const message = "The fallback backend's reply could not be read."
-			status = http.StatusBadGateway
+			status, ok = http.StatusBadGateway, false
 			if toAnthropic {
 				body = translate.AnthropicError("api_error", message)
 			} else {
@@ -274,6 +283,7 @@ func translateReply(resp *http.Response) {
 	resp.StatusCode, resp.Status = status, fmt.Sprintf("%d %s", status, http.StatusText(status))
 	resp.Header, resp.ContentLength = header, int64(len(body))
 	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return ok
 }
 
 // streamConverter is either of translate's stream converters.
@@ -289,18 +299,24 @@ type translatedStream struct {
 	src   io.ReadCloser
 	conv  streamConverter
 	sess  *session.Session
+	chunk []byte
 	ready []byte
 	ended bool
 }
 
 func (t *translatedStream) Read(p []byte) (int, error) {
-	chunk := make([]byte, 32*1024)
+	if t.chunk == nil {
+		t.chunk = make([]byte, 32*1024)
+	}
 	for len(t.ready) == 0 && !t.ended {
-		n, err := t.src.Read(chunk)
+		n, err := t.src.Read(t.chunk)
 		if n > 0 {
-			t.ready = t.conv.Convert(chunk[:n])
+			t.ready = t.conv.Convert(t.chunk[:n])
 		}
 		if err != nil {
+			if err != io.EOF {
+				slog.Warn("stream from a backend of another API ended early", "session_id", t.sess.ID, "error", err)
+			}
 			// However the backend's stream ended, the client's ends the
 			// way the converter decides: cleanly, or as cut short.
 			t.ready = append(t.ready, t.conv.Finish()...)
@@ -318,19 +334,21 @@ func (t *translatedStream) Read(p []byte) (int, error) {
 
 func (t *translatedStream) Close() error { return t.src.Close() }
 
-// pinnedToAnotherFormat reports whether the session is pinned to an
-// approved backend that speaks another API than its client.
-func (p *Proxy) pinnedToAnotherFormat(sess *session.Session, routed *router.Backend) bool {
+// pinnedToAnotherFormat reports whether the session is pinned to a backend
+// that speaks another API than its client, and the pin would hold for a
+// chat call carrying body. When it would not (the conversation has outgrown
+// the backend, say), the session's requests go to the routed backend.
+func (p *Proxy) pinnedToAnotherFormat(sess *session.Session, routed *router.Backend, body []byte) bool {
 	name := sess.GetPinnedBackend()
 	if name == "" || name == routed.Name {
 		return false
 	}
 	pinned, found := p.router.GetBackend(name)
-	if !found {
+	clientFormat := apiFormat(routed.Type)
+	if !found || apiFormat(pinned.Type) == clientFormat {
 		return false
 	}
-	ok, _ := p.crossFormatAllowed(pinned, apiFormat(routed.Type), true)
-	return ok
+	return p.canFailOverTo(sess, name, clientFormat, extractModelFromBody(body), int64(len(body)), true)
 }
 
 // answerWithoutBackend answers a request that is not the chat call for a

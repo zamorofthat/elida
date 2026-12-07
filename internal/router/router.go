@@ -31,7 +31,10 @@ type Backend struct {
 	// MaxOutputTokens is the longest reply the backend accepts a request
 	// for; 0 = unknown.
 	MaxOutputTokens int
-	Transport       *http.Transport
+	// MaxTokensField is the field an OpenAI-format backend reads the reply
+	// limit from; "" = max_tokens.
+	MaxTokensField string
+	Transport      *http.Transport
 }
 
 // Router handles routing requests to multiple backends
@@ -83,6 +86,7 @@ func NewRouter(backends map[string]config.BackendConfig, routing config.RoutingC
 
 			ContextWindow:   bcfg.ContextWindow,
 			MaxOutputTokens: bcfg.MaxOutputTokens,
+			MaxTokensField:  bcfg.MaxTokensField,
 			Transport: &http.Transport{
 				MaxIdleConns:          100,
 				MaxIdleConnsPerHost:   100,

@@ -457,6 +457,7 @@ backends:
     model: "qwen/qwen3-coder" # the model the fallback serves the session with
     context_window: 128000    # skip it for conversations that would not fit
     max_output_tokens: 8192   # cap the reply length a translated request asks for
+    # max_tokens_field: max_completion_tokens   # for OpenAI models that reject max_tokens
 ```
 
 A backend of another format is used only when all of these hold; otherwise it is skipped and the
@@ -480,20 +481,31 @@ The usual rules apply as well: the backend needs a compatible model (in practice
 and a `context_window` large enough for the conversation. A translated request goes to
 `/v1/chat/completions` or `/v1/messages` under the backend's base path (a base path that already
 ends in `/v1` is not given a second one), and asks for at most `max_output_tokens` of reply, or
-`context_window` when that is not set.
+`context_window` when that is not set. The limit is sent as `max_tokens`; set
+`max_tokens_field: max_completion_tokens` on a backend whose models only accept that name.
+
+A fallback of another API that refuses the request at the door (401, 403 or 404: a wrong key, or
+no chat endpoint under its base path) or answers with something that is not a reply is treated as
+failed. The session is not moved to it and the next fallback is tried, so a misconfigured fallback
+shows up in the log (`failover backend of another API gave no usable reply`), not as a confusing
+error in the client about a credential that is not its own.
 
 **What does not survive translation.** The two APIs do not match exactly. What one cannot express
 is left out and counted, never dropped silently: thinking blocks and the `thinking` option, prompt
 caching markers (`cache_control`), server-side tools such as web search, documents, and options
 with no counterpart. The counts are logged with each request (`request translated for a backend of
-another API, with parts left out`) and kept on the session as `translation_dropped`. Text, system
+another API, with parts left out`) and kept on the session as `translation_dropped`. The session's
+counts add up over the requests the fallback served, and an agent resends its conversation with
+every request, so they grow faster than the conversation does. Text, system
 prompts, images, tool definitions, tool calls and tool results are all carried across. The reply
 names the model the client asked for, and token counts are the fallback's own.
 
 **While a session is on a backend of another API**, its chat calls are translated straight to that
 backend (see "A session stays on its fallback"). Other endpoints cannot be: for an Anthropic
 client, `POST /v1/messages/count_tokens` is answered by ELIDA with the same estimate the
-context-window check uses, and anything else gets a 404 in the client's own error format. Model
+context-window check uses, and anything else gets a 404 in the client's own error format. (When
+the pin does not hold for the request, for example a conversation that has outgrown the fallback's
+`context_window`, these go to the routed backend like the chat calls do.) Model
 listings and HEAD probes are forwarded without a session, as always. If the fallback fails in
 turn, failover runs again, and a backend of the client's own format is sent the client's own
 request, untranslated.

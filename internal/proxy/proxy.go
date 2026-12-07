@@ -430,13 +430,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// to, whichever backend ends up serving it.
 	clientFormat := apiFormat(backend.Type)
 	r = withClientFormat(r, clientFormat)
-	if !isChatRequest(r, clientFormat) && p.pinnedToAnotherFormat(sess, backend) {
-		p.answerWithoutBackend(w, r, sess, clientFormat, requestBody)
-		return
-	}
 	forwardBody := requestBody
+	// A request that is not the chat call cannot be translated for a
+	// backend of another API; once the session's gates below have passed,
+	// ELIDA answers it itself.
+	answerWithoutBackend := false
 	if pinned, body, ok := p.pinnedBackend(sess, backend, r, requestBody); ok {
 		backend, forwardBody = pinned, body
+	} else if !isChatRequest(r, clientFormat) {
+		answerWithoutBackend = p.pinnedToAnotherFormat(sess, backend, requestBody)
 	}
 	// Failover retries start from the client's own body, whichever backend
 	// the first attempt went to.
@@ -474,6 +476,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if blocked, throttled = p.applyRiskLadder(w, sess, false); blocked {
 			return
 		}
+	}
+	if answerWithoutBackend {
+		p.answerWithoutBackend(w, r, sess, clientFormat, requestBody)
+		return
 	}
 
 	// The request's tool calls, parsed once: possible causes of an
@@ -2071,12 +2077,13 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 	if translated {
 		newReq, err = crossFormatFailoverRequest(originalReq, fallbackBackend, clientFormat, sess)
 		if err != nil {
-			slog.Error("failed to translate request for failover",
+			// This fallback cannot be sent the request; another may.
+			slog.Warn("failover skipped backend: the request could not be translated for it",
 				"session_id", sess.ID,
-				"target_backend", fallbackInfo.Name,
+				"backend", fallbackInfo.Name,
 				"error", err,
 			)
-			return nil, nil, false
+			return p.failOver(originalReq, sess, fallbackBackend, clientFormat, failureType, tried, left, leftBecause)
 		}
 	} else {
 		// Rehydrate the request with full conversation history, carrying
@@ -2137,13 +2144,32 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 		_ = resp.Body.Close()
 		return p.failOver(originalReq, sess, fallbackBackend, clientFormat, failureType, tried, left, leftBecause)
 	}
+	// A backend of another API that turns the request away at the door (its
+	// key refused, no chat endpoint under its base path) or answers with
+	// something that cannot be read as a reply is misconfigured, not a
+	// place to move the session to. A client would be shown an error about
+	// a credential or a path that is not its own.
+	if translated {
+		usable := resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusNotFound
+		if usable {
+			usable = translateReply(resp)
+		}
+		if !usable {
+			slog.Warn("failover backend of another API gave no usable reply",
+				"session_id", sess.ID,
+				"backend", fallbackBackend.Name,
+				"status", resp.StatusCode,
+			)
+			_ = resp.Body.Close()
+			return p.failOver(originalReq, sess, fallbackBackend, clientFormat, FailureServerError, tried, left, leftBecause)
+		}
+	}
 	// The session stays on the backend that answered: its later requests go
 	// straight there.
 	sess.SetPinnedBackend(fallbackBackend.Name)
 	sess.AddFailoverEvent(session.FailoverEvent{
 		Time: time.Now(), From: left, To: fallbackBackend.Name, Reason: leftBecause.String(), Translated: translated,
 	})
-	translateReply(resp)
 	return resp, fallbackBackend, true
 }
 

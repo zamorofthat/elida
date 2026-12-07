@@ -582,3 +582,121 @@ func TestCrossFormatRateLimitKeepsRetryAfter(t *testing.T) {
 		}
 	}
 }
+
+// A fallback whose reply cannot be read is a fallback that failed: the
+// session must not be left pinned to it.
+func TestCrossFormatFallbackWithAnUnreadableReplyIsNotKept(t *testing.T) {
+	for name, reply := range map[string]struct {
+		status      int
+		contentType string
+		body        string
+	}{
+		"a page that is not JSON":     {http.StatusOK, "text/html", "<html>welcome</html>"},
+		"a reply with no choices":     {http.StatusOK, "application/json", `{"id":"x","choices":[]}`},
+		"its key is refused":          {http.StatusUnauthorized, "application/json", `{"error":{"message":"bad key"}}`},
+		"the chat endpoint is absent": {http.StatusNotFound, "text/plain", "404 page not found"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, primary, _ := crossPair(t, reply.status, reply.contentType, reply.body, allowCrossFormat("fallback"), approvedFallback)
+			primary.down.Store(true)
+
+			w := serve(p, claudeRequest(false))
+
+			if w.Code != 529 || !strings.Contains(w.Body.String(), "overloaded_error") {
+				t.Errorf("status=%d body=%s, want the Anthropic failover error", w.Code, w.Body.String())
+			}
+			sess, _ := p.manager.Get("s1")
+			snap := sess.Snapshot()
+			if snap.PinnedBackend != "" || len(snap.FailoverEvents) != 0 {
+				t.Errorf("pinned to %q with events %+v, want no pin and no switch recorded", snap.PinnedBackend, snap.FailoverEvents)
+			}
+			if len(snap.TranslationDropped) != 0 {
+				t.Errorf("dropped = %v, want nothing counted for a request that was not served", snap.TranslationDropped)
+			}
+		})
+	}
+}
+
+// A request one fallback cannot be sent is still tried on the next.
+func TestFailoverCarriesOnPastAFallbackTheRequestCannotBeTranslatedFor(t *testing.T) {
+	primary := newSwitchBackend(t, "application/json", anthropicReply)
+	second := newSwitchBackend(t, "application/json", anthropicReply)
+	cross, sent := replyingBackend(t, http.StatusOK, "application/json", openAIReply)
+	p := newFailoverProxyWith(t, []failoverBackend{
+		{name: "primary", srv: primary.srv, cfg: config.BackendConfig{URL: primary.srv.URL, Type: "anthropic", Default: true, Models: []string{"claude-*"}}},
+		{name: "cross", srv: cross, cfg: config.BackendConfig{URL: cross.URL, Type: "openai", Model: "fb-model", APIKey: "k"}},
+		{name: "second", srv: second.srv, cfg: config.BackendConfig{URL: second.srv.URL, Type: "anthropic", Models: []string{"claude-*"}}},
+	}, func(c *FailoverConfig) {
+		c.CrossFormat, c.CrossFormatAllow = true, []string{"cross"}
+		c.FallbackOrder = []string{"primary", "cross", "second"}
+	})
+	primary.down.Store(true)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-test","messages":"not a list"}`))
+	req.Header.Set("X-Session-ID", "s1")
+	w := serve(p, req)
+
+	if n := len(sent()); n != 0 {
+		t.Errorf("the cross-format fallback received %d requests, want none", n)
+	}
+	if n := len(second.seen()); n != 1 || w.Code != http.StatusOK {
+		t.Errorf("second backend saw %d requests, status=%d body=%s; want it to serve the request", n, w.Code, w.Body.String())
+	}
+}
+
+// Requests that are not the chat call follow the session's gates like any
+// other, and go to the routed backend whenever the pin does not apply.
+func TestPinnedCrossFormatSessionOtherEndpointsFollowTheSessionsRules(t *testing.T) {
+	countTokens := func(text string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens",
+			strings.NewReader(`{"model":"claude-test","messages":[{"role":"user","content":"`+text+`"}]}`))
+		req.Header.Set("X-Session-ID", "s1")
+		return req
+	}
+	t.Run("a killed session gets no answer", func(t *testing.T) {
+		p, primary, _ := crossPair(t, http.StatusOK, "application/json", openAIReply, allowCrossFormat("fallback"), approvedFallback)
+		primary.down.Store(true)
+		serve(p, claudeRequest(false))
+		p.manager.Kill("s1")
+
+		if w := serve(p, countTokens("hi")); w.Code == http.StatusOK || strings.Contains(w.Body.String(), "input_tokens") {
+			t.Errorf("status=%d body=%s, want the killed session refused", w.Code, w.Body.String())
+		}
+	})
+	t.Run("a conversation too large for the pinned backend goes to the routed one", func(t *testing.T) {
+		fallback := approvedFallback
+		fallback.ContextWindow = 400
+		p, primary, sent := crossPair(t, http.StatusOK, "application/json", openAIReply, allowCrossFormat("fallback"), fallback)
+		primary.down.Store(true)
+		serve(p, claudeRequest(false))
+		primary.down.Store(false)
+		before := len(primary.seen())
+
+		w := serve(p, countTokens(strings.Repeat("word ", 4000)))
+
+		if len(primary.seen()) != before+1 || len(sent()) != 1 {
+			t.Errorf("primary saw %d new requests and the fallback %d in all (status=%d); want the count sent to the primary", len(primary.seen())-before, len(sent()), w.Code)
+		}
+	})
+	t.Run("the request counts as the session's activity", func(t *testing.T) {
+		p, primary, _ := crossPair(t, http.StatusOK, "application/json", openAIReply, allowCrossFormat("fallback"), approvedFallback)
+		primary.down.Store(true)
+		serve(p, claudeRequest(false))
+		serve(p, countTokens("hi"))
+		sess, _ := p.manager.Get("s1")
+		if n := sess.Snapshot().RequestCount; n != 2 {
+			t.Errorf("request count = %d, want 2", n)
+		}
+	})
+}
+
+func TestCrossFormatRequestUsesTheFallbacksReplyLimitField(t *testing.T) {
+	fallback := approvedFallback
+	fallback.MaxTokensField = "max_completion_tokens"
+	p, primary, sent := crossPair(t, http.StatusOK, "application/json", openAIReply, allowCrossFormat("fallback"), fallback)
+	primary.down.Store(true)
+	serve(p, claudeRequest(false))
+	if got := sent(); len(got) != 1 || !strings.Contains(got[0].body, `"max_completion_tokens":64000`) || strings.Contains(got[0].body, `"max_tokens"`) {
+		t.Errorf("fallback request = %+v, want max_completion_tokens and no max_tokens", got)
+	}
+}

@@ -549,6 +549,10 @@ type BackendConfig struct {
 	// MaxOutputTokens is the longest reply the backend accepts a request
 	// for. A translated request asks for no more. 0 = ContextWindow.
 	MaxOutputTokens int `yaml:"max_output_tokens"`
+	// MaxTokensField is the request field an OpenAI-format backend reads
+	// the reply limit from, for translated requests: "max_tokens" (the
+	// default) or "max_completion_tokens".
+	MaxTokensField string `yaml:"max_tokens_field"`
 }
 
 // RoutingConfig defines routing method priority
@@ -1488,6 +1492,15 @@ func validateCrossFormat(c *Config) (errs, warnings []ValidationError) {
 			Message: "backends are allowed but cross-format failover is off, so none will be used",
 			Hint:    "set failover.enabled and failover.cross_format.enabled to true",
 		})
+	}
+	for name, backend := range c.Backends {
+		if f := backend.MaxTokensField; f != "" && f != "max_tokens" && f != "max_completion_tokens" {
+			errs = append(errs, ValidationError{
+				Field:   "backends." + name + ".max_tokens_field",
+				Message: fmt.Sprintf("%q is not a field ELIDA can send", f),
+				Hint:    "max_tokens (the default) or max_completion_tokens",
+			})
+		}
 	}
 	for _, name := range cf.Allow {
 		backend, ok := c.Backends[name]
