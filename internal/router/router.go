@@ -28,7 +28,10 @@ type Backend struct {
 	Model   string // model id to substitute when FAILOVER lands on this backend (feedback #8); normal routing never rewrites
 	// ContextWindow is the backend's context window in tokens; 0 = unknown.
 	ContextWindow int
-	Transport     *http.Transport
+	// MaxOutputTokens is the longest reply the backend accepts a request
+	// for; 0 = unknown.
+	MaxOutputTokens int
+	Transport       *http.Transport
 }
 
 // Router handles routing requests to multiple backends
@@ -78,7 +81,8 @@ func NewRouter(backends map[string]config.BackendConfig, routing config.RoutingC
 			APIKey:  bcfg.APIKey,
 			Model:   bcfg.Model,
 
-			ContextWindow: bcfg.ContextWindow,
+			ContextWindow:   bcfg.ContextWindow,
+			MaxOutputTokens: bcfg.MaxOutputTokens,
 			Transport: &http.Transport{
 				MaxIdleConns:          100,
 				MaxIdleConnsPerHost:   100,

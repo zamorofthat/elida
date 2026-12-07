@@ -525,6 +525,8 @@ export function SessionDetailModal({ session, onClose, onKill }) {
   const backendsUsed = s.backends_used || {}
   const backendEntries = Object.entries(backendsUsed)
   const failedBackends = s.failed_backends || []
+  const failoverEvents = s.failover_events || []
+  const translationDropped = Object.entries(s.translation_dropped || {}).sort((a, b) => b[1] - a[1])
 
   return (
     <SectionRegistry.Provider value={sections}>
@@ -706,7 +708,7 @@ export function SessionDetailModal({ session, onClose, onKill }) {
 
           {/* Backend Routing */}
           {backendEntries.length > 0 && (
-            <Section title="Backend Routing" defaultOpen={failedBackends.length > 0} badge={backendEntries.length}>
+            <Section title="Backend Routing" defaultOpen={failedBackends.length > 0 || failoverEvents.length > 0} badge={backendEntries.length}>
               <div class="detail-backend-grid">
                 {backendEntries.map(([name, count]) => (
                   <div key={name} class="detail-backend-row">
@@ -718,9 +720,32 @@ export function SessionDetailModal({ session, onClose, onKill }) {
                   </div>
                 ))}
               </div>
-              {failedBackends.length > 0 && (
+              {failedBackends.length > 0 && failoverEvents.length === 0 && (
                 <div class="detail-failover-note">
                   Failover occurred: {failedBackends.join(', ')} \u2192 {s.backend}
+                </div>
+              )}
+              {failoverEvents.length > 0 && (
+                <div class="detail-failover-events">
+                  {failoverEvents.map((ev, i) => (
+                    <div key={i} class="detail-failover-event">
+                      <span class="detail-failover-time">{new Date(ev.time).toLocaleTimeString()}</span>
+                      <span class="mono">{ev.from} {'\u2192'} {ev.to}</span>
+                      <span class="detail-failover-reason">{(ev.reason || '').replace(/_/g, ' ')}</span>
+                      {ev.translated && (
+                        <span class="detail-failover-translated" title="This backend speaks another API: requests and replies are translated">translated</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {s.pinned_backend && (
+                <div class="detail-failover-note">Pinned to {s.pinned_backend} until the session ends or is unpinned</div>
+              )}
+              {translationDropped.length > 0 && (
+                <div class="detail-failover-dropped">
+                  Left out in translation:{' '}
+                  {translationDropped.map(([kind, n]) => `${kind} \u00d7 ${n}`).join(', ')}
                 </div>
               )}
             </Section>

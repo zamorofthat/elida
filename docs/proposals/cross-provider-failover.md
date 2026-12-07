@@ -177,7 +177,8 @@ A same-format retry starts from the client's headers, as normal forwarding
 does. A translated request does not copy the client's headers at all: it
 carries only `Content-Type`, `Accept`, the fallback's own credential
 (`x-api-key` plus `anthropic-version` for Anthropic, `Authorization: Bearer`
-otherwise) and ELIDA's tracing headers. The client's `Authorization`,
+otherwise) and `User-Agent: elida` (ELIDA adds no tracing headers to
+backend requests today). The client's `Authorization`,
 `x-api-key`, `anthropic-beta` and provider-specific headers never cross.
 
 ### Other endpoints on a pinned cross-format session
@@ -294,10 +295,16 @@ Each step ships on its own and leaves failover working.
    client's error format.
 3. Done. `feat`: `internal/translate` (requests, replies, streams, errors) with
    table, round-trip and golden-stream tests, not wired in.
-4. `feat`: cross-format failover behind `failover.cross_format`: the allow
+4. Done. `feat`: cross-format failover behind `failover.cross_format`: the allow
    list, from-scratch headers, pinned-session translation, `count_tokens`,
    the session record and the dashboard. The README's cross-provider claim
    returns here.
+   As built: the native `ollama` API is not translated (an `openai`-type
+   backend pointed at Ollama's `/v1` is); the reply-length cap comes from a
+   new per-backend `max_output_tokens`, falling back to `context_window`;
+   and the failover record (`failover_events`, `translation_dropped`) is
+   kept on the live session and in the control API, not in the SQLite
+   session history.
 
 ## Open questions
 

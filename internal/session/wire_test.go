@@ -67,6 +67,9 @@ func fullWireSession() *Session {
 
 		PromptSampleTokens: 17,
 		PromptSampleBytes:  18,
+
+		FailoverEvents:     []FailoverEvent{{Time: time.Unix(1700000000, 0).UTC(), From: "a", To: "b", Reason: "timeout", Translated: true}},
+		TranslationDropped: map[string]int{"thinking": 2},
 	}
 	for i := 0; i < maxToolCallHistory; i++ {
 		s.ToolCallHistory = append(s.ToolCallHistory, ToolCallRecord{
