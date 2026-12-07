@@ -542,6 +542,10 @@ type BackendConfig struct {
 	Default bool     `yaml:"default"` // is this the default backend?
 	APIKey  string   `yaml:"api_key"` // API key to inject (keeps client keyless)
 	Model   string   `yaml:"model"`   // model id to substitute when FAILOVER lands on this backend (feedback #8); normal routing never rewrites
+	// ContextWindow is the backend's context window in tokens. Failover
+	// passes over a backend too small for the conversation. 0 = unknown,
+	// treated as large enough.
+	ContextWindow int `yaml:"context_window"`
 }
 
 // RoutingConfig defines routing method priority
@@ -717,6 +721,13 @@ type FailoverConfig struct {
 	RetryDelay    time.Duration `yaml:"retry_delay"`    // Delay between retries (default: 0)
 	FallbackOrder []string      `yaml:"fallback_order"` // Order of backends to try on failure
 	PreserveModel bool          `yaml:"preserve_model"` // Preserve model ID across failovers
+	// FirstByteTimeout is how long a streaming request waits for a backend's
+	// response headers before failing over (default: 0 = no limit).
+	FirstByteTimeout time.Duration `yaml:"first_byte_timeout"`
+	// MaxRetryAfter is the longest Retry-After on a 429 that is left to the
+	// client; a longer wait fails over (default: 0 = never fail over a 429
+	// that carries Retry-After).
+	MaxRetryAfter time.Duration `yaml:"max_retry_after"`
 }
 
 // Decision operating modes. policy.mode caps decision.mode: with

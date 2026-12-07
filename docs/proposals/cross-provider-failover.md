@@ -32,16 +32,22 @@ at turn 14.**
   `POST /control/sessions/{id}/unpin` removes it. Which backends failed is
   tracked per request, so a blip no longer excludes a backend for the rest
   of the session.
-- Failure detection is narrow. A 429 carrying `Retry-After` is not a
-  failure (and provider rate limits normally carry it); there is no
-  time-to-first-byte timeout, so a backend that accepts the connection and
-  then says nothing never fails over; and nothing in production marks a
-  backend unhealthy, so each session discovers an outage for itself.
-- A fallback is chosen without regard to size. A request larger than the
-  fallback's context window is sent anyway and comes back as a 400, which is
-  not a failure, so the client receives it.
-- `failover_exhausted` is ELIDA's own JSON with a 502, whatever format the
-  client speaks.
+- Failure detection and fit (delivery step 2, done): a 429 whose
+  `Retry-After` is longer than `failover.max_retry_after` is a failure; a
+  streaming request with no response headers within
+  `failover.first_byte_timeout` is a failure; a fallback whose
+  `context_window` is smaller than the request is passed over; and when no
+  backend can serve a request the client gets an error in its own format
+  (Anthropic `overloaded_error` with 529, otherwise a 503). Both limits are
+  off unless set. Three things differ from the sketch below: the first-byte
+  limit applies to streaming requests only (a non-streaming reply sends its
+  headers when the whole answer is ready); a rate limit that no fallback
+  can take is relayed as the provider's own 429 with its `Retry-After`; and
+  a request is sized from its length, scaled by the tokens per byte the
+  provider last counted for the session, because an agent's session mixes
+  large and small requests and the last reply alone can be a small one.
+- Nothing in production marks a backend unhealthy, so each session
+  discovers an outage for itself.
 - The fallback's reply is relayed as-is (buffered for non-streaming
   requests, streamed for streaming ones).
 
@@ -267,7 +273,7 @@ Each step ships on its own and leaves failover working.
 
 1. Done. `fix`: sticky failover, same format only. The session is pinned to its
    fallback; failure memory becomes per request; the unpin control call.
-2. `fix`: failure detection and fit. `first_byte_timeout`,
+2. Done. `fix`: failure detection and fit. `first_byte_timeout`,
    `max_retry_after`, `context_window`, and `failover_exhausted` in the
    client's error format.
 3. `feat`: `internal/translate` (requests, replies, streams, errors) with

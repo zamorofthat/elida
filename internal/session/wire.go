@@ -58,6 +58,9 @@ type sessionData struct {
 	FailedBackends  []string       `json:"failed_backends,omitempty"`
 	PinnedBackend   string         `json:"pinned_backend,omitempty"`
 
+	PromptSampleTokens int64 `json:"prompt_sample_tokens,omitempty"`
+	PromptSampleBytes  int64 `json:"prompt_sample_bytes,omitempty"`
+
 	// The shadow structs are numbers, enums, identifiers and timestamps;
 	// TestSemanticShadow_CarriesNoContentFields proves the first content-free.
 	SemanticShadow    []SemanticShadow    `json:"semantic_shadow,omitempty"`
@@ -119,8 +122,11 @@ func sessionToData(sess *Session) *sessionData {
 		ToolCallCounts:    maps.Clone(sess.ToolCallCounts),
 		FailedBackends:    slices.Clone(sess.FailedBackends),
 		PinnedBackend:     sess.PinnedBackend,
-		SemanticShadow:    slices.Clone(sess.SemanticShadow),
-		CorrelationShadow: cloneCorrelationShadow(sess.CorrelationShadow),
+
+		PromptSampleTokens: sess.PromptSampleTokens,
+		PromptSampleBytes:  sess.PromptSampleBytes,
+		SemanticShadow:     slices.Clone(sess.SemanticShadow),
+		CorrelationShadow:  cloneCorrelationShadow(sess.CorrelationShadow),
 
 		SemanticShadowDropped:    sess.SemanticShadowDropped,
 		CorrelationShadowDropped: sess.CorrelationShadowDropped,
@@ -172,8 +178,11 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 		ToolCallCounts:    sd.ToolCallCounts,
 		FailedBackends:    sd.FailedBackends,
 		PinnedBackend:     sd.PinnedBackend,
-		SemanticShadow:    clampHead(sd.SemanticShadow, MaxSemanticShadow),
-		CorrelationShadow: clampHead(sd.CorrelationShadow, MaxCorrelationShadow),
+
+		PromptSampleTokens: sd.PromptSampleTokens,
+		PromptSampleBytes:  sd.PromptSampleBytes,
+		SemanticShadow:     clampHead(sd.SemanticShadow, MaxSemanticShadow),
+		CorrelationShadow:  clampHead(sd.CorrelationShadow, MaxCorrelationShadow),
 
 		SemanticShadowDropped:    sd.SemanticShadowDropped + overCap(sd.SemanticShadow, MaxSemanticShadow),
 		CorrelationShadowDropped: sd.CorrelationShadowDropped + overCap(sd.CorrelationShadow, MaxCorrelationShadow),

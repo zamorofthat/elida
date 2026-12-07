@@ -64,6 +64,9 @@ func fullWireSession() *Session {
 		SystemPrompt:      "be nice",
 		FailedBackends:    []string{"b9"},
 		PinnedBackend:     "b7",
+
+		PromptSampleTokens: 17,
+		PromptSampleBytes:  18,
 	}
 	for i := 0; i < maxToolCallHistory; i++ {
 		s.ToolCallHistory = append(s.ToolCallHistory, ToolCallRecord{

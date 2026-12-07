@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 
 	"elida/internal/session"
@@ -86,11 +87,18 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 	return nil
 }
 
-// addTokenUsage adds one reply's usage to the session's totals.
-func addTokenUsage(sess *session.Session, u *TokenUsage) {
-	if u != nil {
-		sess.AddTokens(u.PromptTokens, u.CompletionTokens)
-		sess.AddCachedTokens(u.CachedTokens)
+// addTokenUsage adds one reply's usage to the session's totals. resp is the
+// backend response the usage came from: the size of the request it answers,
+// next to the prompt tokens counted for it, is what later requests of the
+// session are sized by.
+func addTokenUsage(sess *session.Session, u *TokenUsage, resp *http.Response) {
+	if u == nil {
+		return
+	}
+	sess.AddTokens(u.PromptTokens, u.CompletionTokens)
+	sess.AddCachedTokens(u.CachedTokens)
+	if resp != nil && resp.Request != nil {
+		sess.SetPromptSample(u.PromptTokens, resp.Request.ContentLength)
 	}
 }
 

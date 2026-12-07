@@ -142,6 +142,13 @@ type Session struct {
 	// Failover does not exclude a backend because it is listed here.
 	FailedBackends []string `json:"failed_backends,omitempty"`
 
+	// PromptSampleTokens and PromptSampleBytes are the prompt tokens the
+	// provider counted for the session's latest reply and the size of the
+	// request body they were counted from. Together they size the next
+	// request when failover checks it against a backend's context window.
+	PromptSampleTokens int64 `json:"-"`
+	PromptSampleBytes  int64 `json:"-"`
+
 	// PinnedBackend is the backend this session failed over to. While it is
 	// set the session's requests go straight there, not to the routed
 	// backend. Empty when the session is on its routed backend.
@@ -341,6 +348,34 @@ func (s *Session) AddCachedTokens(cached int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.TokensCached += cached
+}
+
+// SetPromptSample records what the provider counted for one request: its
+// prompt tokens (cached ones included) and the size of the request body they
+// were counted from. EstimatePromptTokens sizes later requests from it.
+func (s *Session) SetPromptSample(tokens, bodyBytes int64) {
+	if tokens <= 0 || bodyBytes <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.PromptSampleTokens, s.PromptSampleBytes = tokens, bodyBytes
+}
+
+// fallbackBytesPerToken sizes a request before any provider has counted one
+// for the session.
+const fallbackBytesPerToken = 4
+
+// EstimatePromptTokens estimates how many prompt tokens a request body of
+// bodyBytes is, from the tokens-per-byte the provider last reported for this
+// session, or from the body's length alone when it has reported none.
+func (s *Session) EstimatePromptTokens(bodyBytes int64) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.PromptSampleTokens > 0 && s.PromptSampleBytes > 0 {
+		return int64(float64(bodyBytes) * float64(s.PromptSampleTokens) / float64(s.PromptSampleBytes))
+	}
+	return bodyBytes / fallbackBytesPerToken
 }
 
 // GetTokens returns current token counts
