@@ -95,6 +95,9 @@ type Session struct {
 	// Token tracking (for LLM API usage)
 	TokensIn  int64 `json:"tokens_in"`
 	TokensOut int64 `json:"tokens_out"`
+	// TokensCached is the part of TokensIn the provider served from its
+	// prompt cache.
+	TokensCached int64 `json:"tokens_cached"`
 
 	// Tool/function call tracking
 	ToolCalls      int            `json:"tool_calls"`
@@ -235,6 +238,7 @@ type SessionState struct {
 	SystemPrompt   string            `json:"system_prompt,omitempty"`
 	TokensIn       int64             `json:"tokens_in"`
 	TokensOut      int64             `json:"tokens_out"`
+	TokensCached   int64             `json:"tokens_cached"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 	CurrentBackend string            `json:"current_backend"`
 	FailedBackends []string          `json:"failed_backends,omitempty"`
@@ -323,6 +327,14 @@ func (s *Session) AddTokens(in, out int64) {
 	defer s.mu.Unlock()
 	s.TokensIn += in
 	s.TokensOut += out
+}
+
+// AddCachedTokens records how many of the prompt tokens already added were
+// served from the provider's prompt cache.
+func (s *Session) AddCachedTokens(cached int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.TokensCached += cached
 }
 
 // GetTokens returns current token counts
@@ -937,6 +949,7 @@ func (s *Session) Serialize() *SessionState {
 		SystemPrompt:   s.SystemPrompt,
 		TokensIn:       s.TokensIn,
 		TokensOut:      s.TokensOut,
+		TokensCached:   s.TokensCached,
 		Metadata:       metadata,
 		CurrentBackend: s.Backend,
 		FailedBackends: failedBackends,
@@ -970,6 +983,7 @@ func (s *Session) Snapshot() Session {
 		BinaryFrames: s.BinaryFrames,
 		TokensIn:     s.TokensIn,
 		TokensOut:    s.TokensOut,
+		TokensCached: s.TokensCached,
 		ToolCalls:    s.ToolCalls,
 	}
 	// Snapshots are read-only; a closed killChan prevents nil-channel blocks

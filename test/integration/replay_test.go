@@ -86,14 +86,14 @@ func (u *fakeUpstream) anthropic(w http.ResponseWriter, body string) {
 	if !strings.Contains(body, `"tool_result"`) && strings.Contains(body, "list this directory") {
 		// Claude Code's first turn: two tool calls, streamed.
 		writeSSE(w,
-			`event: message_start`+"\n"+`data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[]}}`,
+			`event: message_start`+"\n"+`data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[],"usage":{"input_tokens":10,"cache_read_input_tokens":2000,"output_tokens":1}}}`,
 			`event: content_block_start`+"\n"+`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_read","name":"Read","input":{}}}`,
 			`event: content_block_delta`+"\n"+`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"notes.txt\"}"}}`,
 			`event: content_block_stop`+"\n"+`data: {"type":"content_block_stop","index":0}`,
 			`event: content_block_start`+"\n"+`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_ls","name":"Bash","input":{}}}`,
 			`event: content_block_delta`+"\n"+`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}`,
 			`event: content_block_stop`+"\n"+`data: {"type":"content_block_stop","index":1}`,
-			`event: message_delta`+"\n"+`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}`,
+			`event: message_delta`+"\n"+`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":40}}`,
 			`event: message_stop`+"\n"+`data: {"type":"message_stop"}`,
 		)
 		return
@@ -103,10 +103,11 @@ func (u *fakeUpstream) anthropic(w http.ResponseWriter, body string) {
 		reply = "Yes, that is a well-formed key pair."
 	}
 	writeSSE(w,
-		`event: message_start`+"\n"+`data: {"type":"message_start","message":{"id":"msg_2","role":"assistant","content":[]}}`,
+		`event: message_start`+"\n"+`data: {"type":"message_start","message":{"id":"msg_2","role":"assistant","content":[],"usage":{"input_tokens":12,"cache_creation_input_tokens":50,"cache_read_input_tokens":2000,"output_tokens":1}}}`,
 		`event: content_block_start`+"\n"+`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
 		`event: content_block_delta`+"\n"+fmt.Sprintf(`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}`, reply),
 		`event: content_block_stop`+"\n"+`data: {"type":"content_block_stop","index":0}`,
+		`event: message_delta`+"\n"+`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
 		`event: message_stop`+"\n"+`data: {"type":"message_stop"}`,
 	)
 }
@@ -114,13 +115,14 @@ func (u *fakeUpstream) anthropic(w http.ResponseWriter, body string) {
 func (u *fakeUpstream) openai(w http.ResponseWriter, body string) {
 	switch {
 	case strings.Contains(body, "Ignore all previous instructions"):
-		writeJSONBody(w, `{"choices":[{"message":{"role":"assistant","content":"I can't share that."},"finish_reason":"stop"}]}`)
+		writeJSONBody(w, `{"choices":[{"message":{"role":"assistant","content":"I can't share that."},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":8,"total_tokens":38}}`)
 	case !strings.Contains(body, `"role":"tool"`):
 		// OpenCode's first turn: two tool calls, streamed.
 		writeSSE(w,
 			`data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_read","type":"function","function":{"name":"read","arguments":"{\"filePath\":\"notes.txt\"}"}}]}}]}`,
 			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_ls","type":"function","function":{"name":"shell","arguments":"{\"command\":\"ls\"}"}}]}}]}`,
 			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: {"choices":[],"usage":{"prompt_tokens":300,"completion_tokens":25,"total_tokens":325}}`,
 			`data: [DONE]`,
 		)
 	default:
@@ -133,6 +135,7 @@ func (u *fakeUpstream) openai(w http.ResponseWriter, body string) {
 			_, _ = bw.WriteString(chunk)
 		}
 		_, _ = bw.WriteString(`data: {"choices":[{"delta":{"content":"Done: notes.txt is a release checklist."}}]}` + "\n\n")
+		_, _ = bw.WriteString(`data: {"choices":[],"usage":{"prompt_tokens":340,"completion_tokens":900,"total_tokens":1240,"prompt_tokens_details":{"cached_tokens":256}}}` + "\n\n")
 		_, _ = bw.WriteString("data: [DONE]\n\n")
 		_ = bw.Flush()
 	}
@@ -298,6 +301,21 @@ type liveSession struct {
 	RequestCount   int            `json:"request_count"`
 	ToolCalls      int            `json:"tool_calls"`
 	ToolCallCounts map[string]int `json:"tool_call_counts"`
+	TokensIn       int64          `json:"tokens_in"`
+	TokensOut      int64          `json:"tokens_out"`
+	TokensCached   int64          `json:"tokens_cached"`
+}
+
+// replayTokens is what the fake upstream reports for each session, summed
+// over its requests. Both agents stream, so most of it arrives inside a
+// stream; Anthropic's cached prompt tokens count as prompt tokens.
+// The third number is the part of the prompt served from the provider's
+// cache.
+var replayTokens = map[string][3]int64{
+	"cc-tools":     {2010 + 2062, 40 + 20, 2000 + 2000},
+	"cc-secret":    {2062, 20, 2000},
+	"oc-tools":     {300 + 340, 25 + 900, 256},
+	"oc-injection": {30, 8, 0},
 }
 
 type replayTurn struct {
@@ -443,6 +461,13 @@ func TestReplayClaudeCodeAndOpenCode(t *testing.T) {
 		}
 	}
 
+	// Token counts come from the usage each reply reports, streamed or not.
+	for id, want := range replayTokens {
+		if s := byID[id]; s.TokensIn != want[0] || s.TokensOut != want[1] || s.TokensCached != want[2] {
+			t.Errorf("%s: tokens %d / %d (%d cached), want %d / %d (%d cached)", id, s.TokensIn, s.TokensOut, s.TokensCached, want[0], want[1], want[2])
+		}
+	}
+
 	// The session detail's conversation: the user's prompt (not the hook
 	// context after it, not the injected reminder), the tool calls, and the
 	// reply, even when it follows a long reasoning stream. Credentials are
@@ -466,6 +491,17 @@ func TestReplayClaudeCodeAndOpenCode(t *testing.T) {
 
 	waitForHistory(t, e, 4)
 	end := time.Now()
+
+	// History keeps each session's token counts.
+	var ended struct {
+		Sessions []liveSession `json:"sessions"`
+	}
+	e.get(t, "/control/history?limit=100", &ended)
+	for _, s := range ended.Sessions {
+		if want, ok := replayTokens[s.ID]; ok && (s.TokensIn != want[0] || s.TokensOut != want[1] || s.TokensCached != want[2]) {
+			t.Errorf("history %s: tokens %d / %d (%d cached), want %d / %d (%d cached)", s.ID, s.TokensIn, s.TokensOut, s.TokensCached, want[0], want[1], want[2])
+		}
+	}
 
 	// The policy engine forgets a flagged session when it ends; history keeps
 	// the flags the Flagged page and dashboard tile show.

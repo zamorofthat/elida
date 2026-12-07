@@ -51,6 +51,7 @@ type sessionData struct {
 
 	TokensIn        int64          `json:"tokens_in,omitempty"`
 	TokensOut       int64          `json:"tokens_out,omitempty"`
+	TokensCached    int64          `json:"tokens_cached,omitempty"`
 	ToolCalls       int            `json:"tool_calls,omitempty"`
 	ToolCallCounts  map[string]int `json:"tool_call_counts,omitempty"`
 	ToolCallHistory []toolCallWire `json:"tool_call_history,omitempty"`
@@ -112,6 +113,7 @@ func sessionToData(sess *Session) *sessionData {
 		BinaryFrames:      sess.BinaryFrames,
 		TokensIn:          sess.TokensIn,
 		TokensOut:         sess.TokensOut,
+		TokensCached:      sess.TokensCached,
 		ToolCalls:         sess.ToolCalls,
 		ToolCallCounts:    maps.Clone(sess.ToolCallCounts),
 		FailedBackends:    slices.Clone(sess.FailedBackends),
@@ -163,6 +165,7 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 		killChan:          killChan,
 		TokensIn:          sd.TokensIn,
 		TokensOut:         sd.TokensOut,
+		TokensCached:      sd.TokensCached,
 		ToolCalls:         sd.ToolCalls,
 		ToolCallCounts:    sd.ToolCallCounts,
 		FailedBackends:    sd.FailedBackends,

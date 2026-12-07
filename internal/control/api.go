@@ -1021,6 +1021,7 @@ type SessionInfo struct {
 	ToolCallCounts map[string]int `json:"tool_call_counts,omitempty"`
 	TokensIn       int64          `json:"tokens_in"`
 	TokensOut      int64          `json:"tokens_out"`
+	TokensCached   int64          `json:"tokens_cached"`
 	RiskScore      float64        `json:"risk_score,omitempty"`
 	CurrentAction  string         `json:"current_action,omitempty"`
 	FailedBackends []string       `json:"failed_backends,omitempty"`
@@ -1077,6 +1078,7 @@ func (h *Handler) buildSessionInfo(snap *session.Session, sess *session.Session)
 		ToolCallCounts: snap.ToolCallCounts,
 		TokensIn:       snap.TokensIn,
 		TokensOut:      snap.TokensOut,
+		TokensCached:   snap.TokensCached,
 		FailedBackends: snap.FailedBackends,
 		Terminated:     snap.Terminated,
 		MessageCount:   len(snap.Messages),

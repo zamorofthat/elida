@@ -591,6 +591,13 @@ export function SessionDetailModal({ session, onClose, onKill }) {
               {(s.tokens_in || 0).toLocaleString()} / {(s.tokens_out || 0).toLocaleString()}
             </span>
           </div>
+          <div class="detail-metric" title="The part of the input tokens the provider served from its prompt cache. It is included in the input total.">
+            <span class="detail-metric-label">Cached</span>
+            <span class="detail-metric-value">
+              {(s.tokens_cached || 0).toLocaleString()}
+              {s.tokens_cached > 0 && s.tokens_in > 0 && ` (${Math.round((s.tokens_cached / s.tokens_in) * 100)}% of input)`}
+            </span>
+          </div>
         </div>
 
         {/* Main content */}
