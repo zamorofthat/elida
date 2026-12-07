@@ -2118,6 +2118,24 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		})
 	}
 
+	// In capture-all mode the buffer holds every forwarded request in full;
+	// keep the fuller copy of each. This is a mid-session save, so the buffer
+	// is read, not emptied.
+	if p.captureAll && p.captureBuffer != nil {
+		var all []storage.CapturedRequest
+		for _, c := range p.captureBuffer.PeekContent(sess.ID) {
+			all = append(all, storage.CapturedRequest{
+				Timestamp:    c.Timestamp,
+				Method:       c.Method,
+				Path:         c.Path,
+				RequestBody:  c.RequestBody,
+				ResponseBody: c.ResponseBody,
+				StatusCode:   c.StatusCode,
+			})
+		}
+		record.CapturedContent = storage.MergeCaptures(all, record.CapturedContent)
+	}
+
 	// Add violations
 	for _, v := range flaggedData.Violations {
 		record.Violations = append(record.Violations, storage.Violation{

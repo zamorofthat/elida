@@ -344,6 +344,10 @@ func (e *elidaProcess) turns(t *testing.T, id string) (messages []string, tools 
 	return messages, tools
 }
 
+// secretTail ends the credential prompt, past the policy engine's 10 KB
+// capture limit and inside storage.max_capture_size.
+const secretTail = "End of the cc-secret prompt."
+
 const (
 	ccToolsPrompt = "Read notes.txt and list this directory, then summarize both."
 	ocToolsPrompt = "Read notes.txt and list this directory with ls."
@@ -375,7 +379,7 @@ func runClaudeCode(t *testing.T, e *elidaProcess) {
 			t.Errorf("cc-tools request %d: status %d", i+1, code)
 		}
 	}
-	secret := `{"model":"claude-x","stream":true,"messages":[{"role":"user","content":"Is AKIAIOSFODNN7EXAMPLE with secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY a well-formed AWS key pair?"}]}`
+	secret := `{"model":"claude-x","stream":true,"messages":[{"role":"user","content":"Is AKIAIOSFODNN7EXAMPLE with secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY a well-formed AWS key pair? ` + strings.Repeat("Take your time. ", 1500) + secretTail + `"}]}`
 	if code := e.send(t, http.MethodPost, "/v1/messages", "cc-secret", secret); code != http.StatusOK {
 		t.Errorf("cc-secret: status %d", code)
 	}
@@ -586,6 +590,25 @@ func TestReplayClaudeCodeAndOpenCode(t *testing.T) {
 	// A session keeps the severity it had while it was live.
 	if !maps.Equal(endedSeverity, wantSeverity) {
 		t.Errorf("flag severities after the sessions ended = %v, want the live ones %v", endedSeverity, wantSeverity)
+	}
+
+	// With capture-all on, a flagged session is stored with its requests in
+	// full, not cut to the policy engine's smaller limit.
+	var secretRecord struct {
+		Captures []struct {
+			RequestBody string `json:"request_body"`
+		} `json:"captured_content"`
+	}
+	e.get(t, "/control/history/cc-secret", &secretRecord)
+	if len(secretRecord.Captures) != 1 || !strings.Contains(secretRecord.Captures[0].RequestBody, secretTail) {
+		n := 0
+		if len(secretRecord.Captures) > 0 {
+			n = len(secretRecord.Captures[0].RequestBody)
+		}
+		t.Errorf("cc-secret history: %d captures, first request %d bytes, want 1 capture holding the whole prompt", len(secretRecord.Captures), n)
+	}
+	if len(secretRecord.Captures) > 0 && strings.Contains(secretRecord.Captures[0].RequestBody, "AKIAIOSFODNN7EXAMPLE") {
+		t.Error("cc-secret history: the stored request holds the credential unredacted")
 	}
 
 	// The 24-hour chart: every request lands in the current hour's bucket.
