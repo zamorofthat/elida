@@ -835,6 +835,8 @@ Custom rules are **appended** to preset rules, so you get both.
 | `rate_anomaly` | Poisson rate anomaly (end-of-session) | `threshold_float` (p-value) | — |
 | `compound_anomaly` | Adaptive CUSUM + entropy (real-time) | `threshold_float` (compound score) | — |
 
+Token rules (`tokens_in`, `tokens_total`, `tokens_per_minute`, and the circuit breaker's limits built on them) do not count prompt tokens the provider served from its prompt cache. An agent re-sends its whole prompt on every request, so counting them would trip a ceiling on a long session's cached history. The session's displayed token total still includes them, with the cached part shown separately.
+
 ## Instruction integrity rules
 
 These rules apply to instruction files (CLAUDE.md, AGENTS.md, cursor and windsurf rule files) and to

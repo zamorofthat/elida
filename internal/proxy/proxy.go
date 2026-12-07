@@ -755,10 +755,13 @@ func (p *Proxy) evaluatePolicy(sess *session.Session, method, path string, reque
 		IdleTime:     sess.IdleTime(),
 		StartTime:    snap.StartTime,
 		RequestTimes: sess.GetRequestTimes(),
-		TokensIn:     snap.TokensIn,
-		TokensOut:    snap.TokensOut,
-		ToolCalls:    snap.ToolCalls,
-		ToolFanout:   sess.GetToolFanout(),
+		// Token ceilings limit what the provider processes anew. Prompt
+		// tokens served from its cache are re-sent on every request of an
+		// agent session and do not count toward them.
+		TokensIn:   max(snap.TokensIn-snap.TokensCached, 0),
+		TokensOut:  snap.TokensOut,
+		ToolCalls:  snap.ToolCalls,
+		ToolFanout: sess.GetToolFanout(),
 	}
 
 	violations := p.policy.Evaluate(metrics)
