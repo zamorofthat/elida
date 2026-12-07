@@ -27,12 +27,11 @@ at turn 14.**
 - The rehydrators (`internal/proxy/rehydrate.go`) only re-label the client's
   body for the target model; `state.Messages` is always empty in production,
   so they never rebuild a conversation.
-- Failover is not sticky. Every request is routed afresh (`router.Select`),
-  so after a failover the next request in the session goes back to the
-  failed primary, fails again, and fails over again. `sess.Backend` records
-  the last backend used but nothing routes on it.
-- A session remembers every backend that failed for it and never forgets:
-  one blip excludes that backend from failover for the rest of the session.
+- Failover is sticky (delivery step 1, done): a session that failed over is
+  pinned to its fallback, the pin moves if the pinned backend fails, and
+  `POST /control/sessions/{id}/unpin` removes it. Which backends failed is
+  tracked per request, so a blip no longer excludes a backend for the rest
+  of the session.
 - Failure detection is narrow. A 429 carrying `Retry-After` is not a
   failure (and provider rate limits normally carry it); there is no
   time-to-first-byte timeout, so a backend that accepts the connection and
@@ -266,7 +265,7 @@ The reverse direction maps `content_block_delta` text and
 
 Each step ships on its own and leaves failover working.
 
-1. `fix`: sticky failover, same format only. The session is pinned to its
+1. Done. `fix`: sticky failover, same format only. The session is pinned to its
    fallback; failure memory becomes per request; the unpin control call.
 2. `fix`: failure detection and fit. `first_byte_timeout`,
    `max_retry_after`, `context_window`, and `failover_exhausted` in the

@@ -316,13 +316,10 @@ See [`.env.example`](https://github.com/zamorofthat/elida/blob/main/.env.example
 on real traffic; it is now wired up automatically from config at startup — set
 `failover.enabled: true` to turn it on.
 
-> **Limitation:** failover currently applies only to non-streaming requests; streaming (SSE)
-> responses are returned from the primary backend as-is, with no failover on error.
-
 ```yaml
 failover:
   enabled: true          # default: false
-  max_retries: 2         # default: 2 — max failover hops before giving up
+  max_retries: 2         # default: 2 — max failover hops per request before giving up
   retry_delay: 100ms     # default: 0 — delay before trying the next backend
   fallback_order:        # order to try backends in; see recommendation below
     - primary
@@ -356,6 +353,24 @@ then relayed in its place. A stream that fails after it has started is not retri
 
 The retry is addressed the way normal forwarding is: under the fallback's own base path, with the
 fallback's own `api_key` when one is set, otherwise with the client's credential.
+
+### A session stays on its fallback
+
+Once a session has failed over, its later requests go straight to the fallback, not to the failed
+backend first, until the session ends. The session detail (`GET /control/sessions/{id}`) reports the
+backend it is pinned to as `pinned_backend`.
+
+- If the pinned backend itself fails later, failover runs again from there and the pin moves to the
+  backend that answered. That can be the original backend: a backend that failed earlier in the
+  session is tried again, and `max_retries` counts the hops of one request, not of the session.
+- A pin is ignored for a request the pinned backend cannot serve (no compatible model).
+- To send a session back through normal routing, for example once the primary has recovered:
+
+```bash
+curl -X POST http://localhost:9090/control/sessions/{session-id}/unpin
+```
+
+`failed_backends` on a session is a record of what failed for it; it does not exclude a backend.
 
 ### `backends.<name>.model` — failover-only model rewrite
 
