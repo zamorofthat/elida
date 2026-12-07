@@ -505,9 +505,11 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 			EventCategory: v.EventCategory,
 			FrameworkRef:  v.FrameworkRef,
 			SourceRole:    v.SourceRole,
-			EvidenceOnly:  v.EvidenceOnly,
-			EventID:       v.EventID,
-			Timestamp:     v.Timestamp,
+			// The severity the engine shows while the session is live.
+			EffectiveSeverity: string(v.EffectiveSeverity),
+			EvidenceOnly:      v.EvidenceOnly,
+			EventID:           v.EventID,
+			Timestamp:         v.Timestamp,
 			// Decision metadata carries no content, so it needs no redaction.
 			Semantic: storage.SemanticEvidenceFromPolicy(v.Semantic),
 			// Match evidence carries no content either.

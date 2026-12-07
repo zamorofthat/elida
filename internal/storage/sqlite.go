@@ -48,6 +48,11 @@ type Violation struct {
 	EventCategory string `json:"event_category,omitempty"`
 	FrameworkRef  string `json:"framework_ref,omitempty"`
 	SourceRole    string `json:"source_role,omitempty"`
+	// EffectiveSeverity is Severity weighted by SourceRole, the severity the
+	// engine reports for a live session. History keeps it so a session shows
+	// the same severity after it ends. Absent on older rows, which fall back
+	// to Severity.
+	EffectiveSeverity string `json:"effective_severity,omitempty"`
 	// EvidenceOnly marks a violation recorded as evidence for correlation
 	// that contributed no risk, so history does not present it as an
 	// ordinary violation. It lives in the violations JSON column: rows
