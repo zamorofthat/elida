@@ -370,6 +370,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Probes carry no conversation: a HEAD request (Claude Code's HEAD
+	// /api/hello before every run) or a model listing (OpenCode's GET
+	// /api/v1/models). There is nothing to scan or record, so they are
+	// forwarded without a session; one per probe crowded the dashboard with
+	// empty sessions. Proxy authentication above still applies.
+	if r.Method == http.MethodHead || isModelListRequest(r) {
+		p.forwardWithoutSession(w, r, backend)
+		return
+	}
+
 	// Get or create session.
 	// Identity precedence: configured session header -> Claude Code's
 	// X-Claude-Code-Session-Id (when safe) -> body-derived (OpenAI user
@@ -628,6 +638,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Path:        r.URL.Path,
 			RequestBody: string(requestBody),
 		})
+		p.recordUserTurn(sess, requestBody, backend.Name)
 	}
 
 	// Determine if this is a streaming request
@@ -855,6 +866,40 @@ func prepareBackendHeaders(h http.Header, backend *router.Backend) {
 	}
 }
 
+// isModelListRequest reports whether r is a GET for a model listing or one
+// model's details: a path ending in /models or /models/<id>.
+func isModelListRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	n := len(segs)
+	return segs[n-1] == "models" || (n >= 2 && segs[n-2] == "models")
+}
+
+// forwardWithoutSession forwards a probe to the backend and relays its
+// status, headers and body, outside any session.
+func (p *Proxy) forwardWithoutSession(w http.ResponseWriter, r *http.Request, backend *router.Backend) {
+	resp, err := backend.Transport.RoundTrip(p.createBackendRequest(r, nil, backend).WithContext(r.Context()))
+	if err != nil {
+		slog.Warn("probe request to backend failed", "backend", backend.Name, "method", r.Method, "path", r.URL.Path, "error", err)
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	for key, values := range resp.Header {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	if r.Method != http.MethodHead {
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			slog.Warn("probe response copy failed", "path", r.URL.Path, "error", err)
+		}
+	}
+}
+
 // handleStandard handles non-streaming requests. req is the request built for
 // backend; clientReq is the request as the client sent it, which failover
 // re-addresses to another backend.
@@ -971,6 +1016,7 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, string(responseBody), resp.StatusCode)
+		p.recordAssistantTurn(sess, string(responseBody), backend.Name)
 	}
 
 	// Log response (truncated for large responses)
@@ -1136,6 +1182,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseBody, resp.StatusCode)
+		p.recordAssistantTurn(sess, responseBody, backend.Name)
 	}
 
 	// Copy response headers and send buffered content
@@ -1190,6 +1237,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 
 	var totalBytes int64
 	var chunks []string // For logging and capture
+	reply := p.newReplyCollector()
 	buf := make([]byte, streamReadBufSize)
 
 	for {
@@ -1238,6 +1286,8 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 				}
 				// Just flagged - continue streaming, will capture at end
 			}
+
+			reply.Write(chunk)
 
 			// Store chunk for logging (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1298,6 +1348,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, reconstructed, resp.StatusCode)
+		p.recordStreamedAssistantTurn(sess, reply, reconstructed, backend.Name)
 	}
 
 	// Capture response for flagged sessions
@@ -1337,6 +1388,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 
 	// Buffer for collecting chunks for logging and async scanning
 	var chunks []string
+	reply := p.newReplyCollector()
 	var totalBytes int64
 
 	// Read and forward chunks
@@ -1363,6 +1415,8 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 		if n > 0 {
 			totalBytes += int64(n)
 			chunk := buf[:n]
+
+			reply.Write(chunk)
 
 			// Store chunk for logging and async scanning (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1411,6 +1465,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseContent, resp.StatusCode)
+		p.recordStreamedAssistantTurn(sess, reply, responseContent, backend.Name)
 	}
 
 	// Record tool calls on the live session before launching the async goroutine

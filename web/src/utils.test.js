@@ -93,18 +93,22 @@ describe('truncateId', () => {
     expect(truncateId(undefined)).toBe('-')
   })
 
-  it('truncates long IDs with default length', () => {
-    expect(truncateId('abcdefghijklmnop')).toBe('abcdefgh...')
+  it('shows an ID that fits whole, with no ellipsis', () => {
+    expect(truncateId('abc')).toBe('abc')
+    expect(truncateId('suite-cc-secret')).toBe('suite-cc-secret')
+    expect(truncateId('suite-cc-instrfile')).toBe('suite-cc-instrfile')
   })
 
-  it('truncates with custom length', () => {
-    expect(truncateId('abcdefghijklmnop', 4)).toBe('abcd...')
-    expect(truncateId('abcdefghijklmnop', 12)).toBe('abcdefghijkl...')
+  // IDs from one client share a long prefix (OpenCode: ses_db63...), so the
+  // end of the ID is what tells two sessions apart.
+  it('keeps the start and the end of a long ID', () => {
+    expect(truncateId('ses_db631c428ffe0GyF02UiosYxhn')).toBe('ses_db63…iosYxhn')
+    expect(truncateId('ses_db634ae67ffe1HhiRAD39wki6S')).not.toBe(truncateId('ses_db634a867ffe1KyA1H2yrePsNC'))
   })
 
-  it('still appends ellipsis for short IDs', () => {
-    expect(truncateId('abc')).toBe('abc...')
-    expect(truncateId('ab', 4)).toBe('ab...')
+  it('keeps more of the start with a custom length', () => {
+    expect(truncateId('ses_db631c428ffe0GyF02UiosYxhn', 12)).toBe('ses_db631c42…iosYxhn')
+    expect(truncateId('abcdefghijklmnopqrstuvwxyz', 4)).toBe('abcd…tuvwxyz')
   })
 })
 

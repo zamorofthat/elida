@@ -1152,16 +1152,23 @@ func (h *Handler) getSessionTurns(w http.ResponseWriter, r *http.Request, id str
 	snap := sess.Snapshot()
 	full := r.URL.Query().Get("full") == "true"
 
-	// Build turns from messages
-	turns := make([]TurnEntry, 0, len(snap.Messages)+len(snap.ToolCallHistory))
-	for _, msg := range snap.Messages {
-		turns = append(turns, TurnEntry{
-			Timestamp: msg.Timestamp,
-			Type:      "message",
-			Role:      msg.Role,
-			Content:   msg.Content,
-			Backend:   msg.Backend,
-		})
+	// Build turns from the display transcript (redacted here, like captured
+	// content) and any recorded failover history.
+	turns := make([]TurnEntry, 0, len(snap.Transcript)+len(snap.Messages)+len(snap.ToolCallHistory))
+	for _, msgs := range [][]session.Message{snap.Transcript, snap.Messages} {
+		for _, msg := range msgs {
+			content := msg.Content
+			if h.redactor != nil {
+				content = h.redactor.Redact(content)
+			}
+			turns = append(turns, TurnEntry{
+				Timestamp: msg.Timestamp,
+				Type:      "message",
+				Role:      msg.Role,
+				Content:   content,
+				Backend:   msg.Backend,
+			})
+		}
 	}
 
 	// Add tool calls
@@ -1373,6 +1380,8 @@ func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
 		Limit:   50,
 		State:   query.Get("state"),
 		Backend: query.Get("backend"),
+		// flagged=true keeps only sessions that recorded a violation.
+		Flagged: query.Get("flagged") == "true",
 	}
 
 	if limitStr := query.Get("limit"); limitStr != "" {
@@ -1404,6 +1413,14 @@ func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
 		slog.Error("failed to list history", "error", err)
 		http.Error(w, "Failed to retrieve history", http.StatusInternalServerError)
 		return
+	}
+
+	// The flagged listing is polled by the Flagged page and needs only the
+	// violations: captured bodies stay behind /control/history/{id}.
+	if opts.Flagged {
+		for i := range sessions {
+			sessions[i].CapturedContent = nil
+		}
 	}
 
 	totalCount, err := h.historyStore.CountSessions(opts)

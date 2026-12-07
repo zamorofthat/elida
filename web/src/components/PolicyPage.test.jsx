@@ -52,3 +52,45 @@ describe('PolicyPage correlation card', () => {
     expect(container.querySelector('.policy-correlation-card')).toBeNull()
   })
 })
+
+describe('PolicyPage after sessions end', () => {
+  const live = {
+    session_id: 'live-1', max_severity: 'warning',
+    violations: [{ rule_name: 'prompt_injection_ignore', severity: 'warning', timestamp: '2026-12-06T05:23:04Z' }],
+  }
+  const ended = [
+    { id: 'ended-1', state: 'timeout', violations: [{ rule_name: 'secret_in_request', severity: 'critical', timestamp: '2026-12-06T05:22:56Z', matched_text: '[redacted]' }] },
+    // Also live: the live entry is the current one and is shown once.
+    { id: 'live-1', state: 'timeout', violations: [{ rule_name: 'prompt_injection_ignore', severity: 'warning', timestamp: '2026-12-06T05:23:04Z' }] },
+  ]
+  let historyURL
+  beforeEach(() => {
+    historyURL = null
+    vi.stubGlobal('localStorage', { getItem: vi.fn(() => 'k'), setItem: vi.fn(), removeItem: vi.fn() })
+    vi.stubGlobal('fetch', vi.fn((url) => {
+      if (url.endsWith('/control/policy')) return Promise.resolve(json(config))
+      if (url.endsWith('/control/flagged/stats')) return Promise.resolve(json({ total_flagged: 1, critical: 0 }))
+      if (url.endsWith('/control/flagged')) return Promise.resolve(json({ flagged: [live], count: 1 }))
+      if (url.includes('/control/history?')) { historyURL = url; return Promise.resolve(json({ sessions: ended, count: 2 })) }
+      return Promise.resolve(json({}))
+    }))
+  })
+  afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+  it('keeps showing violations of sessions that have ended', async () => {
+    const { container } = render(<PolicyPage />)
+    await waitFor(() => expect(container.querySelectorAll('.policy-violation-row')).toHaveLength(2))
+    const rules = [...container.querySelectorAll('.policy-violation-rule')].map((e) => e.textContent)
+    expect(rules).toEqual(['prompt_injection_ignore', 'secret_in_request'])
+    expect(historyURL).toContain('flagged=true')
+    expect(historyURL).toContain('since=')
+  })
+
+  it('counts ended flagged sessions in the Flagged Sessions card', async () => {
+    const { container } = render(<PolicyPage />)
+    await waitFor(() => expect(container.querySelectorAll('.policy-violation-row')).toHaveLength(2))
+    const card = [...container.querySelectorAll('.policy-preset-card')].find((c) => c.textContent.includes('Flagged Sessions'))
+    expect(card.textContent).toContain('2')
+    expect(card.textContent).toContain('1 critical')
+  })
+})
