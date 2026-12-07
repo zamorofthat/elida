@@ -17,7 +17,7 @@ func TestSessionTokensAreSavedToHistory(t *testing.T) {
 	defer store.Close()
 
 	now := time.Now()
-	if err := store.SaveSession(SessionRecord{ID: "s1", State: "timeout", StartTime: now.Add(-time.Minute), EndTime: now, Backend: "b", ClientAddr: "c", TokensIn: 4072, TokensOut: 60}); err != nil {
+	if err = store.SaveSession(SessionRecord{ID: "s1", State: "timeout", StartTime: now.Add(-time.Minute), EndTime: now, Backend: "b", ClientAddr: "c", TokensIn: 4072, TokensOut: 60}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.GetSession("s1")
@@ -45,7 +45,7 @@ func TestSessionTokenColumnsAreAddedToAnExistingDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if err := store.SaveSession(SessionRecord{ID: "old", State: "timeout", StartTime: now.Add(-time.Minute), EndTime: now, Backend: "b", ClientAddr: "c"}); err != nil {
+	if err = store.SaveSession(SessionRecord{ID: "old", State: "timeout", StartTime: now.Add(-time.Minute), EndTime: now, Backend: "b", ClientAddr: "c"}); err != nil {
 		t.Fatal(err)
 	}
 	store.Close()
@@ -55,7 +55,7 @@ func TestSessionTokenColumnsAreAddedToAnExistingDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, col := range []string{"tokens_in", "tokens_out"} {
-		if _, err := db.Exec("ALTER TABLE sessions DROP COLUMN " + col); err != nil {
+		if _, err = db.Exec("ALTER TABLE sessions DROP COLUMN " + col); err != nil {
 			t.Fatalf("dropping %s to imitate an old database: %v", col, err)
 		}
 	}
