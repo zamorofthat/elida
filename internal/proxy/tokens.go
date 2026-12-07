@@ -3,6 +3,8 @@ package proxy
 import (
 	"encoding/json"
 	"strings"
+
+	"elida/internal/session"
 )
 
 // TokenUsage represents extracted token usage from an LLM API response
@@ -47,19 +49,17 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 		}
 	}
 
-	// Try Anthropic format
+	// Try Anthropic format. Cached prompt tokens are reported apart from
+	// input_tokens and are part of the prompt.
 	var anthropicResp struct {
-		Usage struct {
-			InputTokens  int64 `json:"input_tokens"`
-			OutputTokens int64 `json:"output_tokens"`
-		} `json:"usage"`
+		Usage usageCounts `json:"usage"`
 	}
 	if json.Unmarshal(body, &anthropicResp) == nil {
-		if anthropicResp.Usage.InputTokens > 0 || anthropicResp.Usage.OutputTokens > 0 {
+		if u := &anthropicResp.Usage; u.InputTokens > 0 || u.OutputTokens > 0 {
 			return &TokenUsage{
-				PromptTokens:     anthropicResp.Usage.InputTokens,
-				CompletionTokens: anthropicResp.Usage.OutputTokens,
-				TotalTokens:      anthropicResp.Usage.InputTokens + anthropicResp.Usage.OutputTokens,
+				PromptTokens:     u.prompt(),
+				CompletionTokens: u.completion(),
+				TotalTokens:      u.prompt() + u.completion(),
 			}
 		}
 	}
@@ -80,6 +80,13 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 	}
 
 	return nil
+}
+
+// addTokenUsage adds one reply's usage to the session's totals.
+func addTokenUsage(sess *session.Session, u *TokenUsage) {
+	if u != nil {
+		sess.AddTokens(u.PromptTokens, u.CompletionTokens)
+	}
 }
 
 // ExtractToolCalls extracts tool/function calls from a request body.

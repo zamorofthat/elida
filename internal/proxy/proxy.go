@@ -989,9 +989,7 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 	sess.AddBytes(0, int64(len(responseBody)))
 
 	// Extract token usage from response
-	if tokenUsage := ExtractTokenUsage(responseBody); tokenUsage != nil {
-		sess.AddTokens(tokenUsage.PromptTokens, tokenUsage.CompletionTokens)
-	}
+	addTokenUsage(sess, ExtractTokenUsage(responseBody))
 
 	// Extract tool calls from response (when model decides to call tools)
 	if toolCalls := ExtractToolCallsFromResponse(responseBody); len(toolCalls) > 0 {
@@ -1130,6 +1128,13 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 
 	responseBody := buffer.String()
 
+	// A streaming request can be answered with one JSON body.
+	tokenUsage := streamedTokenUsage(responseBody)
+	if tokenUsage == nil {
+		tokenUsage = ExtractTokenUsage(buffer.Bytes())
+	}
+	addTokenUsage(sess, tokenUsage)
+
 	// Scan accumulated response against policy rules
 	if p.policy != nil && len(responseBody) > 0 {
 		if result := p.policy.EvaluateResponseContent(sess.ID, responseBody); result != nil {
@@ -1238,6 +1243,10 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	var totalBytes int64
 	var chunks []string // For logging and capture
 	reply := p.newReplyCollector()
+	// Count the reply's tokens however the stream ends: a reply cut short by
+	// a block, a kill or the client leaving was still paid for.
+	var usage streamUsage
+	defer func() { addTokenUsage(sess, usage.Usage()) }()
 	buf := make([]byte, streamReadBufSize)
 
 	for {
@@ -1288,6 +1297,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 			}
 
 			reply.Write(chunk)
+			usage.Write(chunk)
 
 			// Store chunk for logging (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1389,6 +1399,10 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Buffer for collecting chunks for logging and async scanning
 	var chunks []string
 	reply := p.newReplyCollector()
+	// Count the reply's tokens however the stream ends: a reply cut short by
+	// a block, a kill or the client leaving was still paid for.
+	var usage streamUsage
+	defer func() { addTokenUsage(sess, usage.Usage()) }()
 	var totalBytes int64
 
 	// Read and forward chunks
@@ -1417,6 +1431,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 			chunk := buf[:n]
 
 			reply.Write(chunk)
+			usage.Write(chunk)
 
 			// Store chunk for logging and async scanning (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1735,9 +1750,7 @@ func (p *Proxy) attemptFailover(w http.ResponseWriter, originalReq *http.Request
 	sess.AddBytes(0, int64(len(responseBody)))
 
 	// Extract token usage from response
-	if tokenUsage := ExtractTokenUsage(responseBody); tokenUsage != nil {
-		sess.AddTokens(tokenUsage.PromptTokens, tokenUsage.CompletionTokens)
-	}
+	addTokenUsage(sess, ExtractTokenUsage(responseBody))
 
 	// Write response
 	w.WriteHeader(resp.StatusCode)
