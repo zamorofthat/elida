@@ -484,11 +484,14 @@ ends in `/v1` is not given a second one), and asks for at most `max_output_token
 `context_window` when that is not set. The limit is sent as `max_tokens`; set
 `max_tokens_field: max_completion_tokens` on a backend whose models only accept that name.
 
-A fallback of another API that refuses the request at the door (401, 403 or 404: a wrong key, or
-no chat endpoint under its base path) or answers with something that is not a reply is treated as
-failed. The session is not moved to it and the next fallback is tried, so a misconfigured fallback
-shows up in the log (`failover backend of another API gave no usable reply`), not as a confusing
-error in the client about a credential that is not its own.
+A backend of another API that refuses a translated request at the door (401, 403 or 404: a wrong
+key, or no chat endpoint under its base path) or answers with something that is not a reply (a web
+page, a stream with no reply in it, a stream nobody asked for) is treated as failed. A session is
+not moved to it and the next fallback is tried; a session already pinned to it fails over from it,
+back to its own provider if that has recovered. A misconfigured fallback therefore shows up in the
+log (`failover backend of another API gave no usable reply`), not as a confusing error in the
+client about a credential that is not its own. Other refusals of the request itself (a 400, say)
+are relayed in the client's error format, as they are for same-format failover.
 
 **What does not survive translation.** The two APIs do not match exactly. What one cannot express
 is left out and counted, never dropped silently: thinking blocks and the `thinking` option, prompt

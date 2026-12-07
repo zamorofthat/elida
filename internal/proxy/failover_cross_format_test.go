@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -594,16 +595,24 @@ func TestCrossFormatFallbackWithAnUnreadableReplyIsNotKept(t *testing.T) {
 		"a page that is not JSON":     {http.StatusOK, "text/html", "<html>welcome</html>"},
 		"a reply with no choices":     {http.StatusOK, "application/json", `{"id":"x","choices":[]}`},
 		"its key is refused":          {http.StatusUnauthorized, "application/json", `{"error":{"message":"bad key"}}`},
+		"a stream that is a web page": {http.StatusOK, "text/event-stream", "<html>welcome</html>"},
+		"a stream with nothing in it": {http.StatusOK, "text/event-stream", ""},
+		"a stream that is an error":   {http.StatusOK, "text/event-stream", "data: {\"error\":{\"message\":\"bad key\"}}\n\n"},
+		"a stream nobody asked for":   {http.StatusOK, "text/event-stream", openAIToolStreamReply},
 		"the chat endpoint is absent": {http.StatusNotFound, "text/plain", "404 page not found"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, primary, _ := crossPair(t, reply.status, reply.contentType, reply.body, allowCrossFormat("fallback"), approvedFallback)
 			primary.down.Store(true)
 
-			w := serve(p, claudeRequest(false))
-
-			if w.Code != 529 || !strings.Contains(w.Body.String(), "overloaded_error") {
-				t.Errorf("status=%d body=%s, want the Anthropic failover error", w.Code, w.Body.String())
+			for _, stream := range []bool{false, true} {
+				if stream && name == "a stream nobody asked for" {
+					continue // asked for: that one is a good reply
+				}
+				w := serve(p, claudeRequest(stream))
+				if w.Code != 529 || !strings.Contains(w.Body.String(), "overloaded_error") {
+					t.Errorf("stream=%v: status=%d body=%s, want the Anthropic failover error", stream, w.Code, w.Body.String())
+				}
 			}
 			sess, _ := p.manager.Get("s1")
 			snap := sess.Snapshot()
@@ -625,10 +634,12 @@ func TestFailoverCarriesOnPastAFallbackTheRequestCannotBeTranslatedFor(t *testin
 	p := newFailoverProxyWith(t, []failoverBackend{
 		{name: "primary", srv: primary.srv, cfg: config.BackendConfig{URL: primary.srv.URL, Type: "anthropic", Default: true, Models: []string{"claude-*"}}},
 		{name: "cross", srv: cross, cfg: config.BackendConfig{URL: cross.URL, Type: "openai", Model: "fb-model", APIKey: "k"}},
-		{name: "second", srv: second.srv, cfg: config.BackendConfig{URL: second.srv.URL, Type: "anthropic", Models: []string{"claude-*"}}},
+		{name: "second", srv: second.srv, cfg: config.BackendConfig{URL: second.srv.URL, Type: "anthropic", Model: "claude-fb"}},
 	}, func(c *FailoverConfig) {
 		c.CrossFormat, c.CrossFormatAllow = true, []string{"cross"}
 		c.FallbackOrder = []string{"primary", "cross", "second"}
+		// The skipped fallback must not use up the one retry there is.
+		c.MaxRetries = 1
 	})
 	primary.down.Store(true)
 
@@ -641,6 +652,13 @@ func TestFailoverCarriesOnPastAFallbackTheRequestCannotBeTranslatedFor(t *testin
 	}
 	if n := len(second.seen()); n != 1 || w.Code != http.StatusOK {
 		t.Errorf("second backend saw %d requests, status=%d body=%s; want it to serve the request", n, w.Code, w.Body.String())
+	}
+	if n := len(primary.seen()); n != 1 {
+		t.Errorf("primary saw %d requests, want the one that failed", n)
+	}
+	sess, _ := p.manager.Get("s1")
+	if failed := sess.GetFailedBackends(); len(failed) != 1 || failed[0] != "primary" {
+		t.Errorf("failed backends = %v, want only primary: the other was never contacted", failed)
 	}
 }
 
@@ -720,5 +738,73 @@ func TestCrossFormatReplySizesTheSessionByTheClientsRequest(t *testing.T) {
 		if got := sess.EstimatePromptTokens(size); got != want {
 			t.Errorf("stream=%v: a request of the same size is estimated at %d tokens, want the %d the fallback counted", stream, got, want)
 		}
+	}
+}
+
+// A fallback that goes bad after the session moved to it (its key revoked,
+// say) is a failed backend: the session moves on, and the client is not
+// shown an error about a credential that is not its own.
+func TestPinnedCrossFormatBackendThatTurnsRequestsAwayIsLeft(t *testing.T) {
+	for name, bad := range map[string]struct {
+		status      int
+		contentType string
+		body        string
+	}{
+		"its key is refused":       {http.StatusUnauthorized, "application/json", `{"error":{"message":"Incorrect API key provided: k"}}`},
+		"a reply that is no reply": {http.StatusOK, "text/html", "<html>maintenance</html>"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, stream=%v", name, stream), func(t *testing.T) {
+				primary := newSwitchBackend(t, "application/json", anthropicReply)
+				var calls atomic.Int32
+				fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if calls.Add(1) == 1 {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, openAIReply)
+						return
+					}
+					w.Header().Set("Content-Type", bad.contentType)
+					w.WriteHeader(bad.status)
+					_, _ = io.WriteString(w, bad.body)
+				}))
+				t.Cleanup(fallback.Close)
+				p := newFailoverProxyWith(t, []failoverBackend{
+					{name: "primary", srv: primary.srv, cfg: config.BackendConfig{URL: primary.srv.URL, Type: "anthropic", Default: true, Models: []string{"claude-*"}}},
+					{name: "fallback", srv: fallback, cfg: config.BackendConfig{URL: fallback.URL, Type: "openai", Model: "fb-model", APIKey: "k"}},
+				}, allowCrossFormat("fallback"))
+				primary.down.Store(true)
+				serve(p, claudeRequest(false))
+				primary.down.Store(false)
+
+				w := serve(p, claudeRequest(stream))
+
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"id":"msg_fb1"`) || strings.Contains(w.Body.String(), "API key") {
+					t.Errorf("status=%d body=%s, want the recovered primary's reply", w.Code, w.Body.String())
+				}
+				sess, _ := p.manager.Get("s1")
+				if pinned := sess.GetPinnedBackend(); pinned != "primary" {
+					t.Errorf("pinned to %q, want the session moved back to primary", pinned)
+				}
+			})
+		}
+	}
+}
+
+// A request ELIDA answers itself is the pinned backend's business, not the
+// routed one's: nothing was sent there.
+func TestLocallyAnsweredRequestIsNotBookedToTheRoutedBackend(t *testing.T) {
+	p, primary, _ := crossPair(t, http.StatusOK, "application/json", openAIReply, allowCrossFormat("fallback"), approvedFallback)
+	primary.down.Store(true)
+	serve(p, claudeRequest(false))
+	sess, _ := p.manager.Get("s1")
+	before := sess.Snapshot()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"claude-test","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("X-Session-ID", "s1")
+	serve(p, req)
+
+	after := sess.Snapshot()
+	if after.Backend != "fallback" || after.BackendsUsed["primary"] != before.BackendsUsed["primary"] {
+		t.Errorf("backend=%q used=%v (before %v), want the request kept off the primary's books", after.Backend, after.BackendsUsed, before.BackendsUsed)
 	}
 }

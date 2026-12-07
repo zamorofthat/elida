@@ -93,6 +93,7 @@ type crossFormat struct {
 	sess         *session.Session
 	dropped      translate.Dropped // what the request's translation left out
 	clientBytes  int64             // the size of the request as the client sent it
+	stream       bool              // the client asked for a stream
 	done         bool              // the reply has been translated
 }
 
@@ -148,7 +149,7 @@ func newCrossFormatRequest(ctx context.Context, tr *translate.Request, backend *
 	target.Path, target.RawPath = chatEndpoint(backend.URL.Path, backendFormat), ""
 	target.RawQuery, target.Fragment = "", ""
 
-	cf := &crossFormat{clientFormat: clientFormat, model: tr.Model, includeUsage: tr.IncludeUsage, sess: sess, dropped: tr.Dropped, clientBytes: int64(clientBytes)}
+	cf := &crossFormat{clientFormat: clientFormat, model: tr.Model, includeUsage: tr.IncludeUsage, sess: sess, dropped: tr.Dropped, clientBytes: int64(clientBytes), stream: tr.Stream}
 	req, err := http.NewRequestWithContext(context.WithValue(ctx, crossFormatKey{}, cf), http.MethodPost, target.String(), bytes.NewReader(tr.Body))
 	if err != nil {
 		return nil, err
@@ -174,9 +175,8 @@ func newCrossFormatRequest(ctx context.Context, tr *translate.Request, backend *
 	return req, nil
 }
 
-// crossFormatFailoverRequest is the client's request behind originalReq,
-// translated and addressed to a fallback of another format.
-func crossFormatFailoverRequest(originalReq *http.Request, backend *router.Backend, clientFormat string, sess *session.Session) (*http.Request, error) {
+// clientBody reads the body of the client's request behind originalReq.
+func clientBody(originalReq *http.Request) ([]byte, error) {
 	if originalReq.GetBody == nil {
 		return nil, fmt.Errorf("the request body cannot be read again")
 	}
@@ -184,16 +184,30 @@ func crossFormatFailoverRequest(originalReq *http.Request, backend *router.Backe
 	if err != nil {
 		return nil, err
 	}
-	body, err := io.ReadAll(rc)
-	_ = rc.Close()
-	if err != nil {
-		return nil, err
+	defer func() { _ = rc.Close() }()
+	return io.ReadAll(rc)
+}
+
+// unusableCrossFormatReply reports whether resp, the reply to a translated
+// request, shows a backend that cannot serve the session: it turned the
+// request away at the door (its key refused, no chat endpoint under its
+// base path) or answered with something that is not a reply. Such a backend
+// is misconfigured, and a client must not be shown an error about a
+// credential or a path that is not its own. A usable reply is left
+// translated; any other reply is left alone.
+func unusableCrossFormatReply(resp *http.Response) bool {
+	if resp == nil || resp.Request == nil {
+		return false
 	}
-	tr, err := translateRequest(body, backend, clientFormat)
-	if err != nil {
-		return nil, err
+	cf, _ := resp.Request.Context().Value(crossFormatKey{}).(*crossFormat)
+	if cf == nil || cf.done {
+		return false
 	}
-	return newCrossFormatRequest(originalReq.Context(), tr, backend, clientFormat, sess, len(body))
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		return true
+	}
+	return !translateReply(resp)
 }
 
 // writeClientError writes an error of ELIDA's own in the client's format.
@@ -238,7 +252,17 @@ func translateReply(resp *http.Response) (ok bool) {
 		header.Set("Retry-After", v)
 	}
 
-	if resp.StatusCode < 400 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+	isStream := resp.StatusCode < 400 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
+	if isStream && !cf.stream {
+		// A stream nobody asked for cannot be relayed as the one reply
+		// the client is waiting for.
+		_ = resp.Body.Close()
+		slog.Warn("backend of another API answered a plain request with a stream", "session_id", cf.sess.ID)
+		ok = false
+		setClientError(resp, toAnthropic, header)
+		return false
+	}
+	if isStream {
 		var conv streamConverter
 		if toAnthropic {
 			conv = translate.NewOpenAIStreamToAnthropic(opts)
@@ -248,8 +272,11 @@ func translateReply(resp *http.Response) (ok bool) {
 		header.Set("Content-Type", "text/event-stream")
 		header.Set("Cache-Control", "no-cache")
 		resp.Header, resp.ContentLength = header, -1
-		resp.Body = &translatedStream{src: resp.Body, conv: conv, sess: cf.sess}
-		return true
+		stream := &translatedStream{src: resp.Body, conv: conv, sess: cf.sess}
+		resp.Body = stream
+		// Whether this is a reply at all shows in its first event.
+		ok = stream.startsAsAReply(toAnthropic)
+		return ok
 	}
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxTranslatedReply))
@@ -271,13 +298,9 @@ func translateReply(resp *http.Response) (ok bool) {
 		}
 		if err != nil {
 			slog.Warn("reply from a backend of another API could not be translated", "session_id", cf.sess.ID, "error", err)
-			const message = "The fallback backend's reply could not be read."
-			status, ok = http.StatusBadGateway, false
-			if toAnthropic {
-				body = translate.AnthropicError("api_error", message)
-			} else {
-				body = translate.OpenAIError("server_error", "", message)
-			}
+			ok = false
+			setClientError(resp, toAnthropic, header)
+			return false
 		}
 	}
 	header.Set("Content-Type", "application/json")
@@ -285,6 +308,20 @@ func translateReply(resp *http.Response) (ok bool) {
 	resp.Header, resp.ContentLength = header, int64(len(body))
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	return ok
+}
+
+// setClientError makes resp a 502 in the client's format, for a reply from
+// a backend of another API that could not be read.
+func setClientError(resp *http.Response, toAnthropic bool, header http.Header) {
+	const message = "The fallback backend's reply could not be read."
+	body := translate.OpenAIError("server_error", "", message)
+	if toAnthropic {
+		body = translate.AnthropicError("api_error", message)
+	}
+	header.Set("Content-Type", "application/json")
+	resp.StatusCode, resp.Status = http.StatusBadGateway, "502 Bad Gateway"
+	resp.Header, resp.ContentLength = header, int64(len(body))
+	resp.Body = io.NopCloser(bytes.NewReader(body))
 }
 
 // streamConverter is either of translate's stream converters.
@@ -306,6 +343,29 @@ type translatedStream struct {
 }
 
 func (t *translatedStream) Read(p []byte) (int, error) {
+	t.fill()
+	if len(t.ready) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, t.ready)
+	t.ready = t.ready[n:]
+	return n, nil
+}
+
+// startsAsAReply reads the stream up to its first translated output and
+// reports whether that is the start of a reply, not an error or nothing.
+// What it read stays in the stream.
+func (t *translatedStream) startsAsAReply(toAnthropic bool) bool {
+	t.fill()
+	if toAnthropic {
+		return bytes.Contains(t.ready, []byte("event: message_start")) && !bytes.Contains(t.ready, []byte("event: error"))
+	}
+	return len(t.ready) > 0 && !bytes.Contains(t.ready, []byte(`"error":`))
+}
+
+// fill reads from the backend until there is output for the client or the
+// stream is over.
+func (t *translatedStream) fill() {
 	if t.chunk == nil {
 		t.chunk = make([]byte, 32*1024)
 	}
@@ -325,12 +385,6 @@ func (t *translatedStream) Read(p []byte) (int, error) {
 			t.sess.AddTranslationDropped(t.conv.Dropped())
 		}
 	}
-	if len(t.ready) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(p, t.ready)
-	t.ready = t.ready[n:]
-	return n, nil
 }
 
 func (t *translatedStream) Close() error { return t.src.Close() }
