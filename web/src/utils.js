@@ -35,8 +35,18 @@ export function formatDurationStr(str) {
   return str
 }
 
+// ID_TAIL is how much of a long ID's end truncateId keeps. IDs from one
+// client often share a long prefix (OpenCode's ses_db63...), so the end is
+// what tells two sessions apart.
+const ID_TAIL = 7
+
+// truncateId shortens a long ID to its first `length` characters and its last
+// ID_TAIL, joined by an ellipsis. An ID only a few characters longer than
+// that is shown whole.
 export function truncateId(id, length = 8) {
-  return id ? id.substring(0, length) + '...' : '-'
+  if (!id) return '-'
+  if (id.length <= length + ID_TAIL + 3) return id
+  return id.slice(0, length) + '…' + id.slice(-ID_TAIL)
 }
 
 // The label shown for a session's User-Agent: its first product token, capped.
@@ -56,4 +66,28 @@ export function userAgentInfo(metadata) {
 export function formatRisk(score) {
   const n = Number(score)
   return Number.isFinite(n) ? Math.round(n) : 0
+}
+
+const HOUR_MS = 3600 * 1000
+
+// hourlySeries lays timeseries points on the 24 hours ending with the hour that
+// contains `now`, oldest first. Points are matched by their instant, so a
+// bucket written in any UTC offset lands in the right hour; hours with no
+// point are zero, and points outside the window are dropped. Charting the raw
+// points spaced them by index, which drew sparse hours as if they were
+// contiguous and could not draw a single hour at all.
+export function hourlySeries(points, now = Date.now()) {
+  const end = Math.floor(now / HOUR_MS) * HOUR_MS
+  const start = end - 23 * HOUR_MS
+  const byHour = new Map()
+  for (const p of points || []) {
+    const t = Math.floor(Date.parse(p.timestamp) / HOUR_MS) * HOUR_MS
+    if (Number.isNaN(t) || t < start || t > end) continue
+    byHour.set(t, (byHour.get(t) || 0) + (p.request_count || 0))
+  }
+  const series = []
+  for (let t = start; t <= end; t += HOUR_MS) {
+    series.push({ timestamp: new Date(t).toISOString(), request_count: byHour.get(t) || 0 })
+  }
+  return series
 }

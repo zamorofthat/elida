@@ -54,18 +54,11 @@ func DialBackend(ctx context.Context, backend *router.Backend, origReq *http.Req
 	return conn, err
 }
 
-// buildBackendURL constructs the full WebSocket URL for the backend
-// using the backend's base URL and the original request's path/query
+// buildBackendURL constructs the full WebSocket URL for the backend: the
+// backend's base URL, including any base path, with the original request's
+// path and query appended.
 func buildBackendURL(baseURL *url.URL, origURL *url.URL) *url.URL {
-	result := *baseURL // Copy base URL
-
-	// Use original request path
-	result.Path = origURL.Path
-	result.RawPath = origURL.RawPath
-	result.RawQuery = origURL.RawQuery
-	result.Fragment = origURL.Fragment
-
-	return &result
+	return router.ForwardURL(baseURL, origURL)
 }
 
 // copyHeaders creates a new header map with forwarded headers

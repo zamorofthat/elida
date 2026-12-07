@@ -55,7 +55,7 @@ export function SessionRow({ session, onKill, onViewDetail }) {
         <div class="session-row-left">
           <span class="session-row-expand">{expanded ? '\u25BE' : '\u25B8'}</span>
           {session.state === 'active' && <span class="live-dot" />}
-          <span class="mono session-row-id">{truncateId(session.id)}</span>
+          <span class="mono session-row-id" title={session.id}>{truncateId(session.id)}</span>
           <StateBadge state={session.state} />
           {killBlockLabel(session) && <span class="kill-block-note">{killBlockLabel(session)}</span>}
         </div>

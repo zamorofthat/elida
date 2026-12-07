@@ -1092,3 +1092,63 @@ func TestSQLiteStore_GetTimeSeriesSinceFilter(t *testing.T) {
 		t.Errorf("expected no buckets for a future window, got %d: %+v", len(empty), empty)
 	}
 }
+
+// The Flagged page lists sessions that ended with violations. A flagged
+// session's stored state is how it ended (timeout, completed), not "flagged",
+// so the filter is on the violations themselves.
+func TestSQLiteStore_ListSessionsFlaggedOnly(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Now()
+	for i, v := range [][]storage.Violation{
+		nil,
+		{{RuleName: "secret_in_request", Severity: "critical", Action: "flag"}},
+		{},
+		{{RuleName: "prompt_injection_ignore", Severity: "warning", Action: "flag"}},
+	} {
+		if err := store.SaveSession(storage.SessionRecord{
+			ID: fmt.Sprintf("flagfilter-%d", i), State: "timeout",
+			StartTime: now.Add(time.Duration(i) * time.Minute), EndTime: now.Add(time.Hour),
+			Backend: "b", ClientAddr: "c", Violations: v,
+		}); err != nil {
+			t.Fatalf("SaveSession %d: %v", i, err)
+		}
+	}
+
+	opts := storage.ListSessionsOptions{Flagged: true}
+	got, err := store.ListSessions(opts)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	ids := []string{}
+	for _, s := range got {
+		ids = append(ids, s.ID)
+	}
+	if len(ids) != 2 || ids[0] != "flagfilter-3" || ids[1] != "flagfilter-1" {
+		t.Errorf("flagged sessions = %v, want [flagfilter-3 flagfilter-1]", ids)
+	}
+	if n, err := store.CountSessions(opts); err != nil || n != 2 {
+		t.Errorf("CountSessions = %d, %v; want 2", n, err)
+	}
+}
+
+// A bucket is an instant, not a wall-clock label. Sessions stored at 00:22 in a
+// UTC-5 zone happened at 05:22 UTC, so their hourly bucket is 05:00 UTC. The
+// bucket used to come back as 00:00 UTC, five hours early, and a dashboard in
+// any zone but UTC drew the hour in the wrong place.
+func TestSQLiteStore_GetTimeSeriesBucketsAreInstants(t *testing.T) {
+	est := time.FixedZone("EST", -5*3600)
+	start := time.Date(2026, 12, 6, 0, 22, 0, 0, est)
+	store := newTimeSeriesStore(t, start, start.Add(10*time.Minute))
+
+	points, err := store.GetTimeSeries(start.Add(-time.Hour), "hour")
+	if err != nil {
+		t.Fatalf("GetTimeSeries: %v", err)
+	}
+	if len(points) != 1 {
+		t.Fatalf("got %d buckets, want 1: %+v", len(points), points)
+	}
+	want := time.Date(2026, 12, 6, 5, 0, 0, 0, time.UTC)
+	if !points[0].Timestamp.Equal(want) {
+		t.Errorf("bucket = %s, want the instant %s", points[0].Timestamp.UTC().Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+}
