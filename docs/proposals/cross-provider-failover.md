@@ -321,7 +321,12 @@ None of design; see Decisions. Left to check or decide after delivery:
 - **Run against one real model only.** Besides the fake fallbacks, the
   real Claude Code CLI completed a tool-call task through ELIDA against a
   real local model (`google/gemma-4-e4b` in LM Studio). No hosted
-  OpenAI-compatible provider has been tried.
+  OpenAI-compatible provider has answered a request yet. One attempt
+  against Mistral (`type: mistral`, `mistral-small-latest`) failed over
+  and reached Mistral's API, but the account had no plan, and Mistral
+  refused it with a 400 ("You need a subscription to access this API")
+  before reading the request. ELIDA returned that refusal to the client
+  as an Anthropic error, as designed.
 - **Which providers reject `max_tokens`.** `max_tokens_field` exists for
   them, but no provider was called to confirm which need it.
 - **A fallback that stalls after its stream headers.** ELIDA waits for the
