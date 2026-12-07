@@ -683,7 +683,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The session is pinned to a backend of another API.
 		translated, err := translateRequest(forwardBody, backend, clientFormat)
 		if err == nil {
-			backendReq, err = newCrossFormatRequest(ctx, translated, backend, clientFormat, sess)
+			backendReq, err = newCrossFormatRequest(ctx, translated, backend, clientFormat, sess, len(forwardBody))
 		}
 		if err != nil {
 			slog.Warn("request could not be translated for the session's backend", "session_id", sess.ID, "backend", backend.Name, "error", err)

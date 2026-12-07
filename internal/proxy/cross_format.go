@@ -92,6 +92,7 @@ type crossFormat struct {
 	includeUsage bool
 	sess         *session.Session
 	dropped      translate.Dropped // what the request's translation left out
+	clientBytes  int64             // the size of the request as the client sent it
 	done         bool              // the reply has been translated
 }
 
@@ -141,13 +142,13 @@ func translateRequest(body []byte, backend *router.Backend, clientFormat string)
 // newCrossFormatRequest builds the request that carries a translated body
 // to backend. Its headers are built from nothing: the client's credential
 // and its provider-specific headers never reach another provider.
-func newCrossFormatRequest(ctx context.Context, tr *translate.Request, backend *router.Backend, clientFormat string, sess *session.Session) (*http.Request, error) {
+func newCrossFormatRequest(ctx context.Context, tr *translate.Request, backend *router.Backend, clientFormat string, sess *session.Session, clientBytes int) (*http.Request, error) {
 	backendFormat := apiFormat(backend.Type)
 	target := *backend.URL
 	target.Path, target.RawPath = chatEndpoint(backend.URL.Path, backendFormat), ""
 	target.RawQuery, target.Fragment = "", ""
 
-	cf := &crossFormat{clientFormat: clientFormat, model: tr.Model, includeUsage: tr.IncludeUsage, sess: sess, dropped: tr.Dropped}
+	cf := &crossFormat{clientFormat: clientFormat, model: tr.Model, includeUsage: tr.IncludeUsage, sess: sess, dropped: tr.Dropped, clientBytes: int64(clientBytes)}
 	req, err := http.NewRequestWithContext(context.WithValue(ctx, crossFormatKey{}, cf), http.MethodPost, target.String(), bytes.NewReader(tr.Body))
 	if err != nil {
 		return nil, err
@@ -192,7 +193,7 @@ func crossFormatFailoverRequest(originalReq *http.Request, backend *router.Backe
 	if err != nil {
 		return nil, err
 	}
-	return newCrossFormatRequest(originalReq.Context(), tr, backend, clientFormat, sess)
+	return newCrossFormatRequest(originalReq.Context(), tr, backend, clientFormat, sess, len(body))
 }
 
 // writeClientError writes an error of ELIDA's own in the client's format.

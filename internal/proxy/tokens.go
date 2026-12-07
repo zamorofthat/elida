@@ -98,7 +98,13 @@ func addTokenUsage(sess *session.Session, u *TokenUsage, resp *http.Response) {
 	sess.AddTokens(u.PromptTokens, u.CompletionTokens)
 	sess.AddCachedTokens(u.CachedTokens)
 	if resp != nil && resp.Request != nil {
-		sess.SetPromptSample(u.PromptTokens, resp.Request.ContentLength)
+		// Later requests are sized by the client's bytes, so a translated
+		// request is measured as the client sent it.
+		size := resp.Request.ContentLength
+		if cf, _ := resp.Request.Context().Value(crossFormatKey{}).(*crossFormat); cf != nil && cf.clientBytes > 0 {
+			size = cf.clientBytes
+		}
+		sess.SetPromptSample(u.PromptTokens, size)
 	}
 }
 

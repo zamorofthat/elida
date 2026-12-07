@@ -700,3 +700,25 @@ func TestCrossFormatRequestUsesTheFallbacksReplyLimitField(t *testing.T) {
 		t.Errorf("fallback request = %+v, want max_completion_tokens and no max_tokens", got)
 	}
 }
+
+// Later requests are sized by the client's own bytes, so the tokens a
+// fallback counted are set against the client's request, not the smaller
+// or larger translated one.
+func TestCrossFormatReplySizesTheSessionByTheClientsRequest(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		contentType, reply, want := "application/json", openAIReply, int64(120)
+		if stream {
+			contentType, reply, want = "text/event-stream", openAIToolStreamReply, 300
+		}
+		p, primary, _ := crossPair(t, http.StatusOK, contentType, reply, allowCrossFormat("fallback"), approvedFallback)
+		primary.down.Store(true)
+		req := claudeRequest(stream)
+		size := req.ContentLength
+		serve(p, req)
+
+		sess, _ := p.manager.Get("s1")
+		if got := sess.EstimatePromptTokens(size); got != want {
+			t.Errorf("stream=%v: a request of the same size is estimated at %d tokens, want the %d the fallback counted", stream, got, want)
+		}
+	}
+}
