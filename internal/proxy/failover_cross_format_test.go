@@ -910,3 +910,18 @@ func TestCrossFormatStreamThatStallsAfterItsHeadersIsLeft(t *testing.T) {
 		t.Errorf("pinned to %q, want second", pinned)
 	}
 }
+
+// A whole reply is held to the same rule as a stream: reasoning the
+// client's API has no place for is counted on the session.
+func TestCrossFormatWholeReplyCountsWhatItLeavesOut(t *testing.T) {
+	reply := `{"id":"chatcmpl-1","object":"chat.completion","model":"fb","choices":[{"index":0,"message":{"role":"assistant","content":"ok","reasoning":"thought it through"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`
+	p, primary, _ := crossPair(t, http.StatusOK, "application/json", reply, allowCrossFormat("fallback"), approvedFallback)
+	primary.down.Store(true)
+	if rec := serve(p, claudeRequest(false)); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+	}
+	sess, _ := p.manager.Get("s1")
+	if got := sess.Snapshot().TranslationDropped["reasoning"]; got != 1 {
+		t.Errorf("dropped = %v, want the reply's reasoning counted once", sess.Snapshot().TranslationDropped)
+	}
+}

@@ -301,12 +301,13 @@ func translateReply(resp *http.Response) (ok bool) {
 		status, body = translate.AnthropicErrorToOpenAI(resp.StatusCode, raw)
 	default:
 		var err error
+		var dropped translate.Dropped
 		if readErr != nil {
 			err = readErr
 		} else if toAnthropic {
-			body, err = translate.OpenAIResponseToAnthropic(raw, opts)
+			body, dropped, err = translate.OpenAIResponseToAnthropic(raw, opts)
 		} else {
-			body, err = translate.AnthropicResponseToOpenAI(raw, opts)
+			body, dropped, err = translate.AnthropicResponseToOpenAI(raw, opts)
 		}
 		if err != nil {
 			slog.Warn("reply from a backend of another API could not be translated", "session_id", cf.sess.ID, "error", err)
@@ -314,6 +315,7 @@ func translateReply(resp *http.Response) (ok bool) {
 			setClientError(resp, toAnthropic, header)
 			return false
 		}
+		cf.sess.AddTranslationDropped(dropped)
 	}
 	header.Set("Content-Type", "application/json")
 	resp.StatusCode, resp.Status = status, fmt.Sprintf("%d %s", status, http.StatusText(status))

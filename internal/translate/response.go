@@ -10,8 +10,8 @@ import (
 )
 
 // OpenAIResponseToAnthropic turns a Chat Completions reply into a Messages
-// reply.
-func OpenAIResponseToAnthropic(body []byte, opts ResponseOptions) ([]byte, error) {
+// reply, and counts what the reply carried that a Messages reply cannot.
+func OpenAIResponseToAnthropic(body []byte, opts ResponseOptions) ([]byte, Dropped, error) {
 	var in struct {
 		ID      string `json:"id"`
 		Choices []struct {
@@ -21,16 +21,31 @@ func OpenAIResponseToAnthropic(body []byte, opts ResponseOptions) ([]byte, error
 		Usage *openAIUsage `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &in); err != nil {
-		return nil, fmt.Errorf("translate: reading the OpenAI reply: %w", err)
+		return nil, nil, fmt.Errorf("translate: reading the OpenAI reply: %w", err)
 	}
 	if len(in.Choices) == 0 {
-		return nil, errors.New("translate: the OpenAI reply has no choices")
+		return nil, nil, errors.New("translate: the OpenAI reply has no choices")
+	}
+	// The reasoning fields some servers add are read here only, to count
+	// them: a Messages reply has no place for reasoning it cannot sign.
+	var reasoning struct {
+		Choices []struct {
+			Message struct {
+				ReasoningContent json.RawMessage `json:"reasoning_content"`
+				Reasoning        json.RawMessage `json:"reasoning"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	_ = json.Unmarshal(body, &reasoning)
+	d := Dropped{}
+	if m := reasoning.Choices[0].Message; present(m.ReasoningContent) || present(m.Reasoning) {
+		d["reasoning"]++
 	}
 	choice := in.Choices[0]
 	id := anthropicMessageID(in.ID)
-	content, err := assistantToAnthropic(choice.Message, strings.TrimPrefix(id, "msg_"), nil, Dropped{})
+	content, err := assistantToAnthropic(choice.Message, strings.TrimPrefix(id, "msg_"), nil, d)
 	if err != nil {
-		return nil, fmt.Errorf("translate: reading the OpenAI reply: %w", err)
+		return nil, nil, fmt.Errorf("translate: reading the OpenAI reply: %w", err)
 	}
 	if content == nil {
 		content = []map[string]any{}
@@ -48,12 +63,12 @@ func OpenAIResponseToAnthropic(body []byte, opts ResponseOptions) ([]byte, error
 		"stop_reason":   stopReason(choice.FinishReason, calledTools),
 		"stop_sequence": nil,
 		"usage":         usageToAnthropic(in.Usage),
-	}), nil
+	}), d, nil
 }
 
 // AnthropicResponseToOpenAI turns a Messages reply into a Chat Completions
-// reply.
-func AnthropicResponseToOpenAI(body []byte, opts ResponseOptions) ([]byte, error) {
+// reply, and counts the blocks a Chat Completions reply cannot carry.
+func AnthropicResponseToOpenAI(body []byte, opts ResponseOptions) ([]byte, Dropped, error) {
 	var in struct {
 		Type       string           `json:"type"`
 		ID         string           `json:"id"`
@@ -62,11 +77,12 @@ func AnthropicResponseToOpenAI(body []byte, opts ResponseOptions) ([]byte, error
 		Usage      *anthropicUsage  `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &in); err != nil {
-		return nil, fmt.Errorf("translate: reading the Anthropic reply: %w", err)
+		return nil, nil, fmt.Errorf("translate: reading the Anthropic reply: %w", err)
 	}
 	if in.Type == "error" {
-		return nil, errors.New("translate: the Anthropic reply is an error")
+		return nil, nil, errors.New("translate: the Anthropic reply is an error")
 	}
+	d := Dropped{}
 	var text strings.Builder
 	var calls []any
 	for _, b := range in.Content {
@@ -79,6 +95,10 @@ func AnthropicResponseToOpenAI(body []byte, opts ResponseOptions) ([]byte, error
 				"type":     "function",
 				"function": map[string]any{"name": b.Name, "arguments": compactJSON(b.Input)},
 			})
+		case "thinking", "redacted_thinking":
+			d["thinking"]++
+		default:
+			d[b.Type]++
 		}
 	}
 	message := map[string]any{"role": "assistant", "content": nil}
@@ -98,7 +118,7 @@ func AnthropicResponseToOpenAI(body []byte, opts ResponseOptions) ([]byte, error
 	if in.Usage != nil {
 		out["usage"] = usageToOpenAI(*in.Usage)
 	}
-	return marshal(out), nil
+	return marshal(out), d, nil
 }
 
 // anthropicMessageID is an OpenAI completion ID in the form of an Anthropic
