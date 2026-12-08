@@ -46,7 +46,6 @@ type Handler struct {
 
 // NewHandler creates a new WebSocket proxy handler
 func NewHandler(cfg *config.WebSocketConfig, sessionHeader string, manager *session.Manager, router *router.Router) *Handler {
-	// Build custom patterns config if any
 	var customPatterns *CustomPatternConfig
 	if len(cfg.VoiceSessions.CustomPatterns) > 0 {
 		customPatterns = &CustomPatternConfig{
@@ -333,7 +332,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 	}
 
-	// Create voice session manager if enabled
 	var voiceMgr *VoiceSessionManager
 	if h.config.VoiceSessions.Enabled {
 		voiceMgr = NewVoiceSessionManager(sess.ID, h.config.VoiceSessions.MaxConcurrent)
@@ -343,7 +341,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			voiceMgr.SetPolicyEngine(h.policyEngine)
 		}
 
-		// Set up voice session callbacks
 		voiceMgr.SetCallbacks(
 			func(vs *VoiceSession) {
 				slog.Info("voice session started",
@@ -482,7 +479,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		voiceMgr.EndAll("websocket_closed")
 	}
 
-	// Get voice session stats
 	var voiceStats VoiceSessionStats
 	if voiceMgr != nil {
 		voiceStats = voiceMgr.Stats()
@@ -551,7 +547,6 @@ func (h *Handler) forwardFrames(ctx context.Context, src, dst *websocket.Conn, s
 			h.processSessionControl(voiceMgr, data, inbound, sess)
 		}
 
-		// Policy scanning for text frames
 		if h.config.ScanTextFrames && h.policyEngine != nil && msgType == websocket.MessageText {
 			var result *policy.ContentCheckResult
 			if inbound {
