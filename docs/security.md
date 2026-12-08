@@ -128,7 +128,8 @@ This project follows [OpenSSF Best Practices](https://bestpractices.coreinfrastr
 |------|---------|-------------|
 | **[Aikido Security](https://www.aikido.dev)** | Continuous security monitoring | External |
 | **gosec** | Go security linter | CI |
-| **govulncheck** | Go vulnerability scanner | CI |
+| **govulncheck** | Go vulnerability scanner; fails CI on a vulnerability the code can reach | CI |
+| **Trivy** | Scans the built Docker image; fails CI on a critical or high finding that has a fix | CI |
 | **Semgrep** | SAST for security patterns | CI |
 | **TruffleHog** | Secret detection in git history | CI |
 | **golangci-lint** | Code quality and security | CI |
@@ -144,7 +145,9 @@ We use **Aikido Security** for continuous vulnerability monitoring, providing:
 
 - Dependencies are minimal by design
 - `go.sum` provides cryptographic verification
-- Dependabot enabled for automated security updates
+- Dependabot opens weekly update PRs against `staging` (security-alert PRs
+  still target `main` and need retargeting), titled so the release picks up
+  the ones that ship
 - No CGO dependencies (pure Go for reproducible builds)
 
 ### Secure Development

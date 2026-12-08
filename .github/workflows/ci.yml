@@ -102,10 +102,14 @@ jobs:
           # Pinned like every other tool in this workflow: @latest is neither
           # reproducible nor supply-chain safe.
           #
-          # The install is retried and its failure is downgraded to a warning:
-          # this step is advisory (findings below are reported, not fatal), but
-          # under `bash -e` a transient proxy/TLS blip while fetching the tool
-          # would otherwise fail the whole job.
+          # The install is retried, and a failed install is downgraded to a
+          # warning: under `bash -e` a transient proxy/TLS blip while fetching
+          # the tool would otherwise fail the whole job.
+          #
+          # Findings are fatal. govulncheck reports only vulnerabilities the
+          # code can reach (its exit status 3), not every one in go.sum, so a
+          # failure here is a real exposure: bump the module, or GO_VERSION
+          # for a standard-library finding.
           for attempt in 1 2 3; do
             if go install golang.org/x/vuln/cmd/govulncheck@v1.7.0; then
               break
@@ -119,7 +123,7 @@ jobs:
             exit 0
           fi
 
-          govulncheck ./... || echo "::warning::govulncheck found vulnerabilities (may be stdlib issues)"
+          govulncheck ./...
 
       - name: Run gosec
         # Exclusions:
@@ -318,6 +322,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      security-events: write  # Trivy SARIF upload
     env:
       # Secrets cannot appear in `if:`; this env copy can. Empty on forks,
       # where the login step is skipped and pulls stay anonymous.
@@ -341,6 +346,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build the linux/amd64 image (not pushed)
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -404,6 +410,50 @@ jobs:
       - name: Remove the smoke container
         if: always()
         run: docker rm -f elida-smoke >/dev/null 2>&1 || true
+
+      # Scans the image this job just built: the alpine packages of the
+      # final stage and the Go modules recorded in the binary. Trivy is
+      # installed from a pinned release whose tarball is checked against a
+      # recorded SHA-256, rather than through a wrapper action: a scanner
+      # runs with this job's token, so its exact bytes are pinned, not a
+      # tag that can be moved. To bump: take the new version's
+      # *_Linux-64bit.tar.gz line from its trivy_<v>_checksums.txt and
+      # confirm it by hashing the download yourself.
+      - name: Install Trivy
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          TRIVY_VERSION: "0.76.2"
+          TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+        run: |
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/trivy.tar.gz"
+          curl -sSfL --retry 3 -o "$tarball" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  ${tarball}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/trivy"
+          tar -xzf "$tarball" -C "$RUNNER_TEMP/trivy" trivy
+          echo "$RUNNER_TEMP/trivy" >> "$GITHUB_PATH"
+
+      # Fails on CRITICAL or HIGH findings that have a fixed version, the
+      # ones a base-image or module bump can clear. The SARIF step below
+      # reports every severity to the Security tab without failing.
+      - name: Scan the image (Trivy)
+        id: trivy
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          trivy image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed \
+            --exit-code 1 --format table elida:ci-smoke
+
+      - name: Report every Trivy finding as SARIF
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: trivy image --scanners vuln --format sarif --output trivy.sarif elida:ci-smoke
+
+      - name: Upload Trivy SARIF
+        if: ${{ !cancelled() && hashFiles('trivy.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@1c5b675653bb5c22dbe9b12b556ec555138e09fd # v4.38.1
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-image
 
   integration:
     name: Integration Tests
