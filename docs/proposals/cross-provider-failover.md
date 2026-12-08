@@ -318,17 +318,41 @@ Steps 2, 3 and 4 are built and reviewed but not yet merged; step 4 needs
 
 None of design; see Decisions. Left to check or decide after delivery:
 
-- **Run against one real model only.** Besides the fake fallbacks, the
-  real Claude Code CLI completed a tool-call task through ELIDA against a
-  real local model (`google/gemma-4-e4b` in LM Studio). No hosted
-  OpenAI-compatible provider has answered a request yet. One attempt
-  against Mistral (`type: mistral`, `mistral-small-latest`) failed over
-  and reached Mistral's API, but the account had no plan, and Mistral
-  refused it with a 400 ("You need a subscription to access this API")
-  before reading the request. ELIDA returned that refusal to the client
-  as an Anthropic error, as designed.
-- **Which providers reject `max_tokens`.** `max_tokens_field` exists for
-  them, but no provider was called to confirm which need it.
+- **Run against a hosted provider: done, on Groq's free tier.** With
+  Anthropic down, ELIDA failed over to Groq (`type: openai`,
+  `openai/gpt-oss-120b`, key from `GROQ_API_KEY`) and Groq answered:
+  - a whole request and a streamed one, each translated back into an
+    Anthropic reply;
+  - a tool call and its result, carried as `tool_use` and `tool_result`;
+  - a real Claude Code turn (`claude -p`, Bash only) that ran Bash and
+    answered with what it printed. It ran in `--bare` mode with a short
+    system prompt.
+
+  The full Claude Code request did not fit, because Groq's free tier
+  allows 8,000 tokens a minute. Groq refused it with a 413
+  (`rate_limit_exceeded`), and ELIDA passed that on as an Anthropic
+  `request_too_large`. Claude Code then reported the request as over
+  32 MB. With `context_window: 8000` set on the Groq backend, failover
+  passed it over for a 15,000-token request, so the client got a 529
+  `overloaded_error` it can retry. A small request still went to Groq.
+  Whether a fallback's 413 should count as failed, like a 401, 403 or 404
+  does, is left open.
+
+  The run also found that a whole (non-streamed) reply left out what it
+  could not carry without counting it, where a stream counted it. The
+  case seen was gpt-oss's `reasoning` field. Now both are counted.
+
+  An earlier attempt against Mistral (`type: mistral`) reached Mistral's
+  API, but the account had no plan, and Mistral refused it with a 402
+  (`billing_no_api_budget_configured`). ELIDA passed that on to the
+  client as an Anthropic `invalid_request_error` with status 400, since
+  Anthropic's API has no 402.
+- **Which providers reject `max_tokens`.** Groq and LM Studio accept it:
+  Groq's gpt-oss-120b took it called directly and through ELIDA, and the
+  local run sent it to LM Studio. Mistral is unconfirmed, since it refused
+  for billing before answering. OpenAI's own reasoning models are the
+  known case that needs `max_completion_tokens`, and `max_tokens_field`
+  is there for them. No OpenAI key was available to call them.
 - **A fallback that stalls after its stream headers.** ELIDA waits for the
   first event to judge whether the stream is a reply. With
   `first_byte_timeout` set, that limit covers this wait too, and a stalled
