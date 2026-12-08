@@ -295,7 +295,7 @@ Each step ships on its own and leaves failover working.
    client's error format.
 3. Done (#275). `feat`: `internal/translate` (requests, replies, streams, errors) with
    table, round-trip and golden-stream tests, not wired in.
-4. Done. `feat`: cross-format failover behind `failover.cross_format`: the allow
+4. Done (#276). `feat`: cross-format failover behind `failover.cross_format`: the allow
    list, from-scratch headers, pinned-session translation, `count_tokens`,
    the session record and the dashboard. The README's cross-provider claim
    returns here.
@@ -311,8 +311,8 @@ Each step ships on its own and leaves failover working.
    pinned there; and `max_tokens_field` sends the reply limit as
    `max_completion_tokens` for models that only accept that name.
 
-Steps 2 and 3 are merged into staging as #272 and #275. Step 4 lands with
-this text.
+All four steps are merged into staging: step 2 as #272, step 3 as #275 and
+step 4 as #276.
 
 ## Open questions
 
