@@ -290,12 +290,12 @@ Each step ships on its own and leaves failover working.
 
 1. Done. `fix`: sticky failover, same format only. The session is pinned to its
    fallback; failure memory becomes per request; the unpin control call.
-2. Done. `fix`: failure detection and fit. `first_byte_timeout`,
+2. Done (#272). `fix`: failure detection and fit. `first_byte_timeout`,
    `max_retry_after`, `context_window`, and `failover_exhausted` in the
    client's error format.
-3. Done. `feat`: `internal/translate` (requests, replies, streams, errors) with
+3. Done (#275). `feat`: `internal/translate` (requests, replies, streams, errors) with
    table, round-trip and golden-stream tests, not wired in.
-4. Built, not yet merged. `feat`: cross-format failover behind `failover.cross_format`: the allow
+4. Done. `feat`: cross-format failover behind `failover.cross_format`: the allow
    list, from-scratch headers, pinned-session translation, `count_tokens`,
    the session record and the dashboard. The README's cross-provider claim
    returns here.
@@ -311,8 +311,8 @@ Each step ships on its own and leaves failover working.
    pinned there; and `max_tokens_field` sends the reply limit as
    `max_completion_tokens` for models that only accept that name.
 
-Steps 2, 3 and 4 are built and reviewed but not yet merged; step 4 needs
-2 and 3 first.
+Steps 2 and 3 are merged into staging as #272 and #275. Step 4 lands with
+this text.
 
 ## Open questions
 
