@@ -226,7 +226,7 @@ func TestStreamedAndWholeRepliesTranslateTheSame(t *testing.T) {
 		{"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"ls\"}"}},
 		{"id":"functions.read:1","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"a.txt\"}"}}]},"finish_reason":"tool_calls"}],
 		"usage":{"prompt_tokens":300,"completion_tokens":25,"total_tokens":325}}`
-	translated, err := OpenAIResponseToAnthropic([]byte(whole), ResponseOptions{Model: "claude-x"})
+	translated, _, err := OpenAIResponseToAnthropic([]byte(whole), ResponseOptions{Model: "claude-x"})
 	if err != nil {
 		t.Fatal(err)
 	}

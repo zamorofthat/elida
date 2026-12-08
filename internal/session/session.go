@@ -2,6 +2,8 @@ package session
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -153,6 +155,14 @@ type Session struct {
 	// set the session's requests go straight there, not to the routed
 	// backend. Empty when the session is on its routed backend.
 	PinnedBackend string `json:"pinned_backend,omitempty"`
+
+	// FailoverEvents records each time the session moved to another
+	// backend, oldest first.
+	FailoverEvents []FailoverEvent `json:"failover_events,omitempty"`
+	// TranslationDropped counts what was left out of the session's requests
+	// and replies when they were translated for a backend of another API:
+	// "thinking", "cache_control" and so on.
+	TranslationDropped map[string]int `json:"translation_dropped,omitempty"`
 }
 
 // ToolCallRecord tracks a single tool/function call
@@ -957,6 +967,46 @@ func (s *Session) GetPinnedBackend() string {
 	return s.PinnedBackend
 }
 
+// FailoverEvent is one move of a session from a failed backend to another.
+type FailoverEvent struct {
+	Time   time.Time `json:"time"`
+	From   string    `json:"from"`
+	To     string    `json:"to"`
+	Reason string    `json:"reason"`
+	// Translated is true when To speaks another API than the client, so the
+	// session's requests and replies are translated from here on.
+	Translated bool `json:"translated"`
+}
+
+// MaxFailoverEvents bounds the failover record of one session; the oldest
+// events are dropped first.
+const MaxFailoverEvents = 50
+
+// AddFailoverEvent records a move to another backend.
+func (s *Session) AddFailoverEvent(ev FailoverEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.FailoverEvents = append(s.FailoverEvents, ev)
+	if extra := len(s.FailoverEvents) - MaxFailoverEvents; extra > 0 {
+		s.FailoverEvents = slices.Clone(s.FailoverEvents[extra:])
+	}
+}
+
+// AddTranslationDropped adds to the count of what translation left out.
+func (s *Session) AddTranslationDropped(dropped map[string]int) {
+	if len(dropped) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.TranslationDropped == nil {
+		s.TranslationDropped = make(map[string]int, len(dropped))
+	}
+	for kind, n := range dropped {
+		s.TranslationDropped[kind] += n
+	}
+}
+
 // SetPinnedBackend pins the session to a backend; "" removes the pin.
 func (s *Session) SetPinnedBackend(backend string) {
 	s.mu.Lock()
@@ -1082,5 +1132,7 @@ func (s *Session) Snapshot() Session {
 		copy(snap.FailedBackends, s.FailedBackends)
 	}
 	snap.PinnedBackend = s.PinnedBackend
+	snap.FailoverEvents = slices.Clone(s.FailoverEvents)
+	snap.TranslationDropped = maps.Clone(s.TranslationDropped)
 	return snap
 }

@@ -15,6 +15,7 @@ import { DashboardPage } from './components/DashboardPage'
 import { ToolUsePage } from './components/ToolUsePage'
 import { PolicyPage } from './components/PolicyPage'
 import { SemanticEvidence, anchorId, anchoredViolations } from './components/SemanticEvidence'
+import { FailoverRecord } from './components/FailoverRecord'
 
 const API_BASE = ''
 
@@ -192,11 +193,20 @@ function SessionTable({ sessions, showActions, onKill, onViewDetails, searchTerm
 
 function SessionDetails({ session, onClose }) {
   const [flaggedInfo, setFlaggedInfo] = useState(null)
+  // The failover record is read from history: the flagged entry the policy
+  // engine keeps for a blocked or terminated session does not carry it.
+  const [failover, setFailover] = useState(null)
 
   useEffect(() => {
     if (!session?.id) return
     const controller = new AbortController()
     const opts = { signal: controller.signal }
+    setFailover(null)
+
+    apiFetch(API_BASE + '/control/history/' + session.id, opts)
+      .then(res => res.ok ? res.json() : null)
+      .then(rec => { if (!controller.signal.aborted && rec) setFailover(rec) })
+      .catch(() => {})
 
     apiFetch(API_BASE + '/control/flagged/' + session.id, opts)
       .then(res => res.ok ? res.json() : null)
@@ -281,6 +291,13 @@ function SessionDetails({ session, onClose }) {
               </div>
             )}
           </div>
+
+          {failover?.failover_events?.length > 0 && (
+            <>
+              <h3>Failover</h3>
+              <FailoverRecord events={failover.failover_events} dropped={failover.translation_dropped} />
+            </>
+          )}
 
           {violations && violations.length > 0 && (
             <>

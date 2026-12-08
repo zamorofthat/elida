@@ -170,6 +170,12 @@ type SessionRecord struct {
 	// carried the way violations and shadow matches are (see SaveSession).
 	// Loaded by GetSession only, like SemanticShadow.
 	PanelOpinions []PanelOpinion `json:"panel_opinions,omitempty"`
+
+	// FailoverEvents records each time the session moved to another
+	// backend, and TranslationDropped what translation for a backend of
+	// another API left out; see session.Session.
+	FailoverEvents     []session.FailoverEvent `json:"failover_events,omitempty"`
+	TranslationDropped map[string]int          `json:"translation_dropped,omitempty"`
 }
 
 // PanelOpinion is one panel member's assessment of a session, persisted for
@@ -378,6 +384,14 @@ func SemanticDecisionsFromPolicy(in []policy.SemanticDecision, notBefore time.Ti
 		return nil
 	}
 	return out
+}
+
+// failoverColumn is the JSON stored in the failover column. Like the
+// token counts and the backend, it describes the latest session saved under
+// an ID: a reused ID replaces it rather than carrying it in prior_history.
+type failoverColumn struct {
+	Events  []session.FailoverEvent `json:"events,omitempty"`
+	Dropped map[string]int          `json:"dropped,omitempty"`
 }
 
 // semanticDecisionsColumn is the JSON stored in the semantic_decisions column.
@@ -609,6 +623,10 @@ func (s *SQLiteStore) migrate() error {
 	// SaveSession). Idempotent — ignore "duplicate column" errors.
 	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN prior_history TEXT DEFAULT ''")
 
+	// The session's failover record (failoverColumn). Idempotent — ignore
+	// "duplicate column" errors.
+	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN failover TEXT DEFAULT ''")
+
 	// Token counts, so they outlive the session. Idempotent — ignore
 	// "duplicate column" errors.
 	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN tokens_in INTEGER NOT NULL DEFAULT 0")
@@ -698,10 +716,20 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 		panelOpinions = string(raw)
 	}
 
+	// A session that never failed over stores the empty string, like rows
+	// written before the column existed (see unmarshalJSON).
+	failover := ""
+	if len(record.FailoverEvents) > 0 || len(record.TranslationDropped) > 0 {
+		raw, merr := json.Marshal(failoverColumn{Events: record.FailoverEvents, Dropped: record.TranslationDropped})
+		if merr == nil {
+			failover = string(raw)
+		}
+	}
+
 	_, err = tx.Exec(`
 		INSERT OR REPLACE INTO sessions
-		(id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, prior_history, tokens_in, tokens_out, tokens_cached)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, prior_history, tokens_in, tokens_out, tokens_cached, failover)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		record.ID,
 		record.State,
 		record.StartTime,
@@ -726,6 +754,7 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 		record.TokensIn,
 		record.TokensOut,
 		record.TokensCached,
+		failover,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
@@ -751,14 +780,14 @@ func (s *SQLiteStore) GetSession(id string) (*SessionRecord, error) {
 // GetSessionCtx retrieves a session by ID using the provided context.
 func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, tokens_in, tokens_out, tokens_cached
+		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, tokens_in, tokens_out, tokens_cached, failover
 		FROM sessions WHERE id = ?`, id)
 
 	var record SessionRecord
 	var metadataStr, capturedStr, violationsStr sql.NullString
 	var fingerprintDistance sql.NullFloat64
 	var fingerprintBucket, fingerprintClass sql.NullString
-	var semanticShadowStr, semanticDecisionsStr, correlationShadowStr, panelOpinionsStr sql.NullString
+	var semanticShadowStr, semanticDecisionsStr, correlationShadowStr, panelOpinionsStr, failoverStr sql.NullString
 	err := row.Scan(
 		&record.ID,
 		&record.State,
@@ -783,6 +812,7 @@ func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRec
 		&record.TokensIn,
 		&record.TokensOut,
 		&record.TokensCached,
+		&failoverStr,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -814,6 +844,9 @@ func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRec
 	// NULL or '' (rows written before the column existed, and sessions whose
 	// panel seated nothing) loads as no opinions; see unmarshalJSON.
 	unmarshalJSON(panelOpinionsStr, &record.PanelOpinions, "panel_opinions", record.ID)
+	var fo failoverColumn
+	unmarshalJSON(failoverStr, &fo, "failover", record.ID)
+	record.FailoverEvents, record.TranslationDropped = fo.Events, fo.Dropped
 
 	integrity, integrityErr := s.GetSDRIntegrity(ctx, record.ID)
 	if integrityErr != nil {

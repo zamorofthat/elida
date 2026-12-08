@@ -1,6 +1,7 @@
 import { createContext } from 'preact'
 import { useState, useEffect, useRef, useContext } from 'preact/hooks'
 import { apiFetch } from '../apiFetch'
+import { FailoverRecord } from './FailoverRecord'
 import { formatBytes, formatDuration, formatDurationStr, truncateId, userAgentInfo } from '../utils'
 import { StateBadge, SeverityBadge, FingerprintBadge } from './shared/Badge'
 import { IconX } from './shared/Icons'
@@ -525,6 +526,9 @@ export function SessionDetailModal({ session, onClose, onKill }) {
   const backendsUsed = s.backends_used || {}
   const backendEntries = Object.entries(backendsUsed)
   const failedBackends = s.failed_backends || []
+  // An ended session's failover record comes from history.
+  const failoverSource = historyDetail || s
+  const failoverEvents = failoverSource.failover_events || []
 
   return (
     <SectionRegistry.Provider value={sections}>
@@ -705,8 +709,8 @@ export function SessionDetailModal({ session, onClose, onKill }) {
           )}
 
           {/* Backend Routing */}
-          {backendEntries.length > 0 && (
-            <Section title="Backend Routing" defaultOpen={failedBackends.length > 0} badge={backendEntries.length}>
+          {(backendEntries.length > 0 || failoverEvents.length > 0) && (
+            <Section title="Backend Routing" defaultOpen={failedBackends.length > 0 || failoverEvents.length > 0} badge={backendEntries.length}>
               <div class="detail-backend-grid">
                 {backendEntries.map(([name, count]) => (
                   <div key={name} class="detail-backend-row">
@@ -718,11 +722,15 @@ export function SessionDetailModal({ session, onClose, onKill }) {
                   </div>
                 ))}
               </div>
-              {failedBackends.length > 0 && (
+              {failedBackends.length > 0 && failoverEvents.length === 0 && (
                 <div class="detail-failover-note">
                   Failover occurred: {failedBackends.join(', ')} \u2192 {s.backend}
                 </div>
               )}
+              {s.pinned_backend && (
+                <div class="detail-failover-note">Pinned to {s.pinned_backend} until the session ends or is unpinned</div>
+              )}
+              <FailoverRecord events={failoverEvents} dropped={failoverSource.translation_dropped} />
             </Section>
           )}
 

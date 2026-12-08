@@ -46,7 +46,7 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := OpenAIResponseToAnthropic([]byte(c.in), opts)
+			got, _, err := OpenAIResponseToAnthropic([]byte(c.in), opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -86,7 +86,7 @@ func TestAnthropicResponseToOpenAI(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := AnthropicResponseToOpenAI([]byte(c.in), opts)
+			got, _, err := AnthropicResponseToOpenAI([]byte(c.in), opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -97,7 +97,7 @@ func TestAnthropicResponseToOpenAI(t *testing.T) {
 
 func TestStopReasons(t *testing.T) {
 	for openai, anthropic := range map[string]string{"stop": "end_turn", "tool_calls": "end_turn", "length": "max_tokens", "content_filter": "refusal", "": "end_turn"} {
-		got, err := OpenAIResponseToAnthropic([]byte(`{"id":"x","choices":[{"message":{"content":"hi"},"finish_reason":"`+openai+`"}]}`), ResponseOptions{})
+		got, _, err := OpenAIResponseToAnthropic([]byte(`{"id":"x","choices":[{"message":{"content":"hi"},"finish_reason":"`+openai+`"}]}`), ResponseOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -106,7 +106,7 @@ func TestStopReasons(t *testing.T) {
 		}
 	}
 	for anthropic, openai := range map[string]string{"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool_calls", "max_tokens": "length", "refusal": "content_filter", "pause_turn": "stop"} {
-		got, err := AnthropicResponseToOpenAI([]byte(`{"id":"x","content":[{"type":"text","text":"hi"}],"stop_reason":"`+anthropic+`"}`), ResponseOptions{})
+		got, _, err := AnthropicResponseToOpenAI([]byte(`{"id":"x","content":[{"type":"text","text":"hi"}],"stop_reason":"`+anthropic+`"}`), ResponseOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -120,12 +120,12 @@ func contains(b []byte, s string) bool { return strings.Contains(string(b), s) }
 
 func TestResponseTranslationRejectsWhatItCannotRead(t *testing.T) {
 	for _, body := range []string{``, `not json`, `{"choices":[]}`, `{"error":{"message":"x"}}`} {
-		if _, err := OpenAIResponseToAnthropic([]byte(body), ResponseOptions{}); err == nil {
+		if _, _, err := OpenAIResponseToAnthropic([]byte(body), ResponseOptions{}); err == nil {
 			t.Errorf("OpenAIResponseToAnthropic(%q) gave no error", body)
 		}
 	}
 	for _, body := range []string{``, `not json`, `{"type":"error","error":{"type":"api_error","message":"x"}}`} {
-		if _, err := AnthropicResponseToOpenAI([]byte(body), ResponseOptions{}); err == nil {
+		if _, _, err := AnthropicResponseToOpenAI([]byte(body), ResponseOptions{}); err == nil {
 			t.Errorf("AnthropicResponseToOpenAI(%q) gave no error", body)
 		}
 	}

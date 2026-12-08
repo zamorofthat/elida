@@ -1043,8 +1043,12 @@ type SessionInfo struct {
 	CurrentAction  string         `json:"current_action,omitempty"`
 	FailedBackends []string       `json:"failed_backends,omitempty"`
 	PinnedBackend  string         `json:"pinned_backend,omitempty"`
-	Terminated     bool           `json:"terminated,omitempty"`
-	MessageCount   int            `json:"message_count"`
+
+	FailoverEvents     []session.FailoverEvent `json:"failover_events,omitempty"`
+	TranslationDropped map[string]int          `json:"translation_dropped,omitempty"`
+
+	Terminated   bool `json:"terminated,omitempty"`
+	MessageCount int  `json:"message_count"`
 
 	// KillBlock is how a killed session blocks requests: "duration",
 	// "until_hour_change" or "permanent". BlockedUntil is when the block
@@ -1099,8 +1103,11 @@ func (h *Handler) buildSessionInfo(snap *session.Session, sess *session.Session)
 		TokensCached:   snap.TokensCached,
 		FailedBackends: snap.FailedBackends,
 		PinnedBackend:  snap.PinnedBackend,
-		Terminated:     snap.Terminated,
-		MessageCount:   len(snap.Messages),
+
+		FailoverEvents:     snap.FailoverEvents,
+		TranslationDropped: snap.TranslationDropped,
+		Terminated:         snap.Terminated,
+		MessageCount:       len(snap.Messages),
 	}
 	if snap.EndTime != nil {
 		info.EndTime = snap.EndTime

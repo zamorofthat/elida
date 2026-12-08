@@ -135,7 +135,7 @@ func TestRequestAndReplyDetailsFromSecondReview(t *testing.T) {
 		sameDropped(t, got.Dropped, Dropped{"tool_result_image": 1})
 	})
 	t.Run("a reply's tool call with no name is left out", func(t *testing.T) {
-		got, err := OpenAIResponseToAnthropic([]byte(`{"id":"x","choices":[{"message":{"role":"assistant","content":"hi","tool_calls":[{"id":"c1","function":{"name":"","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`), ResponseOptions{Model: "claude-x"})
+		got, _, err := OpenAIResponseToAnthropic([]byte(`{"id":"x","choices":[{"message":{"role":"assistant","content":"hi","tool_calls":[{"id":"c1","function":{"name":"","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`), ResponseOptions{Model: "claude-x"})
 		if err != nil || strings.Contains(string(got), "tool_use") || !strings.Contains(string(got), `"stop_reason":"end_turn"`) {
 			t.Errorf("err=%v body=%s", err, got)
 		}

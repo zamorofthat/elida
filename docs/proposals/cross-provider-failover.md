@@ -177,7 +177,8 @@ A same-format retry starts from the client's headers, as normal forwarding
 does. A translated request does not copy the client's headers at all: it
 carries only `Content-Type`, `Accept`, the fallback's own credential
 (`x-api-key` plus `anthropic-version` for Anthropic, `Authorization: Bearer`
-otherwise) and ELIDA's tracing headers. The client's `Authorization`,
+otherwise) and `User-Agent: elida` (ELIDA adds no tracing headers to
+backend requests today). The client's `Authorization`,
 `x-api-key`, `anthropic-beta` and provider-specific headers never cross.
 
 ### Other endpoints on a pinned cross-format session
@@ -289,16 +290,71 @@ Each step ships on its own and leaves failover working.
 
 1. Done. `fix`: sticky failover, same format only. The session is pinned to its
    fallback; failure memory becomes per request; the unpin control call.
-2. Done. `fix`: failure detection and fit. `first_byte_timeout`,
+2. Done (#272). `fix`: failure detection and fit. `first_byte_timeout`,
    `max_retry_after`, `context_window`, and `failover_exhausted` in the
    client's error format.
-3. Done. `feat`: `internal/translate` (requests, replies, streams, errors) with
+3. Done (#275). `feat`: `internal/translate` (requests, replies, streams, errors) with
    table, round-trip and golden-stream tests, not wired in.
-4. `feat`: cross-format failover behind `failover.cross_format`: the allow
+4. Done. `feat`: cross-format failover behind `failover.cross_format`: the allow
    list, from-scratch headers, pinned-session translation, `count_tokens`,
    the session record and the dashboard. The README's cross-provider claim
    returns here.
+   As built: the native `ollama` API is not translated (an `openai`-type
+   backend pointed at Ollama's `/v1` is); the reply-length cap comes from a
+   new per-backend `max_output_tokens`, falling back to `context_window`;
+   and the failover record (`failover_events`, `translation_dropped`) is
+   kept on the live session and in the control API, and saved with the
+   session to SQLite history when it ends.
+   Also as built: a fallback of another API that refuses a translated
+   request with 401, 403 or 404, or answers with something that is not a
+   reply, counts as failed, whether the session is moving to it or already
+   pinned there; and `max_tokens_field` sends the reply limit as
+   `max_completion_tokens` for models that only accept that name.
+
+Steps 2 and 3 are merged into staging as #272 and #275. Step 4 lands with
+this text.
 
 ## Open questions
 
-None outstanding; see Decisions.
+None of design; see Decisions. Left to check or decide after delivery:
+
+- **Run against a hosted provider: done, on Groq's free tier.** With
+  Anthropic down, ELIDA failed over to Groq (`type: openai`,
+  `openai/gpt-oss-120b`, key from `GROQ_API_KEY`) and Groq answered:
+  - a whole request and a streamed one, each translated back into an
+    Anthropic reply;
+  - a tool call and its result, carried as `tool_use` and `tool_result`;
+  - a real Claude Code turn (`claude -p`, Bash only) that ran Bash and
+    answered with what it printed. It ran in `--bare` mode with a short
+    system prompt.
+
+  The full Claude Code request did not fit, because Groq's free tier
+  allows 8,000 tokens a minute. Groq refused it with a 413
+  (`rate_limit_exceeded`), and ELIDA passed that on as an Anthropic
+  `request_too_large`. Claude Code then reported the request as over
+  32 MB. With `context_window: 8000` set on the Groq backend, failover
+  passed it over for a 15,000-token request, so the client got a 529
+  `overloaded_error` it can retry. A small request still went to Groq.
+  Whether a fallback's 413 should count as failed, like a 401, 403 or 404
+  does, is left open.
+
+  The run also found that a whole (non-streamed) reply left out what it
+  could not carry without counting it, where a stream counted it. The
+  case seen was gpt-oss's `reasoning` field. Now both are counted.
+
+  An earlier attempt against Mistral (`type: mistral`) reached Mistral's
+  API, but the account had no plan, and Mistral refused it with a 402
+  (`billing_no_api_budget_configured`). ELIDA passed that on to the
+  client as an Anthropic `invalid_request_error` with status 400, since
+  Anthropic's API has no 402.
+- **Which providers reject `max_tokens`.** Groq and LM Studio accept it:
+  Groq's gpt-oss-120b took it called directly and through ELIDA, and the
+  local run sent it to LM Studio. Mistral is unconfirmed, since it refused
+  for billing before answering. OpenAI's own reasoning models are the
+  known case that needs `max_completion_tokens`, and `max_tokens_field`
+  is there for them. No OpenAI key was available to call them.
+- **A fallback that stalls after its stream headers.** ELIDA waits for the
+  first event to judge whether the stream is a reply. With
+  `first_byte_timeout` set, that limit covers this wait too, and a stalled
+  fallback is left for the next one. With it unset (the default) the wait
+  has no limit, as before this work.

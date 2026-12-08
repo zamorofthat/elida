@@ -1963,6 +1963,42 @@ body {
   font-style: italic;
 }
 
+.detail-failover-events {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-top: 0.5rem;
+}
+
+.detail-failover-event {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.25rem 0.5rem;
+  font-size: 0.8125rem;
+}
+
+.detail-failover-time,
+.detail-failover-reason {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-failover-translated {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.15);
+  padding: 0.0625rem 0.375rem;
+  border-radius: 3px;
+}
+
+.detail-failover-dropped {
+  margin-top: 0.5rem;
+  font-size: 0.75rem;
+  color: var(--text-dim);
+}
+
 /* Metadata */
 .detail-metadata {
   display: flex;

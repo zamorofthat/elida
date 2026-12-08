@@ -61,6 +61,9 @@ type sessionData struct {
 	PromptSampleTokens int64 `json:"prompt_sample_tokens,omitempty"`
 	PromptSampleBytes  int64 `json:"prompt_sample_bytes,omitempty"`
 
+	FailoverEvents     []FailoverEvent `json:"failover_events,omitempty"`
+	TranslationDropped map[string]int  `json:"translation_dropped,omitempty"`
+
 	// The shadow structs are numbers, enums, identifiers and timestamps;
 	// TestSemanticShadow_CarriesNoContentFields proves the first content-free.
 	SemanticShadow    []SemanticShadow    `json:"semantic_shadow,omitempty"`
@@ -125,6 +128,9 @@ func sessionToData(sess *Session) *sessionData {
 
 		PromptSampleTokens: sess.PromptSampleTokens,
 		PromptSampleBytes:  sess.PromptSampleBytes,
+
+		FailoverEvents:     slices.Clone(sess.FailoverEvents),
+		TranslationDropped: maps.Clone(sess.TranslationDropped),
 		SemanticShadow:     slices.Clone(sess.SemanticShadow),
 		CorrelationShadow:  cloneCorrelationShadow(sess.CorrelationShadow),
 
@@ -181,6 +187,9 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 
 		PromptSampleTokens: sd.PromptSampleTokens,
 		PromptSampleBytes:  sd.PromptSampleBytes,
+
+		FailoverEvents:     sd.FailoverEvents,
+		TranslationDropped: sd.TranslationDropped,
 		SemanticShadow:     clampHead(sd.SemanticShadow, MaxSemanticShadow),
 		CorrelationShadow:  clampHead(sd.CorrelationShadow, MaxCorrelationShadow),
 

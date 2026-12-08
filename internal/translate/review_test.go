@@ -96,7 +96,7 @@ func TestStreamDetailsFromReview(t *testing.T) {
 
 func TestReplyDetailsFromReview(t *testing.T) {
 	t.Run("tool calls without ids get different ids", func(t *testing.T) {
-		got, err := OpenAIResponseToAnthropic([]byte(`{"choices":[{"message":{"tool_calls":[
+		got, _, err := OpenAIResponseToAnthropic([]byte(`{"choices":[{"message":{"tool_calls":[
 			{"type":"function","function":{"name":"A","arguments":"{}"}},{"type":"function","function":{"name":"B","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`), ResponseOptions{})
 		if err != nil {
 			t.Fatal(err)
@@ -118,7 +118,7 @@ func TestReplyDetailsFromReview(t *testing.T) {
 		}
 	})
 	t.Run("a reply stopped by the context window is cut off, not finished", func(t *testing.T) {
-		got, err := AnthropicResponseToOpenAI([]byte(`{"id":"x","content":[{"type":"text","text":"hi"}],"stop_reason":"model_context_window_exceeded"}`), ResponseOptions{})
+		got, _, err := AnthropicResponseToOpenAI([]byte(`{"id":"x","content":[{"type":"text","text":"hi"}],"stop_reason":"model_context_window_exceeded"}`), ResponseOptions{})
 		if err != nil || !contains(got, `"finish_reason":"length"`) {
 			t.Errorf("got %s, %v; want finish_reason length", got, err)
 		}

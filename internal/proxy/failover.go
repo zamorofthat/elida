@@ -143,6 +143,10 @@ type FailoverConfig struct {
 	// client; a longer wait counts as a failed backend. 0 = a 429 that
 	// carries Retry-After is never a failure.
 	MaxRetryAfter time.Duration `yaml:"max_retry_after"`
+	// CrossFormat lets failover use a backend that speaks another API, when
+	// the backend is named in CrossFormatAllow.
+	CrossFormat      bool     `yaml:"cross_format"`
+	CrossFormatAllow []string `yaml:"cross_format_allow"`
 }
 
 // DefaultFailoverConfig returns sensible defaults
@@ -406,6 +410,8 @@ func BuildFailoverController(cfg config.FailoverConfig, rt *router.Router) *Fail
 
 		FirstByteTimeout: cfg.FirstByteTimeout,
 		MaxRetryAfter:    cfg.MaxRetryAfter,
+		CrossFormat:      cfg.CrossFormat.Enabled,
+		CrossFormatAllow: cfg.CrossFormat.Allow,
 	})
 
 	priority := make(map[string]int, len(cfg.FallbackOrder))
@@ -453,6 +459,12 @@ const maxRetryAfterSeconds = 365 * 24 * 3600
 // response headers; 0 means no limit.
 func (fc *FailoverController) FirstByteTimeout() time.Duration {
 	return fc.config.FirstByteTimeout
+}
+
+// CrossFormatAllowed reports whether the operator approved the named
+// backend to receive traffic translated from another API.
+func (fc *FailoverController) CrossFormatAllowed(name string) bool {
+	return fc.config.CrossFormat && contains(fc.config.CrossFormatAllow, name)
 }
 
 // DetectFailure is the package-level DetectFailure with the controller's
