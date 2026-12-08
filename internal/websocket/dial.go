@@ -34,7 +34,6 @@ func DialBackend(ctx context.Context, backend *router.Backend, origReq *http.Req
 	// Build the backend WebSocket URL with the original path and query
 	backendURL := buildBackendURL(backend.WSURL, origReq.URL)
 
-	// Build dial options
 	dialOpts := &websocket.DialOptions{
 		HTTPHeader: copyHeaders(origReq.Header),
 	}
@@ -46,7 +45,6 @@ func DialBackend(ctx context.Context, backend *router.Backend, origReq *http.Req
 		defer cancel()
 	}
 
-	// Dial the backend
 	conn, resp, err := websocket.Dial(ctx, backendURL.String(), dialOpts)
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()

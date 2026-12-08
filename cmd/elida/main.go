@@ -136,7 +136,6 @@ func main() {
 		cfg.Listen = *listenAddr
 	}
 
-	// Validate-only mode
 	if *validateOnly {
 		result := cfg.Validate()
 		printValidationResult(*configPath, result)

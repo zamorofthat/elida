@@ -363,7 +363,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = io.NopCloser(bytes.NewReader(requestBody))
 	}
 
-	// Select backend using router
 	backend, err := p.router.Select(r, requestBody)
 	if err != nil {
 		slog.Error("failed to select backend", "error", err)
@@ -678,7 +677,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Determine if this is a streaming request
 	isStreaming := p.isStreamingRequest(r, requestBody)
 
-	// Start telemetry span
 	ctx, span := p.telemetry.StartRequestSpan(ctx, sess.ID, r.Method, r.URL.Path, isStreaming)
 	defer span.End()
 
@@ -720,7 +718,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		statusCode, bytesOut = p.handleStandard(w, backendReq, r, sess, backend)
 	}
 
-	// End telemetry span with metrics
 	p.telemetry.EndRequestSpan(span, statusCode, int64(len(requestBody)), bytesOut, nil)
 
 	// Record per-request GenAI metrics (token usage + operation duration)
@@ -1051,7 +1048,6 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 
 	sess.AddBytes(0, int64(len(responseBody)))
 
-	// Extract token usage from response
 	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp)
 
 	// Extract tool calls from response (when model decides to call tools)
@@ -1428,7 +1424,6 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 
 	sess.AddBytes(0, totalBytes)
 
-	// Log aggregated streaming response
 	p.logStreamingResponse(sess.ID, chunks, isSSE)
 
 	// Reconstruct response once for capture and flagging
@@ -1550,7 +1545,6 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 
 	sess.AddBytes(0, totalBytes)
 
-	// Log aggregated streaming response
 	p.logStreamingResponse(sess.ID, chunks, isSSE)
 
 	// Reconstruct response once for capture and tool call extraction
@@ -1985,7 +1979,6 @@ func (p *Proxy) attemptFailover(w http.ResponseWriter, originalReq *http.Request
 
 	sess.AddBytes(0, int64(len(responseBody)))
 
-	// Extract token usage from response
 	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp)
 
 	// Write response
@@ -2430,7 +2423,6 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		TranslationDropped: snap.TranslationDropped,
 	}
 
-	// Add captured content
 	for _, c := range flaggedData.CapturedContent {
 		record.CapturedContent = append(record.CapturedContent, storage.CapturedRequest{
 			Timestamp:    c.Timestamp,
@@ -2846,7 +2838,6 @@ func containsOnlyAllowlistedTools(messages []struct {
 
 // extractMessageContent extracts text from message content (handles string or content blocks)
 func extractMessageContent(content any) string {
-	// Simple string content
 	if s, ok := content.(string); ok {
 		return s
 	}

@@ -336,7 +336,6 @@ func (fc *FailoverController) HandleFailoverAmong(
 		return nil, fmt.Errorf("max failover retries exceeded (%d)", fc.config.MaxRetries)
 	}
 
-	// Select fallback
 	fallback, err := fc.selectFallback(sess, failedBackend, eligible)
 	if err != nil {
 		return nil, err

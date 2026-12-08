@@ -629,7 +629,6 @@ func (h *Handler) checkAuth(r *http.Request) bool {
 		}
 	}
 
-	// Check X-API-Key header as alternative
 	if apiKey := r.Header.Get("X-API-Key"); secureCompare(apiKey, h.apiKey) {
 		return true
 	}
@@ -1798,7 +1797,6 @@ func (h *Handler) handleVoiceSession(w http.ResponseWriter, r *http.Request) {
 			// List voice sessions for this WebSocket session
 			h.listVoiceSessions(w, sessionID)
 		} else {
-			// Get specific voice session
 			h.getVoiceSession(w, sessionID, voiceID)
 		}
 	case http.MethodPost:

@@ -928,7 +928,6 @@ func Load(path string) (*Config, error) {
 		cfg.Backends[name] = b
 	}
 
-	// Apply policy preset if specified
 	cfg.ApplyPolicyPreset()
 
 	// Normalize storage.max_captured_chunks: values <= 0 become 100

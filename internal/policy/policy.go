@@ -886,7 +886,6 @@ func NewEngine(cfg Config) *Engine {
 		}
 	}
 
-	// Compile tool call rules
 	e.compiledToolRules = compileToolRules(cfg.Rules)
 
 	mode := "enforce"
@@ -1499,7 +1498,6 @@ func (e *Engine) evaluateContentWithTarget(sessionID, content string, target Rul
 
 				slog.Warn("content policy violation detected", logAttrs...)
 
-				// Record the violation
 				e.recordViolations(sessionID, []Violation{violation})
 				break // One match per rule is enough
 			}
