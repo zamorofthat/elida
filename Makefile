@@ -1,4 +1,4 @@
-.PHONY: build model test-model run stop restart run-policy run-demo test clean docker
+.PHONY: build model test-model run stop restart run-policy run-demo test clean docker check hooks test-replay live-suite
 
 # Build variables
 BINARY_NAME=elida
@@ -84,6 +84,16 @@ test:
 test-integration: redis-up
 	go test -v ./test/integration/...
 
+# Replay Claude Code and OpenCode traffic through the elida binary (no Redis,
+# no API keys; about 40 seconds while sessions time out)
+test-replay:
+	go test -v -count=1 -run TestReplay ./test/integration/...
+
+# Live Claude Code and OpenCode runs through a running ELIDA (manual check;
+# see the script's header for prerequisites)
+live-suite:
+	./scripts/live-suite.sh
+
 # Run all tests
 test-all: redis-up
 	go test -v ./test/...
@@ -110,6 +120,17 @@ fmt:
 # Lint code (requires golangci-lint)
 lint:
 	golangci-lint run
+
+# Compile check: every package and every test binary must build (no test
+# runs). This is what the commit gate runs.
+check:
+	go build ./...
+	go test -count=1 -run '^$$' ./... >/dev/null
+
+# Install the compile check into this clone's pre-commit and pre-merge-commit
+# hooks (chained after any existing hook; shared by all worktrees of the clone)
+hooks:
+	@sh scripts/githooks/install
 
 # Download dependencies
 deps:

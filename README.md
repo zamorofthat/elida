@@ -14,7 +14,7 @@ Think Session Border Controller (SBC) from telecom — but instead of managing V
 
 - **Kill runaway agents mid-session** — one API call terminates a session instantly
 - **40+ OWASP LLM Top 10 rules** — prompt injection, PII leaks, tool abuse, all caught in-line
-- **Session-aware failover** — route across providers (OpenAI, Anthropic, Ollama, Mistral) with sticky sessions
+- **Session-aware failover** — carry a session over to another backend when its own fails, across providers too: Claude Code can keep working on an OpenAI-compatible or local model, with its requests and replies translated
 - **AI Session Detail Records** — reconstruct full human/agent session timelines, not just isolated tool calls
 - **Real-time dashboard** — watch every request, token burn, and policy violation as it happens
 
@@ -195,6 +195,8 @@ See the [API Reference](docs/API.md) for all endpoints.
 make build              # Build binary
 make test               # Run unit tests
 make test-all           # All tests (requires Redis)
+make check              # Compile every package and every test binary
+make hooks              # Make git run `make check` before every commit and merge
 make run-demo           # Run with policy + storage + capture
 make docker             # Build Docker image
 make up                 # Full stack (Redis + Jaeger + ELIDA)

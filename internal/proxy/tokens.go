@@ -2,7 +2,10 @@ package proxy
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
+
+	"elida/internal/session"
 )
 
 // TokenUsage represents extracted token usage from an LLM API response
@@ -10,6 +13,9 @@ type TokenUsage struct {
 	PromptTokens     int64 `json:"prompt_tokens"`
 	CompletionTokens int64 `json:"completion_tokens"`
 	TotalTokens      int64 `json:"total_tokens"`
+	// CachedTokens is the part of PromptTokens the provider served from its
+	// prompt cache.
+	CachedTokens int64 `json:"cached_tokens,omitempty"`
 }
 
 // ToolCallInfo represents extracted tool/function call information
@@ -18,6 +24,10 @@ type ToolCallInfo struct {
 	Type      string `json:"type"` // "function", "code_interpreter", etc.
 	ID        string `json:"id"`
 	Arguments string `json:"arguments"` // JSON-encoded arguments string
+	// Definition marks a tool the request offers the model, not a call the
+	// model made. Definitions are reported for visibility but never recorded
+	// as calls.
+	Definition bool `json:"definition,omitempty"`
 }
 
 // ExtractTokenUsage extracts token usage from an LLM API response body.
@@ -30,9 +40,8 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 	// Try OpenAI format
 	var openaiResp struct {
 		Usage struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
-			CompletionTokens int64 `json:"completion_tokens"`
-			TotalTokens      int64 `json:"total_tokens"`
+			usageCounts
+			TotalTokens int64 `json:"total_tokens"`
 		} `json:"usage"`
 	}
 	if json.Unmarshal(body, &openaiResp) == nil && openaiResp.Usage.TotalTokens > 0 {
@@ -40,22 +49,22 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 			PromptTokens:     openaiResp.Usage.PromptTokens,
 			CompletionTokens: openaiResp.Usage.CompletionTokens,
 			TotalTokens:      openaiResp.Usage.TotalTokens,
+			CachedTokens:     openaiResp.Usage.cached(),
 		}
 	}
 
-	// Try Anthropic format
+	// Try Anthropic format. Cached prompt tokens are reported apart from
+	// input_tokens and are part of the prompt.
 	var anthropicResp struct {
-		Usage struct {
-			InputTokens  int64 `json:"input_tokens"`
-			OutputTokens int64 `json:"output_tokens"`
-		} `json:"usage"`
+		Usage usageCounts `json:"usage"`
 	}
 	if json.Unmarshal(body, &anthropicResp) == nil {
-		if anthropicResp.Usage.InputTokens > 0 || anthropicResp.Usage.OutputTokens > 0 {
+		if u := &anthropicResp.Usage; u.InputTokens > 0 || u.OutputTokens > 0 {
 			return &TokenUsage{
-				PromptTokens:     anthropicResp.Usage.InputTokens,
-				CompletionTokens: anthropicResp.Usage.OutputTokens,
-				TotalTokens:      anthropicResp.Usage.InputTokens + anthropicResp.Usage.OutputTokens,
+				PromptTokens:     u.prompt(),
+				CompletionTokens: u.completion(),
+				TotalTokens:      u.prompt() + u.completion(),
+				CachedTokens:     u.cached(),
 			}
 		}
 	}
@@ -76,6 +85,27 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 	}
 
 	return nil
+}
+
+// addTokenUsage adds one reply's usage to the session's totals. resp is the
+// backend response the usage came from: the size of the request it answers,
+// next to the prompt tokens counted for it, is what later requests of the
+// session are sized by.
+func addTokenUsage(sess *session.Session, u *TokenUsage, resp *http.Response) {
+	if u == nil {
+		return
+	}
+	sess.AddTokens(u.PromptTokens, u.CompletionTokens)
+	sess.AddCachedTokens(u.CachedTokens)
+	if resp != nil && resp.Request != nil {
+		// Later requests are sized by the client's bytes, so a translated
+		// request is measured as the client sent it.
+		size := resp.Request.ContentLength
+		if cf, _ := resp.Request.Context().Value(crossFormatKey{}).(*crossFormat); cf != nil && cf.clientBytes > 0 {
+			size = cf.clientBytes
+		}
+		sess.SetPromptSample(u.PromptTokens, size)
+	}
 }
 
 // ExtractToolCalls extracts tool/function calls from a request body.
@@ -131,8 +161,9 @@ func ExtractToolCalls(body []byte) []ToolCallInfo {
 		for _, tool := range openaiToolsDef.Tools {
 			if tool.Function.Name != "" {
 				result = append(result, ToolCallInfo{
-					Name: tool.Function.Name,
-					Type: tool.Type,
+					Name:       tool.Function.Name,
+					Type:       tool.Type,
+					Definition: true,
 				})
 			}
 		}

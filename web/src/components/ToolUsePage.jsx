@@ -1,18 +1,11 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
 import { apiFetch } from '../apiFetch'
 import { truncateId } from '../utils'
+import { toolTier } from '../toolTiers'
 import { killSessionRequest } from '../killSession'
 import { StateBadge } from './shared/Badge'
 import { KillControl } from './KillControl'
 import { SessionDetailModal } from './SessionDetailModal'
-
-// Risk tiers — same as SessionTurns
-const TOOL_TIERS = {
-  Read: 'safe', Glob: 'safe', Grep: 'safe', WebFetch: 'safe', WebSearch: 'safe',
-  Edit: 'modify', Write: 'modify', MultiEdit: 'modify', NotebookEdit: 'modify',
-  Agent: 'delegate', Task: 'delegate', TaskCreate: 'delegate', TeamCreate: 'delegate', Skill: 'delegate',
-  Bash: 'danger', Execute: 'danger',
-}
 
 const TIER_META = {
   safe:     { label: 'Read-only',     color: '#71717a', bg: 'rgba(113,113,122,0.15)', text: '#a1a1aa' },
@@ -22,8 +15,12 @@ const TIER_META = {
   unknown:  { label: 'Unknown',       color: '#f43f5e', bg: 'rgba(244,63,94,0.12)',   text: '#fda4af' },
 }
 
+function callCount(n) {
+  return n.toLocaleString() + (n === 1 ? ' call' : ' calls')
+}
+
 function ToolPill({ name, count }) {
-  const tier = TOOL_TIERS[name] || 'unknown'
+  const tier = toolTier(name)
   const meta = TIER_META[tier]
   return (
     <span
@@ -61,7 +58,7 @@ function ToolBarChart({ toolTotals }) {
   return (
     <div class="tool-bar-chart">
       {toolTotals.slice(0, 15).map(([name, count]) => {
-        const tier = TOOL_TIERS[name] || 'unknown'
+        const tier = toolTier(name)
         const meta = TIER_META[tier]
         const pct = (count / max) * 100
 
@@ -129,7 +126,7 @@ export function ToolUsePage() {
     Object.entries(counts).forEach(([name, count]) => {
       globalToolCounts[name] = (globalToolCounts[name] || 0) + count
       totalToolCalls += count
-      const tier = TOOL_TIERS[name] || 'unknown'
+      const tier = toolTier(name)
       if ((tier === 'danger' || tier === 'unknown') && count > highestRiskCount) {
         highestRiskTool = name
         highestRiskCount = count
@@ -139,6 +136,8 @@ export function ToolUsePage() {
 
   const toolTotals = Object.entries(globalToolCounts).sort((a, b) => b[1] - a[1])
   const mostUsed = toolTotals.length > 0 ? toolTotals[0] : null
+  // Every tool at the top count; more than one is a tie, not a winner.
+  const topTied = mostUsed ? toolTotals.filter(([, c]) => c === mostUsed[1]).length : 0
 
   // Filter sessions for the table
   let filtered = sessions.filter(s => (s.tool_calls || 0) > 0)
@@ -146,7 +145,7 @@ export function ToolUsePage() {
     filtered = filtered.filter(s => {
       const counts = s.tool_call_counts || {}
       return Object.keys(counts).some(name => {
-        const tier = TOOL_TIERS[name] || 'unknown'
+        const tier = toolTier(name)
         return tier === 'danger' || tier === 'delegate'
       })
     })
@@ -179,13 +178,13 @@ export function ToolUsePage() {
         />
         <Scorecard
           label="Most-used Tool"
-          value={mostUsed ? mostUsed[0] : '\u2014'}
-          sub={mostUsed ? mostUsed[1].toLocaleString() + ' calls' : ''}
+          value={!mostUsed ? '\u2014' : topTied > 1 ? `${topTied}-way tie` : mostUsed[0]}
+          sub={!mostUsed ? '' : topTied > 1 ? `${callCount(mostUsed[1])} each` : callCount(mostUsed[1])}
         />
         <Scorecard
           label="Highest-risk Tool"
           value={highestRiskTool || '\u2014'}
-          sub={highestRiskTool ? highestRiskCount + ' calls' : 'none detected'}
+          sub={highestRiskTool ? callCount(highestRiskCount) : 'none detected'}
           className={highestRiskTool ? 'scorecard-warn' : ''}
         />
         <Scorecard
@@ -253,7 +252,7 @@ export function ToolUsePage() {
 
                 return (
                   <tr key={s.id} class="dashboard-session-row" onClick={() => setDetailSession(s)}>
-                    <td class="mono">{truncateId(s.id)}</td>
+                    <td class="mono" title={s.id}>{truncateId(s.id)}</td>
                     <td><StateBadge state={s.state} /></td>
                     <td>{s.tool_calls || 0}</td>
                     <td class="tool-pills-cell">

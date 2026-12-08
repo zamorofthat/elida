@@ -1,7 +1,8 @@
 import { createContext } from 'preact'
 import { useState, useEffect, useRef, useContext } from 'preact/hooks'
 import { apiFetch } from '../apiFetch'
-import { formatBytes, formatDuration, formatDurationStr, truncateId } from '../utils'
+import { FailoverRecord } from './FailoverRecord'
+import { formatBytes, formatDuration, formatDurationStr, truncateId, userAgentInfo } from '../utils'
 import { StateBadge, SeverityBadge, FingerprintBadge } from './shared/Badge'
 import { IconX } from './shared/Icons'
 import { SessionTurns } from './SessionTurns'
@@ -409,8 +410,17 @@ export function SessionDetailModal({ session, onClose, onKill }) {
         .catch(() => { newest('turns', t, () => setTurns(prev => prev || [])) })
         .then(() => { if (attempt === EAGER) h.eager = false })
     }
+    // The engine drops its flag data when a session ends, so for a session
+    // that was already over when the modal opened it can only answer 404
+    // (history has the violations). It is still asked when the session list
+    // showed a policy entry retained past the end (a block or a risk score).
+    const askEngine = !session.state || session.state === 'active' ||
+      !!session.current_action || (session.risk_score || 0) > 0
     const refreshHeavy = (sig, first) => {
-      for (const [h, fetch] of [[heavy.flagged, fetchFlagged], [heavy.turns, fetchTurns]]) {
+      const halves = askEngine
+        ? [[heavy.flagged, fetchFlagged], [heavy.turns, fetchTurns]]
+        : [[heavy.turns, fetchTurns]]
+      for (const [h, fetch] of halves) {
         if (h.sig === EAGER) h.sig = sig // adopt the first detail's signal
         else if (h.sig !== sig && !(first && h.eager)) fetch(sig) // the eager fetch in flight commits the first signal
       }
@@ -435,7 +445,7 @@ export function SessionDetailModal({ session, onClose, onKill }) {
         })
         .catch(() => {})
 
-      if (first) { fetchFlagged(EAGER); fetchTurns(EAGER) }
+      if (first) { if (askEngine) fetchFlagged(EAGER); fetchTurns(EAGER) }
     }
 
     pollLive(true)
@@ -502,6 +512,9 @@ export function SessionDetailModal({ session, onClose, onKill }) {
   const hasEvidence = evidenceCount > 0 || semanticShadow.length > 0 || correlationShadow.length > 0
   const showEvidence = hasEvidence
   const riskScore = flagged?.risk_score || s.risk_score || 0
+  // The messages in the conversation shown below; the session's own counter
+  // is only filled for clients that send their history explicitly.
+  const messageCount = Math.max(s.message_count || 0, (turns || []).filter(t => t.type === 'message').length)
   const currentAction = flagged?.current_action || s.current_action || ''
 
   // Compute tool summary from session data
@@ -513,6 +526,9 @@ export function SessionDetailModal({ session, onClose, onKill }) {
   const backendsUsed = s.backends_used || {}
   const backendEntries = Object.entries(backendsUsed)
   const failedBackends = s.failed_backends || []
+  // An ended session's failover record comes from history.
+  const failoverSource = historyDetail || s
+  const failoverEvents = failoverSource.failover_events || []
 
   return (
     <SectionRegistry.Provider value={sections}>
@@ -525,6 +541,12 @@ export function SessionDetailModal({ session, onClose, onKill }) {
             <StateBadge state={s.state} />
             <span class="mono detail-session-id">{truncateId(s.id, 16)}</span>
             {s.client_addr && <span class="detail-meta">{s.client_addr}</span>}
+            {userAgentInfo(s.metadata) && (
+              <span class="detail-meta mono" title={userAgentInfo(s.metadata).full}>
+                {userAgentInfo(s.metadata).label}
+                {userAgentInfo(s.metadata).changed && ' (changed)'}
+              </span>
+            )}
             {riskScore > 0 && (
               <span class={'detail-risk ' + (riskScore >= 30 ? 'risk-high' : riskScore >= 10 ? 'risk-med' : '')}>
                 Risk {Math.round(riskScore)}
@@ -569,7 +591,7 @@ export function SessionDetailModal({ session, onClose, onKill }) {
           </div>
           <div class="detail-metric">
             <span class="detail-metric-label">Messages</span>
-            <span class="detail-metric-value">{s.message_count || 0}</span>
+            <span class="detail-metric-value">{messageCount}</span>
           </div>
           <div class="detail-metric">
             <span class="detail-metric-label">Tools</span>
@@ -583,6 +605,13 @@ export function SessionDetailModal({ session, onClose, onKill }) {
             <span class="detail-metric-label">Tokens</span>
             <span class="detail-metric-value">
               {(s.tokens_in || 0).toLocaleString()} / {(s.tokens_out || 0).toLocaleString()}
+            </span>
+          </div>
+          <div class="detail-metric" title="The part of the input tokens the provider served from its prompt cache. It is included in the input total.">
+            <span class="detail-metric-label">Cached</span>
+            <span class="detail-metric-value">
+              {(s.tokens_cached || 0).toLocaleString()}
+              {s.tokens_cached > 0 && s.tokens_in > 0 && ` (${Math.round((s.tokens_cached / s.tokens_in) * 100)}% of input)`}
             </span>
           </div>
         </div>
@@ -628,6 +657,14 @@ export function SessionDetailModal({ session, onClose, onKill }) {
                     <div class="detail-violation-header">
                       <SeverityBadge severity={v.severity} />
                       <strong>{v.rule_name}</strong>
+                      {v.effective_severity && v.effective_severity !== v.severity && (
+                        <span
+                          class="detail-violation-weighted"
+                          title="A rule's severity is weighted by where the matched text came from. This is the severity counted for the session."
+                        >
+                          counted as {v.effective_severity}{v.source_role ? ` (from ${v.source_role})` : ''}
+                        </span>
+                      )}
                       <span class="detail-violation-time">
                         {v.timestamp ? new Date(v.timestamp).toLocaleTimeString() : ''}
                       </span>
@@ -672,8 +709,8 @@ export function SessionDetailModal({ session, onClose, onKill }) {
           )}
 
           {/* Backend Routing */}
-          {backendEntries.length > 0 && (
-            <Section title="Backend Routing" defaultOpen={failedBackends.length > 0} badge={backendEntries.length}>
+          {(backendEntries.length > 0 || failoverEvents.length > 0) && (
+            <Section title="Backend Routing" defaultOpen={failedBackends.length > 0 || failoverEvents.length > 0} badge={backendEntries.length}>
               <div class="detail-backend-grid">
                 {backendEntries.map(([name, count]) => (
                   <div key={name} class="detail-backend-row">
@@ -685,11 +722,15 @@ export function SessionDetailModal({ session, onClose, onKill }) {
                   </div>
                 ))}
               </div>
-              {failedBackends.length > 0 && (
+              {failedBackends.length > 0 && failoverEvents.length === 0 && (
                 <div class="detail-failover-note">
                   Failover occurred: {failedBackends.join(', ')} \u2192 {s.backend}
                 </div>
               )}
+              {s.pinned_backend && (
+                <div class="detail-failover-note">Pinned to {s.pinned_backend} until the session ends or is unpinned</div>
+              )}
+              <FailoverRecord events={failoverEvents} dropped={failoverSource.translation_dropped} />
             </Section>
           )}
 

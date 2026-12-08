@@ -47,6 +47,8 @@ failover:
   retry_delay: 100ms
   fallback_order: []      # e.g. [openai, anthropic] — set explicitly; see recommendation below
   preserve_model: true
+  first_byte_timeout: 0   # e.g. 30s — a stream with no response by then has failed (0 = no limit)
+  max_retry_after: 0      # e.g. 10s — a 429 asking to wait longer has failed (0 = never)
 
 # Session management
 session:
@@ -308,7 +310,7 @@ OPENAI_API_KEY=sk-...
 NEMOTRON_API_KEY=nvapi-...
 ```
 
-See [`.env.example`](../.env.example) for the full list of variables ELIDA reads.
+See [`.env.example`](https://github.com/zamorofthat/elida/blob/main/.env.example) for the full list of variables ELIDA reads.
 
 ## Failover
 
@@ -316,21 +318,23 @@ See [`.env.example`](../.env.example) for the full list of variables ELIDA reads
 on real traffic; it is now wired up automatically from config at startup — set
 `failover.enabled: true` to turn it on.
 
-> **Limitation:** failover currently applies only to non-streaming requests; streaming (SSE)
-> responses are returned from the primary backend as-is, with no failover on error.
-
 ```yaml
 failover:
   enabled: true          # default: false
-  max_retries: 2         # default: 2 — max failover hops before giving up
+  max_retries: 2         # default: 2 — max failover hops per request before giving up
   retry_delay: 100ms     # default: 0 — delay before trying the next backend
   fallback_order:        # order to try backends in; see recommendation below
     - primary
     - secondary
   preserve_model: true   # default: true
+  first_byte_timeout: 30s  # default: 0 (no limit) — see "What counts as a failure"
+  max_retry_after: 10s     # default: 0 (never) — see "What counts as a failure"
+  cross_format:            # see "Failing over to another API"
+    enabled: false         # default: false
+    allow: []              # backends that may receive translated traffic
 ```
 
-When a request fails (5xx, timeout, connection error, or a 429 without `Retry-After`), ELIDA
+When a request fails (see "What counts as a failure" below), ELIDA
 retries it against the next backend in `fallback_order`. The retry preserves the original
 request's conversation (its messages, and any system prompt) so the fallback backend sees the
 same content the client sent — not just an empty prompt. When the session has recorded
@@ -341,6 +345,183 @@ failed request.
 **Recommendation: always set `fallback_order` explicitly.** Backends not listed in
 `fallback_order` are still eligible — they're simply tried last, in unspecified (map iteration)
 order. For predictable failover, list every backend you want considered, in priority order.
+
+### What counts as a failure
+
+A backend has failed a request, and the request moves to a fallback, when nothing has reached the
+client yet and one of these happens:
+
+- a connection error or a timeout;
+- a 5xx response;
+- a 429 with no `Retry-After`;
+- a 429 whose `Retry-After` is longer than `failover.max_retry_after`. Providers send `Retry-After`
+  with their rate limits, so without this setting a rate-limited backend never fails over: the
+  client receives the 429. With it, a short wait is still left to the client and a long one moves
+  the session to a fallback. If no fallback can take the request, the client receives the
+  provider's own 429 and `Retry-After`, not a failover error;
+- for streaming requests, no response headers within `failover.first_byte_timeout`. This catches
+  a backend that accepts the connection and then says nothing. The limit ends once the backend
+  starts answering, so a long pause in the middle of a stream is not a failure. Non-streaming
+  requests are exempt: their headers arrive only when the whole reply is ready, so a slow one is
+  a model at work. Set it comfortably above the slowest start you expect, for example a local
+  model that has to load before it answers. For a fallback of another API (see "Failing over to
+  another API"), the same limit also covers the wait for the stream's first event, since ELIDA
+  reads that event to tell a reply from an error.
+
+Both settings are off by default.
+
+### A fallback must be large enough
+
+Set `context_window` (in tokens) on a backend to keep failover from sending it a conversation it
+cannot hold. Without it, a request that is too large comes back from the fallback as a 400, and
+the client receives that.
+
+```yaml
+backends:
+  local:
+    url: "http://localhost:1234"
+    type: openai
+    model: "qwen/qwen3-coder"
+    context_window: 32000   # tokens; unset = unknown, treated as large enough
+```
+
+A fallback whose `context_window` is smaller than the request is passed over without being
+contacted (logged as `failover skipped backend: request larger than its context window`). The same
+check applies to a session pinned to a fallback: once the conversation outgrows the pinned
+backend, its requests go back through normal routing.
+
+The size of a request is an estimate. ELIDA scales the request's length by the tokens per byte the
+provider last reported for the session, and before any reply has been counted it assumes four
+bytes per token. It compares the prompt only: leave headroom in `context_window` for the reply.
+
+### Fallbacks speak the same API unless you allow otherwise
+
+By default failover only retries a request on a backend of the same API format as the one it was
+first sent to: `anthropic` with `anthropic`, `ollama` with `ollama`, and every other type
+(`openai`, `groq`, `mistral`, ...) with each other. A backend of another format is skipped (logged
+as `failover skipped backend: different API format`) and never receives the request or the
+client's credential. To let a session move to a backend of another format, see "Failing over to
+another API" below.
+
+Streaming requests fail over too, as long as the failure happens before anything has been sent
+to the client; the fallback's stream is then relayed in its place. A stream that fails after it has started is not retried.
+
+A same-format retry is addressed the way normal forwarding is: under the fallback's own base path,
+with the fallback's own `api_key` when one is set, otherwise with the client's credential.
+
+### A session stays on its fallback
+
+Once a session has failed over, its later requests go straight to the fallback, not to the failed
+backend first, until the session ends. The session detail (`GET /control/sessions/{id}`) reports the
+backend it is pinned to as `pinned_backend`.
+
+- If the pinned backend itself fails later, failover runs again from there and the pin moves to the
+  backend that answered. That can be the original backend: a backend that failed earlier in the
+  session is tried again, and `max_retries` counts the hops of one request, not of the session.
+- A pin is ignored for a request the pinned backend cannot serve (no compatible model, or a
+  conversation larger than its `context_window`).
+- A pin to a backend of another API keeps the session's chat calls translated; see "Failing over
+  to another API" for what happens to its other requests.
+- To send a session back through normal routing, for example once the primary has recovered:
+
+```bash
+curl -X POST http://localhost:9090/control/sessions/{session-id}/unpin
+```
+
+`failed_backends` on a session is a record of what failed for it; it does not exclude a backend.
+
+### Failing over to another API
+
+With `failover.cross_format` on, a session can move between the Anthropic Messages API and the
+OpenAI Chat Completions API: Claude Code can carry on against an OpenAI-compatible provider or a
+local model when Anthropic is down, and an OpenAI client can carry on against Anthropic. ELIDA
+translates each request on the way out and each reply, streamed or not, on the way back, so the
+client keeps speaking its own API and never sees the difference.
+
+```yaml
+failover:
+  enabled: true
+  fallback_order: [anthropic, local]
+  cross_format:
+    enabled: true
+    allow: [local]            # only these backends receive translated traffic
+
+backends:
+  anthropic:
+    url: "https://api.anthropic.com"
+    type: anthropic
+    models: ["claude-*"]
+    default: true
+  local:
+    url: "http://127.0.0.1:1234"
+    type: openai
+    api_key: "lm-studio"      # required, see below
+    model: "qwen/qwen3-coder" # the model the fallback serves the session with
+    context_window: 128000    # skip it for conversations that would not fit
+    max_output_tokens: 8192   # cap the reply length a translated request asks for
+    # max_tokens_field: max_completion_tokens   # for OpenAI models that reject max_tokens
+```
+
+A backend of another format is used only when all of these hold; otherwise it is skipped and the
+log says which one failed:
+
+- `cross_format.enabled` is true and the backend is named in `cross_format.allow`. Naming it is
+  your approval for that provider to receive the session's conversation. A name in `allow` that is
+  not a backend is a configuration error.
+- The backend has its own `api_key`. A translated request is built from nothing: it carries
+  `Content-Type`, `Accept`, `User-Agent: elida` and the backend's own credential (`x-api-key` and
+  `anthropic-version` for an `anthropic` backend, `Authorization: Bearer` otherwise). The client's
+  `Authorization`, `x-api-key`, `anthropic-beta` and every other header stay behind, so one
+  provider's credential never reaches another. A local server that checks no key still needs one
+  set; any value will do.
+- The request is the chat call (`POST .../messages` or `POST .../chat/completions`). Nothing else
+  can be translated.
+- The backend is of type `anthropic` or OpenAI-compatible. The native `ollama` API is not
+  translated; point an `openai`-type backend at Ollama's `/v1` endpoint instead.
+
+The usual rules apply as well: the backend needs a compatible model (in practice, set `model`),
+and a `context_window` large enough for the conversation. A translated request goes to
+`/v1/chat/completions` or `/v1/messages` under the backend's base path (a base path that already
+ends in `/v1` is not given a second one), and asks for at most `max_output_tokens` of reply, or
+`context_window` when that is not set. The limit is sent as `max_tokens`; set
+`max_tokens_field: max_completion_tokens` on a backend whose models only accept that name.
+
+A backend of another API that refuses a translated request at the door (401, 403 or 404: a wrong
+key, or no chat endpoint under its base path) or answers with something that is not a reply (a web
+page, a stream with no reply in it, a stream nobody asked for, or, with `first_byte_timeout` set,
+a stream that sends no event within it) is treated as failed. A session is
+not moved to it and the next fallback is tried; a session already pinned to it fails over from it,
+back to its own provider if that has recovered. A misconfigured fallback therefore shows up in the
+log (`failover backend of another API gave no usable reply`), not as a confusing error in the
+client about a credential that is not its own. Other refusals of the request itself (a 400, say)
+are relayed in the client's error format, as they are for same-format failover.
+
+**What does not survive translation.** The two APIs do not match exactly. What one cannot express
+is left out and counted, never dropped silently: thinking blocks and the `thinking` option, prompt
+caching markers (`cache_control`), server-side tools such as web search, documents, and options
+with no counterpart. The counts are logged with each request (`request translated for a backend of
+another API, with parts left out`) and kept on the session as `translation_dropped`. The session's
+counts add up over the requests the fallback served, and an agent resends its conversation with
+every request, so they grow faster than the conversation does. Text, system
+prompts, images, tool definitions, tool calls and tool results are all carried across. The reply
+names the model the client asked for, and token counts are the fallback's own.
+
+**While a session is on a backend of another API**, its chat calls are translated straight to that
+backend (see "A session stays on its fallback"). Other endpoints cannot be: for an Anthropic
+client, `POST /v1/messages/count_tokens` is answered by ELIDA with the same estimate the
+context-window check uses, and anything else gets a 404 in the client's own error format. (When
+the pin does not hold for the request, for example a conversation that has outgrown the fallback's
+`context_window`, these go to the routed backend like the chat calls do.) Model
+listings and HEAD probes are forwarded without a session, as always. If the fallback fails in
+turn, failover runs again, and a backend of the client's own format is sent the client's own
+request, untranslated.
+
+**Seeing it happen.** Each switch is logged and recorded on the session as an entry in
+`failover_events` (`time`, `from`, `to`, `reason`, `translated`), returned by
+`GET /control/sessions/{id}` and shown under "Backend Routing" in the dashboard's session detail,
+together with what translation left out. When the session ends, the record is saved with it in
+session history (`GET /control/history/{id}`, and the same section of the session detail), so it
+outlives the session. It holds backend names, reasons, times and counts, no conversation content.
 
 ### `backends.<name>.model` — failover-only model rewrite
 
@@ -376,9 +557,21 @@ forwarding. Decision order:
    in `fallback_order`. This prevents forwarding an untranslated model id to a backend that
    can't understand it (previously a 400 from the target backend).
 
-If every candidate is skipped or fails, the client receives a `502` with a JSON body
-(`{"error":"failover_exhausted","message":"All backends unavailable"}`) instead of the last
-attempted backend's raw response.
+### When no backend can serve the request
+
+If every candidate is skipped or fails, the client receives an error in its own API's format, with
+a status its SDK treats as retryable, so the agent's own retry logic applies:
+
+| Client API | Status | Body |
+|------------|--------|------|
+| Anthropic | `529` | `{"type":"error","error":{"type":"overloaded_error","message":"All backends unavailable (failover_exhausted)"}}` |
+| OpenAI-compatible | `503` | `{"error":{"message":"All backends unavailable (failover_exhausted)","type":"server_error","param":null,"code":"failover_exhausted"}}` |
+| Ollama | `503` | `{"error":"All backends unavailable (failover_exhausted)"}` |
+
+The message always names `failover_exhausted`, which tells this error apart from a provider's own.
+(Earlier versions answered every client with a `502` and ELIDA's own
+`{"error":"failover_exhausted",...}` body.) The one exception is a rate limit that carries
+`Retry-After`: see "What counts as a failure".
 
 ## Proxy Authentication
 

@@ -26,6 +26,7 @@ import (
 	"elida/internal/session"
 	"elida/internal/storage"
 	"elida/internal/telemetry"
+	"elida/internal/translate"
 )
 
 const (
@@ -370,6 +371,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Probes carry no conversation: a HEAD request (Claude Code's HEAD
+	// /api/hello before every run) or a model listing (OpenCode's GET
+	// /api/v1/models). There is nothing to scan or record, so they are
+	// forwarded without a session; one per probe crowded the dashboard with
+	// empty sessions. Proxy authentication above still applies.
+	if r.Method == http.MethodHead || isModelListRequest(r) {
+		p.forwardWithoutSession(w, r, backend)
+		return
+	}
+
 	// Get or create session.
 	// Identity precedence: configured session header -> Claude Code's
 	// X-Claude-Code-Session-Id (when safe) -> body-derived (OpenAI user
@@ -411,7 +422,36 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// state, not this live struct; see Manager.Persist. TrackRequest also lets
 	// the manager write it periodically while the request runs.
 	defer p.manager.TrackRequest(sess)()
-	sess.TouchAndRecord(int64(len(requestBody)), backend.Name)
+
+	// A session that failed over stays on its fallback: its requests go
+	// straight there, not to the routed backend first. forwardBody is what
+	// the backend receives (the pinned backend's own model name); policy,
+	// capture and the transcript keep reading the client's requestBody.
+	// The client speaks the format of the backend its request was routed
+	// to, whichever backend ends up serving it.
+	clientFormat := apiFormat(backend.Type)
+	r = withClientFormat(r, clientFormat)
+	forwardBody := requestBody
+	// A request that is not the chat call cannot be translated for a
+	// backend of another API; once the session's gates below have passed,
+	// ELIDA answers it itself.
+	answeredFor := "" // the pinned backend, when ELIDA answers instead of it
+	if pinned, body, ok := p.pinnedBackend(sess, backend, r, requestBody); ok {
+		backend, forwardBody = pinned, body
+	} else if !isChatRequest(r, clientFormat) {
+		answeredFor = p.pinnedToAnotherFormat(sess, backend, requestBody)
+	}
+	// Failover retries start from the client's own body, whichever backend
+	// the first attempt went to.
+	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(requestBody)), nil }
+
+	// A request ELIDA answers itself is sent to no backend; it belongs
+	// with the backend the session is on.
+	activityBackend := backend.Name
+	if answeredFor != "" {
+		activityBackend = answeredFor
+	}
+	sess.TouchAndRecord(int64(len(requestBody)), activityBackend)
 	if authClient != "" {
 		sess.SetMetadata("client", authClient)
 	}
@@ -443,6 +483,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if blocked, throttled = p.applyRiskLadder(w, sess, false); blocked {
 			return
 		}
+	}
+	if answeredFor != "" {
+		p.answerWithoutBackend(w, r, sess, clientFormat, requestBody)
+		return
 	}
 
 	// The request's tool calls, parsed once: possible causes of an
@@ -610,10 +654,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Record the request's tool calls (tools being defined or tool results
-	// being sent), parsed once above.
+	// Record the calls the request carries, parsed once above. Tools the
+	// request only offers the model are not calls; calls re-sent in the
+	// conversation are counted once by ID in RecordToolCallOnce.
 	for _, tc := range toolCalls {
-		sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+		if tc.Definition {
+			continue
+		}
+		sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 	}
 
 	// Capture request body for capture-all mode (policy-independent)
@@ -624,6 +672,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Path:        r.URL.Path,
 			RequestBody: string(requestBody),
 		})
+		p.recordUserTurn(sess, requestBody, backend.Name)
 	}
 
 	// Determine if this is a streaming request
@@ -634,7 +683,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer span.End()
 
 	// Create the backend request with context
-	backendReq := p.createBackendRequest(r, requestBody, backend).WithContext(ctx)
+	var backendReq *http.Request
+	if apiFormat(backend.Type) == clientFormat {
+		backendReq = p.createBackendRequest(r, forwardBody, backend).WithContext(ctx)
+	} else {
+		// The session is pinned to a backend of another API.
+		translated, err := translateRequest(forwardBody, backend, clientFormat)
+		if err == nil {
+			backendReq, err = newCrossFormatRequest(ctx, translated, backend, clientFormat, sess, len(forwardBody))
+		}
+		if err != nil {
+			slog.Warn("request could not be translated for the session's backend", "session_id", sess.ID, "backend", backend.Name, "error", err)
+			writeClientError(w, clientFormat, http.StatusBadRequest, "The request could not be read.")
+			return
+		}
+	}
 
 	// Log the request
 	slog.Info("proxying request",
@@ -652,9 +715,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tokInBefore, tokOutBefore := sess.GetTokens()
 
 	if isStreaming {
-		statusCode, bytesOut = p.handleStreaming(w, backendReq, sess, backend)
+		statusCode, bytesOut = p.handleStreaming(w, backendReq, r, sess, backend)
 	} else {
-		statusCode, bytesOut = p.handleStandard(w, backendReq, sess, backend)
+		statusCode, bytesOut = p.handleStandard(w, backendReq, r, sess, backend)
 	}
 
 	// End telemetry span with metrics
@@ -740,10 +803,13 @@ func (p *Proxy) evaluatePolicy(sess *session.Session, method, path string, reque
 		IdleTime:     sess.IdleTime(),
 		StartTime:    snap.StartTime,
 		RequestTimes: sess.GetRequestTimes(),
-		TokensIn:     snap.TokensIn,
-		TokensOut:    snap.TokensOut,
-		ToolCalls:    snap.ToolCalls,
-		ToolFanout:   sess.GetToolFanout(),
+		// Token ceilings limit what the provider processes anew. Prompt
+		// tokens served from its cache are re-sent on every request of an
+		// agent session and do not count toward them.
+		TokensIn:   max(snap.TokensIn-snap.TokensCached, 0),
+		TokensOut:  snap.TokensOut,
+		ToolCalls:  snap.ToolCalls,
+		ToolFanout: sess.GetToolFanout(),
 	}
 
 	violations := p.policy.Evaluate(metrics)
@@ -806,43 +872,17 @@ func (p *Proxy) isStreamingRequest(r *http.Request, body []byte) bool {
 
 // createBackendRequest creates a new request to the backend
 func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *router.Backend) *http.Request {
-	targetURL := *backend.URL
-	targetURL.Path = r.URL.Path
-	targetURL.RawQuery = r.URL.RawQuery
+	targetURL := router.ForwardURL(backend.URL, r.URL)
 
 	req, _ := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(body))
 
 	// Copy headers (excluding ELIDA internal headers and compression)
 	for key, values := range r.Header {
-		// Strip ELIDA proxy auth header - don't leak to backend
-		if strings.EqualFold(key, "X-Elida-API-Key") {
-			continue
-		}
-		// Strip Accept-Encoding to get uncompressed responses
-		// (we don't decompress, so compressed data would be garbled)
-		if strings.EqualFold(key, "Accept-Encoding") {
-			continue
-		}
 		for _, value := range values {
 			req.Header.Add(key, value)
 		}
 	}
-
-	// Inject backend API key if configured (enables keyless clients)
-	if backend.APIKey != "" {
-		switch backend.Type {
-		case "anthropic":
-			req.Header.Set("x-api-key", backend.APIKey)
-		case "openai", "groq":
-			req.Header.Set("Authorization", "Bearer "+backend.APIKey)
-		default:
-			// For unknown types, try both common patterns
-			if req.Header.Get("x-api-key") == "" && req.Header.Get("Authorization") == "" {
-				req.Header.Set("Authorization", "Bearer "+backend.APIKey)
-			}
-		}
-		slog.Debug("injected backend API key", "backend", backend.Name, "type", backend.Type)
-	}
+	prepareBackendHeaders(req.Header, backend)
 
 	// Set host header
 	req.Host = backend.URL.Host
@@ -850,17 +890,89 @@ func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *rout
 	return req
 }
 
-// handleStandard handles non-streaming requests
-func (p *Proxy) handleStandard(w http.ResponseWriter, req *http.Request, sess *session.Session, backend *router.Backend) (int, int64) {
+// prepareBackendHeaders makes a header set copied from the client fit to send
+// to backend: it strips headers that belong to ELIDA or that it cannot
+// handle, and injects the backend's own API key when one is configured.
+func prepareBackendHeaders(h http.Header, backend *router.Backend) {
+	// Strip ELIDA proxy auth header - don't leak to backend
+	h.Del("X-Elida-API-Key")
+	// Strip Accept-Encoding to get uncompressed responses
+	// (we don't decompress, so compressed data would be garbled)
+	h.Del("Accept-Encoding")
+
+	// Inject backend API key if configured (enables keyless clients)
+	if backend.APIKey != "" {
+		switch backend.Type {
+		case "anthropic":
+			h.Set("x-api-key", backend.APIKey)
+		case "openai", "groq":
+			h.Set("Authorization", "Bearer "+backend.APIKey)
+		default:
+			// For unknown types, try both common patterns
+			if h.Get("x-api-key") == "" && h.Get("Authorization") == "" {
+				h.Set("Authorization", "Bearer "+backend.APIKey)
+			}
+		}
+		slog.Debug("injected backend API key", "backend", backend.Name, "type", backend.Type)
+	}
+}
+
+// isModelListRequest reports whether r is a GET for a model listing or one
+// model's details: a path ending in /models or /models/<id>.
+func isModelListRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	n := len(segs)
+	return segs[n-1] == "models" || (n >= 2 && segs[n-2] == "models")
+}
+
+// forwardWithoutSession forwards a probe to the backend and relays its
+// status, headers and body, outside any session.
+func (p *Proxy) forwardWithoutSession(w http.ResponseWriter, r *http.Request, backend *router.Backend) {
+	resp, err := backend.Transport.RoundTrip(p.createBackendRequest(r, nil, backend).WithContext(r.Context()))
+	if err != nil {
+		slog.Warn("probe request to backend failed", "backend", backend.Name, "method", r.Method, "path", r.URL.Path, "error", err)
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	for key, values := range resp.Header {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	if r.Method != http.MethodHead {
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			slog.Warn("probe response copy failed", "path", r.URL.Path, "error", err)
+		}
+	}
+}
+
+// handleStandard handles non-streaming requests. req is the request built for
+// backend; clientReq is the request as the client sent it, which failover
+// re-addresses to another backend.
+func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Request, sess *session.Session, backend *router.Backend) (int, int64) {
 	resp, err := backend.Transport.RoundTrip(req)
 
 	// Check for failover conditions
-	failureType := DetectFailure(resp, err)
+	clientFormat := clientFormatOf(clientReq, backend)
+	failureType := p.detectFailure(resp, err)
+	if failureType == FailureNone && unusableCrossFormatReply(resp) {
+		failureType = FailureServerError
+	}
 	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
-		statusCode, bytesOut, retried := p.attemptFailover(w, req, sess, backend, failureType)
+		statusCode, bytesOut, retried := p.attemptFailover(w, failoverRequest(req, clientReq), sess, backend, clientFormat, failureType)
 		if retried {
+			// The failed backend's reply was replaced; give its
+			// connection back.
+			closeResponse(resp)
 			return statusCode, bytesOut
 		}
+	}
+	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() && !rateLimitedWithRetryAfter(resp) {
 		// Failover was attempted but never produced a usable response: every
 		// candidate was exhausted, skipped as model-incompatible (see
 		// ResolveFailoverModel), or an internal failover step failed. Do NOT
@@ -876,8 +988,11 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req *http.Request, sess *s
 			"original_backend", backend.Name,
 			"failed_backends", sess.GetFailedBackends(),
 		)
-		return p.writeFailoverExhaustedResponse(w)
+		return p.writeFailoverExhaustedResponse(w, clientFormat)
 	}
+	// A rate limit nothing else could take is relayed below as the provider
+	// sent it, Retry-After included, so the client waits as long as asked.
+	translateReply(resp)
 
 	if err != nil {
 		slog.Error("backend request failed",
@@ -937,14 +1052,12 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req *http.Request, sess *s
 	sess.AddBytes(0, int64(len(responseBody)))
 
 	// Extract token usage from response
-	if tokenUsage := ExtractTokenUsage(responseBody); tokenUsage != nil {
-		sess.AddTokens(tokenUsage.PromptTokens, tokenUsage.CompletionTokens)
-	}
+	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp)
 
 	// Extract tool calls from response (when model decides to call tools)
 	if toolCalls := ExtractToolCallsFromResponse(responseBody); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 		}
 		// Evaluate tool calls against tool call policy rules
 		if p.policy != nil {
@@ -964,6 +1077,7 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req *http.Request, sess *s
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, string(responseBody), resp.StatusCode)
+		p.recordAssistantTurn(sess, string(responseBody), backend.Name)
 	}
 
 	// Log response (truncated for large responses)
@@ -978,9 +1092,46 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req *http.Request, sess *s
 	return resp.StatusCode, int64(len(responseBody))
 }
 
-// handleStreaming handles streaming responses (SSE and NDJSON)
-func (p *Proxy) handleStreaming(w http.ResponseWriter, req *http.Request, sess *session.Session, backend *router.Backend) (int, int64) {
-	resp, err := backend.Transport.RoundTrip(req)
+// handleStreaming handles streaming responses (SSE and NDJSON). req is the
+// request built for backend; clientReq is the request as the client sent it,
+// which failover re-addresses to another backend.
+func (p *Proxy) handleStreaming(w http.ResponseWriter, req, clientReq *http.Request, sess *session.Session, backend *router.Backend) (int, int64) {
+	// A stream's headers arrive as soon as the backend starts answering, so
+	// a backend that has sent none within first_byte_timeout is hung. The
+	// limit travels with the request to every fallback tried for it.
+	if p.failover != nil && p.failover.IsEnabled() {
+		req = withFirstByteLimit(req, p.failover.FirstByteTimeout())
+	}
+	resp, err := roundTripWithin(backend.Transport, req)
+
+	// Nothing has reached the client yet, so a failed backend can still be
+	// swapped for a fallback whose stream is relayed in its place.
+	failureType := p.detectFailure(resp, err)
+	if failureType == FailureNone && unusableCrossFormatReply(resp) {
+		failureType = FailureServerError
+	}
+	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
+		clientFormat := clientFormatOf(clientReq, backend)
+		fallbackResp, fallbackBackend, ok := p.nextFailoverResponse(failoverRequest(req, clientReq), sess, backend, clientFormat, failureType, nil)
+		switch {
+		case ok:
+			closeResponse(resp)
+			resp, err, backend = fallbackResp, nil, fallbackBackend
+		case rateLimitedWithRetryAfter(resp):
+			// Nothing else could take it: relay the provider's own 429,
+			// Retry-After included, so the client waits as long as asked.
+		default:
+			closeResponse(resp)
+			slog.Warn("failover exhausted: no backend could serve the stream",
+				"session_id", sess.ID,
+				"original_backend", backend.Name,
+				"failed_backends", sess.GetFailedBackends(),
+			)
+			return p.writeFailoverExhaustedResponse(w, clientFormat)
+		}
+	}
+	translateReply(resp)
+
 	if err != nil {
 		slog.Error("backend request failed",
 			"session_id", sess.ID,
@@ -1056,6 +1207,13 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 
 	responseBody := buffer.String()
 
+	// A streaming request can be answered with one JSON body.
+	tokenUsage := streamedTokenUsage(responseBody)
+	if tokenUsage == nil {
+		tokenUsage = ExtractTokenUsage(buffer.Bytes())
+	}
+	addTokenUsage(sess, tokenUsage, resp)
+
 	// Scan accumulated response against policy rules
 	if p.policy != nil && len(responseBody) > 0 {
 		if result := p.policy.EvaluateResponseContent(sess.ID, responseBody); result != nil {
@@ -1087,7 +1245,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	if p.policy != nil && len(responseBody) > 0 {
 		if toolCalls := ExtractToolCallsFromResponse([]byte(responseBody)); len(toolCalls) > 0 {
 			for _, tc := range toolCalls {
-				sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+				sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 			}
 			policyToolCalls := proxyToolCallsToPolicyToolCalls(toolCalls)
 			if result := p.policy.EvaluateToolCalls(sess.ID, policyToolCalls); result != nil {
@@ -1108,6 +1266,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseBody, resp.StatusCode)
+		p.recordAssistantTurn(sess, responseBody, backend.Name)
 	}
 
 	// Copy response headers and send buffered content
@@ -1162,6 +1321,11 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 
 	var totalBytes int64
 	var chunks []string // For logging and capture
+	reply := p.newReplyCollector()
+	// Count the reply's tokens however the stream ends: a reply cut short by
+	// a block, a kill or the client leaving was still paid for.
+	var usage streamUsage
+	defer func() { addTokenUsage(sess, usage.Usage(), resp) }()
 	buf := make([]byte, streamReadBufSize)
 
 	for {
@@ -1210,6 +1374,9 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 				}
 				// Just flagged - continue streaming, will capture at end
 			}
+
+			reply.Write(chunk)
+			usage.Write(chunk)
 
 			// Store chunk for logging (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1270,6 +1437,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, reconstructed, resp.StatusCode)
+		p.recordStreamedAssistantTurn(sess, reply, reconstructed, backend.Name)
 	}
 
 	// Capture response for flagged sessions
@@ -1309,6 +1477,11 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 
 	// Buffer for collecting chunks for logging and async scanning
 	var chunks []string
+	reply := p.newReplyCollector()
+	// Count the reply's tokens however the stream ends: a reply cut short by
+	// a block, a kill or the client leaving was still paid for.
+	var usage streamUsage
+	defer func() { addTokenUsage(sess, usage.Usage(), resp) }()
 	var totalBytes int64
 
 	// Read and forward chunks
@@ -1322,7 +1495,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 			abortContent := joinChunks(chunks)
 			if toolCalls := ExtractToolCallsFromResponse([]byte(abortContent)); len(toolCalls) > 0 {
 				for _, tc := range toolCalls {
-					sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+					sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 				}
 			}
 			abortSnap := sess.Snapshot()
@@ -1335,6 +1508,9 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 		if n > 0 {
 			totalBytes += int64(n)
 			chunk := buf[:n]
+
+			reply.Write(chunk)
+			usage.Write(chunk)
 
 			// Store chunk for logging and async scanning (limit stored chunks)
 			maxChunks := p.maxCapturedChunks()
@@ -1383,13 +1559,14 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseContent, resp.StatusCode)
+		p.recordStreamedAssistantTurn(sess, reply, responseContent, backend.Name)
 	}
 
 	// Record tool calls on the live session before launching the async goroutine
 	// to avoid mutating session state from a detached goroutine
 	if toolCalls := ExtractToolCallsFromResponse([]byte(responseContent)); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCall(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 		}
 	}
 
@@ -1576,24 +1753,125 @@ func (p *Proxy) writeBlockedResponse(w http.ResponseWriter, message string, term
 	return http.StatusForbidden, int64(len(body))
 }
 
-// writeFailoverExhaustedResponse writes a JSON 502 response indicating that
-// failover was attempted for this request but no backend could serve it -
-// either the retry-depth safety valve tripped, or the failover controller
-// ran out of viable candidates (including candidates skipped for having no
-// compatible model, see ResolveFailoverModel). Callers use this instead of
-// forwarding the last-attempted backend's raw response, which would
-// otherwise be indistinguishable from failover being disabled entirely.
-func (p *Proxy) writeFailoverExhaustedResponse(w http.ResponseWriter) (int, int64) {
+// failoverExhaustedMessage is what a client reads when no backend could
+// serve its request. It names failover_exhausted so the error can be told
+// apart from a provider's own.
+const failoverExhaustedMessage = "All backends unavailable (failover_exhausted)"
+
+// statusOverloaded is Anthropic's "overloaded" status, which net/http has no
+// name for.
+const statusOverloaded = 529
+
+// writeFailoverExhaustedResponse tells the client that failover was
+// attempted for this request but no backend could serve it - either the
+// retry-depth safety valve tripped, or the failover controller ran out of
+// viable candidates (including candidates skipped for having no compatible
+// model, see ResolveFailoverModel). Callers use this instead of forwarding
+// the last-attempted backend's raw response.
+//
+// The error is written in clientFormat's own shape with a status that
+// format's SDKs retry (an Anthropic overloaded_error with 529, otherwise a
+// 503), so the agent's own retry logic applies.
+func (p *Proxy) writeFailoverExhaustedResponse(w http.ResponseWriter, clientFormat string) (int, int64) {
+	status := http.StatusServiceUnavailable
+	var payload any
+	switch clientFormat {
+	case "anthropic":
+		status = statusOverloaded
+		payload = map[string]any{
+			"type":  "error",
+			"error": map[string]string{"type": "overloaded_error", "message": failoverExhaustedMessage},
+		}
+	case "ollama":
+		payload = map[string]string{"error": failoverExhaustedMessage}
+	default:
+		payload = map[string]any{
+			"error": map[string]any{
+				"message": failoverExhaustedMessage,
+				"type":    "server_error",
+				"param":   nil,
+				"code":    "failover_exhausted",
+			},
+		}
+	}
+	body, _ := json.Marshal(payload)
 	w.Header().Set("Content-Type", "application/json")
-	body, _ := json.Marshal(map[string]string{
-		"error":   "failover_exhausted",
-		"message": "All backends unavailable",
-	})
-	w.WriteHeader(http.StatusBadGateway)
+	w.WriteHeader(status)
 	if _, err := w.Write(body); err != nil {
 		slog.Warn("write failed", "context", "failover_exhausted_response", "error", err)
 	}
-	return http.StatusBadGateway, int64(len(body))
+	return status, int64(len(body))
+}
+
+// detectFailure is DetectFailure with the failover settings applied.
+func (p *Proxy) detectFailure(resp *http.Response, err error) FailureType {
+	if p.failover != nil {
+		return p.failover.DetectFailure(resp, err)
+	}
+	return DetectFailure(resp, err)
+}
+
+// rateLimitedWithRetryAfter reports whether resp is a 429 that tells the
+// client how long to wait.
+func rateLimitedWithRetryAfter(resp *http.Response) bool {
+	return resp != nil && resp.StatusCode == http.StatusTooManyRequests && resp.Header.Get("Retry-After") != ""
+}
+
+func closeResponse(resp *http.Response) {
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+}
+
+// firstByteLimitKey carries failover.first_byte_timeout on a request's
+// context.
+type firstByteLimitKey struct{}
+
+// withFirstByteLimit returns req limited to wait limit for response headers
+// from each backend it is sent to. A limit of 0 leaves req as it is.
+func withFirstByteLimit(req *http.Request, limit time.Duration) *http.Request {
+	if limit <= 0 {
+		return req
+	}
+	return req.WithContext(context.WithValue(req.Context(), firstByteLimitKey{}, limit))
+}
+
+// roundTripWithin sends req and gives up with errFirstByteTimeout when the
+// backend has sent no response headers within the request's first-byte
+// limit. Once headers have arrived the limit is over: the body can take as
+// long as it takes.
+func roundTripWithin(rt http.RoundTripper, req *http.Request) (*http.Response, error) {
+	limit, _ := req.Context().Value(firstByteLimitKey{}).(time.Duration)
+	if limit <= 0 {
+		return rt.RoundTrip(req)
+	}
+	ctx, cancel := context.WithCancelCause(req.Context())
+	timer := time.AfterFunc(limit, func() { cancel(errFirstByteTimeout) })
+	resp, err := rt.RoundTrip(req.WithContext(ctx))
+	if !timer.Stop() {
+		// The limit passed. Whatever arrived since is on a canceled request.
+		closeResponse(resp)
+		return nil, fmt.Errorf("%w (%s)", errFirstByteTimeout, limit)
+	}
+	if err != nil {
+		cancel(nil)
+		return nil, err
+	}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
+}
+
+// cancelOnClose releases a response's request context when its body is
+// closed.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelCauseFunc
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel(nil)
+	return err
 }
 
 // ReverseProxy creates a standard reverse proxy using the default backend
@@ -1608,128 +1886,82 @@ func (p *Proxy) ReverseProxy() *httputil.ReverseProxy {
 	}
 }
 
-// attemptFailover tries to failover to another backend after a failure
-// Returns (statusCode, bytesOut, retried) where retried indicates if failover was attempted
-func (p *Proxy) attemptFailover(w http.ResponseWriter, originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, failureType FailureType) (int, int64, bool) {
-	return p.attemptFailoverWithDepth(w, originalReq, sess, failedBackend, failureType, 0)
+// failoverRequest returns the request failover starts from: the client's own
+// URL and headers, so nothing the primary backend's request added (its base
+// path, its injected API key) carries over to a fallback. The body is the
+// client's own too when it can be re-read (a pinned session's backend request
+// carries the pinned backend's model name), otherwise backendReq's, which
+// GetBody re-reads after the failed attempt.
+func failoverRequest(backendReq, clientReq *http.Request) *http.Request {
+	out := backendReq.Clone(backendReq.Context())
+	u := *clientReq.URL
+	out.URL = &u
+	out.Header = clientReq.Header.Clone()
+	if clientReq.GetBody != nil {
+		if body, err := clientReq.GetBody(); err == nil {
+			out.Body, out.GetBody = body, clientReq.GetBody
+		}
+	}
+	return out
 }
 
-func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, failureType FailureType, depth int) (int, int64, bool) {
-	if depth >= maxFailoverRetries {
-		slog.Error("failover exhausted max retries",
-			"session_id", sess.ID,
-			"max_retries", maxFailoverRetries,
-			"last_backend", failedBackend.Name,
-		)
-		statusCode, bytesOut := p.writeFailoverExhaustedResponse(w)
-		return statusCode, bytesOut, true
+// pinnedBackend returns the backend a failed-over session is pinned to and
+// the request body addressed to it, when the pin applies to this request.
+// A pin to the routed backend itself is dropped: the session is back where
+// routing puts it. A pin that cannot serve the request (the backend is gone,
+// speaks another API, or has no compatible model) is ignored for the request.
+func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *http.Request, body []byte) (*router.Backend, []byte, bool) {
+	name := sess.GetPinnedBackend()
+	if name == "" {
+		return nil, nil, false
 	}
-	ctx := originalReq.Context()
+	if name == routed.Name {
+		sess.SetPinnedBackend("")
+		return nil, nil, false
+	}
+	if p.failover == nil || !p.failover.IsEnabled() {
+		return nil, nil, false
+	}
+	model := extractModelFromBody(body)
+	clientFormat := apiFormat(routed.Type)
+	chat := isChatRequest(r, clientFormat)
+	if other, found := p.router.GetBackend(name); found && apiFormat(other.Type) != clientFormat && !chat {
+		// Only the chat call goes to a backend of another API.
+		return nil, nil, false
+	}
+	if !p.canFailOverTo(sess, name, clientFormat, model, int64(len(body)), chat) {
+		return nil, nil, false
+	}
+	pinned, _ := p.router.GetBackend(name)
+	if apiFormat(pinned.Type) != clientFormat {
+		// Translated when the backend request is built.
+		return pinned, body, true
+	}
+	newModel, _ := ResolveFailoverModel(model, pinned)
 
-	// Get next available backend
-	fallbackInfo, err := p.failover.HandleFailover(ctx, sess, failedBackend.Name, failureType)
+	src := r.Clone(r.Context())
+	src.Body = io.NopCloser(bytes.NewReader(body))
+	rebuilt, err := GetRehydrator(pinned.Type).Rehydrate(sess.Serialize(), src, newModel)
 	if err != nil {
-		slog.Warn("failover failed",
-			"session_id", sess.ID,
-			"failed_backend", failedBackend.Name,
-			"error", err,
-		)
-		return 0, 0, false
+		slog.Warn("pinned backend skipped: cannot address the request to it", "session_id", sess.ID, "backend", name, "error", err)
+		return nil, nil, false
 	}
+	pinnedBody, err := io.ReadAll(rebuilt.Body)
+	if err != nil {
+		return nil, nil, false
+	}
+	slog.Debug("request sent to the session's pinned backend", "session_id", sess.ID, "routed", routed.Name, "pinned", name)
+	return pinned, pinnedBody, true
+}
 
-	// Get the actual backend from the router
-	fallbackBackend, ok := p.router.GetBackend(fallbackInfo.Name)
+// attemptFailover tries to failover to another backend after a failure and
+// writes the first successful fallback's response, buffered, to w.
+// Returns (statusCode, bytesOut, retried); retried is false when no fallback
+// could serve the request and nothing was written.
+func (p *Proxy) attemptFailover(w http.ResponseWriter, originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, clientFormat string, failureType FailureType) (int, int64, bool) {
+	resp, fallbackBackend, ok := p.nextFailoverResponse(originalReq, sess, failedBackend, clientFormat, failureType, nil)
 	if !ok {
-		slog.Error("failover backend not found in router",
-			"session_id", sess.ID,
-			"backend", fallbackInfo.Name,
-		)
 		return 0, 0, false
-	}
-
-	// Resolve which model to send to the target backend before doing
-	// anything else - never send a request the backend can't understand.
-	originalModel, err := originalModelFromRequest(originalReq)
-	if err != nil {
-		slog.Error("failed to read original request for failover model resolution",
-			"session_id", sess.ID,
-			"target_backend", fallbackBackend.Name,
-			"error", err,
-		)
-		return 0, 0, false
-	}
-
-	newModel, ok := ResolveFailoverModel(originalModel, fallbackBackend)
-	if !ok {
-		slog.Error("failover skipped backend: no compatible model",
-			"session_id", sess.ID,
-			"original_model", originalModel,
-			"backend", fallbackBackend.Name,
-		)
-		sess.AddFailedBackend(fallbackBackend.Name)
-		return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, failureType, depth+1)
-	}
-
-	// Get session state for rehydration
-	state := sess.Serialize()
-
-	// Get the appropriate rehydrator for the target backend
-	rehydrator := GetRehydrator(fallbackInfo.Type)
-
-	// Rehydrate the request with full conversation history, carrying the
-	// resolved target model
-	newReq, err := rehydrator.Rehydrate(state, originalReq, newModel)
-	if err != nil {
-		slog.Error("failed to rehydrate request for failover",
-			"session_id", sess.ID,
-			"target_backend", fallbackInfo.Name,
-			"error", err,
-		)
-		return 0, 0, false
-	}
-
-	// Update request URL for new backend
-	newReq.URL.Scheme = fallbackBackend.URL.Scheme
-	newReq.URL.Host = fallbackBackend.URL.Host
-	newReq.Host = fallbackBackend.URL.Host
-
-	slog.Info("executing failover request",
-		"session_id", sess.ID,
-		"from_backend", failedBackend.Name,
-		"to_backend", fallbackInfo.Name,
-		"messages", len(state.Messages),
-	)
-
-	// Record the backend switch
-	sess.RecordBackend(fallbackInfo.Name)
-
-	// Execute request on new backend
-	resp, err := fallbackBackend.Transport.RoundTrip(newReq)
-	if err != nil {
-		// Failover also failed - check if we should try another
-		failureType := DetectFailure(resp, err)
-		if failureType != FailureNone {
-			// Try next fallback
-			return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, failureType, depth+1)
-		}
-		slog.Error("failover request failed",
-			"session_id", sess.ID,
-			"backend", fallbackInfo.Name,
-			"error", err,
-		)
-		http.Error(w, "Backend unavailable after failover", http.StatusBadGateway)
-		return http.StatusBadGateway, 0, true
-	}
-
-	// A fallback that responds without a transport error can still fail at
-	// the HTTP layer (5xx, or 429 without Retry-After) - the same failure
-	// modes DetectFailure already checks for the initial backend and for
-	// fallback transport errors above. Forwarding it straight to the client
-	// would be inconsistent with how transport errors are handled (they
-	// recurse to the next backend); chain to the next fallback instead.
-	if failureType := DetectFailure(resp, nil); failureType != FailureNone {
-		_ = resp.Body.Close()
-		return p.attemptFailoverWithDepth(w, originalReq, sess, fallbackBackend, failureType, depth+1)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -1754,9 +1986,7 @@ func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *htt
 	sess.AddBytes(0, int64(len(responseBody)))
 
 	// Extract token usage from response
-	if tokenUsage := ExtractTokenUsage(responseBody); tokenUsage != nil {
-		sess.AddTokens(tokenUsage.PromptTokens, tokenUsage.CompletionTokens)
-	}
+	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp)
 
 	// Write response
 	w.WriteHeader(resp.StatusCode)
@@ -1766,12 +1996,266 @@ func (p *Proxy) attemptFailoverWithDepth(w http.ResponseWriter, originalReq *htt
 
 	slog.Info("failover request completed",
 		"session_id", sess.ID,
-		"backend", fallbackInfo.Name,
+		"backend", fallbackBackend.Name,
 		"status", resp.StatusCode,
 		"bytes", len(responseBody),
 	)
 
 	return resp.StatusCode, int64(len(responseBody)), true
+}
+
+// apiFormat names the wire API a backend type speaks. A backend serves
+// requests of another format only through cross-format failover, which
+// translates between the Anthropic and OpenAI chat calls (cross_format.go).
+func apiFormat(backendType string) string {
+	switch backendType {
+	case "anthropic", "ollama":
+		return backendType
+	default:
+		return "openai"
+	}
+}
+
+// nextFailoverResponse retries originalReq on fallback backends until one
+// answers without failing, and returns that answer unread together with the
+// backend that gave it. ok is false when no fallback could serve the request.
+// clientFormat is the API format the client speaks; a fallback of another
+// format is used only when cross-format failover allows it, and its reply
+// comes back already translated.
+func (p *Proxy) nextFailoverResponse(originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, clientFormat string, failureType FailureType, tried []string) (resp *http.Response, backend *router.Backend, ok bool) {
+	return p.failOver(originalReq, sess, failedBackend, clientFormat, failureType, tried, failedBackend.Name, failureType)
+}
+
+// failOver is nextFailoverResponse, carrying through its retries the
+// backend the session left and why.
+func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, clientFormat string, failureType FailureType, tried []string, left string, leftBecause FailureType) (resp *http.Response, backend *router.Backend, ok bool) {
+	// The backends that have failed for this request, this one last. The
+	// list lives for the request only: a backend that failed for an earlier
+	// request of the session is tried again.
+	tried = append(tried, failedBackend.Name)
+	if len(tried) > maxFailoverRetries {
+		slog.Error("failover exhausted max retries",
+			"session_id", sess.ID,
+			"max_retries", maxFailoverRetries,
+			"last_backend", failedBackend.Name,
+		)
+		return nil, nil, false
+	}
+	ctx := originalReq.Context()
+	chat := isChatRequest(originalReq, clientFormat)
+
+	// Read the model up front: which backends can take over depends on it.
+	originalModel, bodySize, err := originalModelAndSize(originalReq)
+	if err != nil {
+		slog.Error("failed to read original request for failover model resolution",
+			"session_id", sess.ID,
+			"error", err,
+		)
+		return nil, nil, false
+	}
+
+	// Get next available backend that can serve this request. Backends that
+	// cannot are passed over here, before selection, so they are neither
+	// contacted nor counted as failed attempts.
+	// A request that cannot be translated for a backend of another API is
+	// one that backend cannot serve, like any other.
+	var body []byte
+	translatedFor := map[string]*translate.Request{}
+	fallbackInfo, err := p.failover.NextFallback(ctx, sess, tried, failureType, func(candidate *Backend) bool {
+		if !p.canFailOverTo(sess, candidate.Name, clientFormat, originalModel, bodySize, chat) {
+			return false
+		}
+		backend, _ := p.router.GetBackend(candidate.Name)
+		if apiFormat(backend.Type) == clientFormat {
+			return true
+		}
+		var skip error
+		if body == nil {
+			body, skip = clientBody(originalReq)
+		}
+		var tr *translate.Request
+		if skip == nil {
+			tr, skip = translateRequest(body, backend, clientFormat)
+		}
+		if skip != nil {
+			slog.Warn("failover skipped backend: the request could not be translated for it",
+				"session_id", sess.ID,
+				"backend", candidate.Name,
+				"error", skip,
+			)
+			return false
+		}
+		translatedFor[candidate.Name] = tr
+		return true
+	})
+	if err != nil {
+		slog.Warn("failover failed",
+			"session_id", sess.ID,
+			"failed_backend", failedBackend.Name,
+			"error", err,
+		)
+		return nil, nil, false
+	}
+
+	// Get the actual backend from the router
+	fallbackBackend, ok := p.router.GetBackend(fallbackInfo.Name)
+	if !ok {
+		slog.Error("failover backend not found in router",
+			"session_id", sess.ID,
+			"backend", fallbackInfo.Name,
+		)
+		return nil, nil, false
+	}
+
+	// Resolve which model to send to the target backend - never send a
+	// request the backend can't understand.
+	newModel, ok := ResolveFailoverModel(originalModel, fallbackBackend)
+	if !ok {
+		slog.Error("failover backend has no compatible model",
+			"session_id", sess.ID,
+			"original_model", originalModel,
+			"backend", fallbackBackend.Name,
+		)
+		return nil, nil, false
+	}
+
+	// Get session state for rehydration
+	state := sess.Serialize()
+
+	translated := apiFormat(fallbackBackend.Type) != clientFormat
+	var newReq *http.Request
+	if translated {
+		newReq, err = newCrossFormatRequest(originalReq.Context(), translatedFor[fallbackInfo.Name], fallbackBackend, clientFormat, sess, len(body))
+		if err != nil {
+			slog.Error("failed to address the translated request for failover",
+				"session_id", sess.ID,
+				"target_backend", fallbackInfo.Name,
+				"error", err,
+			)
+			return nil, nil, false
+		}
+	} else {
+		// Rehydrate the request with full conversation history, carrying
+		// the resolved target model
+		newReq, err = GetRehydrator(fallbackInfo.Type).Rehydrate(state, originalReq, newModel)
+		if err != nil {
+			slog.Error("failed to rehydrate request for failover",
+				"session_id", sess.ID,
+				"target_backend", fallbackInfo.Name,
+				"error", err,
+			)
+			return nil, nil, false
+		}
+
+		// Address the fallback the way normal forwarding does: under its
+		// base path, with its own API key and without ELIDA's own headers.
+		// The request it replaces may have been a translated one.
+		newReq = newReq.WithContext(withoutCrossFormat(newReq.Context()))
+		newReq.URL = router.ForwardURL(fallbackBackend.URL, originalReq.URL)
+		newReq.Host = fallbackBackend.URL.Host
+		prepareBackendHeaders(newReq.Header, fallbackBackend)
+	}
+
+	slog.Info("executing failover request",
+		"session_id", sess.ID,
+		"from_backend", failedBackend.Name,
+		"to_backend", fallbackInfo.Name,
+		"messages", len(state.Messages),
+	)
+
+	// Record the backend switch
+	sess.RecordBackend(fallbackInfo.Name)
+
+	// Execute request on new backend
+	resp, err = roundTripWithin(fallbackBackend.Transport, newReq)
+	if err != nil {
+		// Failover also failed - check if we should try another
+		failureType := p.detectFailure(resp, err)
+		if failureType != FailureNone {
+			// Try next fallback
+			return p.failOver(originalReq, sess, fallbackBackend, clientFormat, failureType, tried, left, leftBecause)
+		}
+		slog.Error("failover request failed",
+			"session_id", sess.ID,
+			"backend", fallbackInfo.Name,
+			"error", err,
+		)
+		return nil, nil, false
+	}
+
+	// A fallback that responds without a transport error can still fail at
+	// the HTTP layer (5xx, or 429 without Retry-After) - the same failure
+	// modes DetectFailure already checks for the initial backend and for
+	// fallback transport errors above. Forwarding it straight to the client
+	// would be inconsistent with how transport errors are handled (they
+	// recurse to the next backend); chain to the next fallback instead.
+	if failureType := p.detectFailure(resp, nil); failureType != FailureNone {
+		_ = resp.Body.Close()
+		return p.failOver(originalReq, sess, fallbackBackend, clientFormat, failureType, tried, left, leftBecause)
+	}
+	// A backend of another API that gave no usable reply is misconfigured,
+	// not a place to move the session to.
+	if unusableCrossFormatReply(resp) {
+		slog.Warn("failover backend of another API gave no usable reply",
+			"session_id", sess.ID,
+			"backend", fallbackBackend.Name,
+			"status", resp.StatusCode,
+		)
+		_ = resp.Body.Close()
+		return p.failOver(originalReq, sess, fallbackBackend, clientFormat, FailureServerError, tried, left, leftBecause)
+	}
+	// The session stays on the backend that answered: its later requests go
+	// straight there.
+	sess.SetPinnedBackend(fallbackBackend.Name)
+	sess.AddFailoverEvent(session.FailoverEvent{
+		Time: time.Now(), From: left, To: fallbackBackend.Name, Reason: leftBecause.String(), Translated: translated,
+	})
+	return resp, fallbackBackend, true
+}
+
+// canFailOverTo reports whether the named backend can serve a request that
+// arrived in clientFormat for originalModel with a body of bodyBytes; chat
+// says whether it is the chat call. A request is never sent to a backend
+// that has no model compatible with the one requested or whose context
+// window is smaller than the request. It is sent to a backend that speaks
+// another API only translated, which takes the operator's approval, a key
+// of the backend's own, and a request that can be translated.
+func (p *Proxy) canFailOverTo(sess *session.Session, name, clientFormat, originalModel string, bodyBytes int64, chat bool) bool {
+	backend, ok := p.router.GetBackend(name)
+	if !ok {
+		return false
+	}
+	if format := apiFormat(backend.Type); format != clientFormat {
+		if ok, why := p.crossFormatAllowed(backend, clientFormat, chat); !ok {
+			slog.Warn("failover skipped backend: "+why,
+				"session_id", sess.ID,
+				"backend", name,
+				"backend_format", format,
+				"client_format", clientFormat,
+			)
+			return false
+		}
+	}
+	if _, ok := ResolveFailoverModel(originalModel, backend); !ok {
+		slog.Warn("failover skipped backend: no compatible model",
+			"session_id", sess.ID,
+			"original_model", originalModel,
+			"backend", name,
+		)
+		return false
+	}
+	if backend.ContextWindow > 0 {
+		if need := sess.EstimatePromptTokens(bodyBytes); need > int64(backend.ContextWindow) {
+			slog.Warn("failover skipped backend: request larger than its context window",
+				"session_id", sess.ID,
+				"backend", name,
+				"estimated_tokens", need,
+				"context_window", backend.ContextWindow,
+			)
+			return false
+		}
+	}
+	return true
 }
 
 // isHealthEndpoint returns true if the path is a health check endpoint
@@ -1930,6 +2414,9 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		RequestCount: snap.RequestCount,
 		BytesIn:      snap.BytesIn,
 		BytesOut:     snap.BytesOut,
+		TokensIn:     snap.TokensIn,
+		TokensOut:    snap.TokensOut,
+		TokensCached: snap.TokensCached,
 		Backend:      backendName,
 		ClientAddr:   snap.ClientAddr,
 		// Shadow decisions carry no content, so they need no redaction.
@@ -1937,6 +2424,10 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		// Shadow correlation matches carry no content either. This is a
 		// mid-session save; the session-end save replaces it.
 		CorrelationShadow: storage.CorrelationShadowFromSession(snap.CorrelationShadow),
+		// The failover record carries backend names, reasons and counts,
+		// no content.
+		FailoverEvents:     snap.FailoverEvents,
+		TranslationDropped: snap.TranslationDropped,
 	}
 
 	// Add captured content
@@ -1951,6 +2442,24 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		})
 	}
 
+	// In capture-all mode the buffer holds every forwarded request in full;
+	// keep the fuller copy of each. This is a mid-session save, so the buffer
+	// is read, not emptied.
+	if p.captureAll && p.captureBuffer != nil {
+		var all []storage.CapturedRequest
+		for _, c := range p.captureBuffer.PeekContent(sess.ID) {
+			all = append(all, storage.CapturedRequest{
+				Timestamp:    c.Timestamp,
+				Method:       c.Method,
+				Path:         c.Path,
+				RequestBody:  c.RequestBody,
+				ResponseBody: c.ResponseBody,
+				StatusCode:   c.StatusCode,
+			})
+		}
+		record.CapturedContent = storage.MergeCaptures(all, record.CapturedContent)
+	}
+
 	// Add violations
 	for _, v := range flaggedData.Violations {
 		record.Violations = append(record.Violations, storage.Violation{
@@ -1962,9 +2471,11 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 			EventCategory: v.EventCategory,
 			FrameworkRef:  v.FrameworkRef,
 			SourceRole:    v.SourceRole,
-			EvidenceOnly:  v.EvidenceOnly,
-			EventID:       v.EventID,
-			Timestamp:     v.Timestamp,
+			// The severity the engine shows while the session is live.
+			EffectiveSeverity: string(v.EffectiveSeverity),
+			EvidenceOnly:      v.EvidenceOnly,
+			EventID:           v.EventID,
+			Timestamp:         v.Timestamp,
 			// Decision metadata carries no content, so it needs no redaction.
 			Semantic: storage.SemanticEvidenceFromPolicy(v.Semantic),
 			// Match evidence carries no content either.

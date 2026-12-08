@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { formatDuration, formatDurationStr, formatBytes, truncateId } from './utils'
+import { formatDuration, formatDurationStr, formatBytes, truncateId, userAgentInfo, formatRisk } from './utils'
 
 describe('formatDuration', () => {
   it('returns dash for 0', () => {
@@ -93,17 +93,66 @@ describe('truncateId', () => {
     expect(truncateId(undefined)).toBe('-')
   })
 
-  it('truncates long IDs with default length', () => {
-    expect(truncateId('abcdefghijklmnop')).toBe('abcdefgh...')
+  it('shows an ID that fits whole, with no ellipsis', () => {
+    expect(truncateId('abc')).toBe('abc')
+    expect(truncateId('suite-cc-secret')).toBe('suite-cc-secret')
+    expect(truncateId('suite-cc-instrfile')).toBe('suite-cc-instrfile')
   })
 
-  it('truncates with custom length', () => {
-    expect(truncateId('abcdefghijklmnop', 4)).toBe('abcd...')
-    expect(truncateId('abcdefghijklmnop', 12)).toBe('abcdefghijkl...')
+  // IDs from one client share a long prefix (OpenCode: ses_db63...), so the
+  // end of the ID is what tells two sessions apart.
+  it('keeps the start and the end of a long ID', () => {
+    expect(truncateId('ses_db631c428ffe0GyF02UiosYxhn')).toBe('ses_db63…iosYxhn')
+    expect(truncateId('ses_db634ae67ffe1HhiRAD39wki6S')).not.toBe(truncateId('ses_db634a867ffe1KyA1H2yrePsNC'))
   })
 
-  it('still appends ellipsis for short IDs', () => {
-    expect(truncateId('abc')).toBe('abc...')
-    expect(truncateId('ab', 4)).toBe('ab...')
+  it('keeps more of the start with a custom length', () => {
+    expect(truncateId('ses_db631c428ffe0GyF02UiosYxhn', 12)).toBe('ses_db631c42…iosYxhn')
+    expect(truncateId('abcdefghijklmnopqrstuvwxyz', 4)).toBe('abcd…tuvwxyz')
+  })
+})
+
+describe("userAgentInfo", () => {
+  it("returns null when the session has no user agent", () => {
+    expect(userAgentInfo(undefined)).toBeNull()
+    expect(userAgentInfo({})).toBeNull()
+    expect(userAgentInfo({ user_agent: "" })).toBeNull()
+  })
+
+  it("uses the first product token as the label and keeps the full value", () => {
+    expect(userAgentInfo({ user_agent: "claude-code/2.1 (external, cli)" })).toEqual({
+      label: "claude-code/2.1",
+      full: "claude-code/2.1 (external, cli)",
+      changed: false,
+    })
+  })
+
+  it("flags a user agent that changed during the session", () => {
+    expect(userAgentInfo({ user_agent: "curl/8.4", user_agent_changed: "true" }).changed).toBe(true)
+    expect(userAgentInfo({ user_agent: "curl/8.4", user_agent_changed: "false" }).changed).toBe(false)
+  })
+
+  it("caps a very long single token", () => {
+    const long = "x".repeat(80)
+    expect(userAgentInfo({ user_agent: long }).label.length).toBeLessThanOrEqual(40)
+  })
+})
+
+describe("formatRisk", () => {
+  it("rounds a float score to a whole number", () => {
+    expect(formatRisk(9.999997301660365)).toBe(10)
+    expect(formatRisk(14.4)).toBe(14)
+    expect(formatRisk(14.5)).toBe(15)
+  })
+
+  it("treats missing, zero and non-numeric scores as 0", () => {
+    expect(formatRisk(0)).toBe(0)
+    expect(formatRisk(null)).toBe(0)
+    expect(formatRisk(undefined)).toBe(0)
+    expect(formatRisk("x")).toBe(0)
+  })
+
+  it("rounds a score below 0.5 down to 0 so the row can hide it", () => {
+    expect(formatRisk(0.3)).toBe(0)
   })
 })

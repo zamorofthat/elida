@@ -542,6 +542,17 @@ type BackendConfig struct {
 	Default bool     `yaml:"default"` // is this the default backend?
 	APIKey  string   `yaml:"api_key"` // API key to inject (keeps client keyless)
 	Model   string   `yaml:"model"`   // model id to substitute when FAILOVER lands on this backend (feedback #8); normal routing never rewrites
+	// ContextWindow is the backend's context window in tokens. Failover
+	// passes over a backend too small for the conversation. 0 = unknown,
+	// treated as large enough.
+	ContextWindow int `yaml:"context_window"`
+	// MaxOutputTokens is the longest reply the backend accepts a request
+	// for. A translated request asks for no more. 0 = ContextWindow.
+	MaxOutputTokens int `yaml:"max_output_tokens"`
+	// MaxTokensField is the request field an OpenAI-format backend reads
+	// the reply limit from, for translated requests: "max_tokens" (the
+	// default) or "max_completion_tokens".
+	MaxTokensField string `yaml:"max_tokens_field"`
 }
 
 // RoutingConfig defines routing method priority
@@ -717,6 +728,26 @@ type FailoverConfig struct {
 	RetryDelay    time.Duration `yaml:"retry_delay"`    // Delay between retries (default: 0)
 	FallbackOrder []string      `yaml:"fallback_order"` // Order of backends to try on failure
 	PreserveModel bool          `yaml:"preserve_model"` // Preserve model ID across failovers
+	// FirstByteTimeout is how long a streaming request waits for a backend's
+	// response headers before failing over (default: 0 = no limit).
+	FirstByteTimeout time.Duration `yaml:"first_byte_timeout"`
+	// MaxRetryAfter is the longest Retry-After on a 429 that is left to the
+	// client; a longer wait fails over (default: 0 = never fail over a 429
+	// that carries Retry-After).
+	MaxRetryAfter time.Duration `yaml:"max_retry_after"`
+	// CrossFormat lets failover move a session to a backend that speaks
+	// another API, translating its requests and replies.
+	CrossFormat CrossFormatConfig `yaml:"cross_format"`
+}
+
+// CrossFormatConfig controls failover between the Anthropic Messages API
+// and the OpenAI Chat Completions API. It is off unless enabled.
+type CrossFormatConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Allow names the backends that may receive translated traffic. Each
+	// needs its own api_key: a client's credential is never sent to another
+	// provider.
+	Allow []string `yaml:"allow"`
 }
 
 // Decision operating modes. policy.mode caps decision.mode: with
@@ -1449,6 +1480,54 @@ func (c *Config) validate() error {
 	return result.Error()
 }
 
+// validateCrossFormat checks failover.cross_format.allow. A name that is no
+// backend is an error; a backend that is named but can never be used is a
+// warning, since failover skips it and everything else still works.
+func validateCrossFormat(c *Config) (errs, warnings []ValidationError) {
+	const field = "failover.cross_format.allow"
+	cf := c.Failover.CrossFormat
+	if len(cf.Allow) > 0 && (!cf.Enabled || !c.Failover.Enabled) {
+		warnings = append(warnings, ValidationError{
+			Field:   field,
+			Message: "backends are allowed but cross-format failover is off, so none will be used",
+			Hint:    "set failover.enabled and failover.cross_format.enabled to true",
+		})
+	}
+	for name, backend := range c.Backends {
+		if f := backend.MaxTokensField; f != "" && f != "max_tokens" && f != "max_completion_tokens" {
+			errs = append(errs, ValidationError{
+				Field:   "backends." + name + ".max_tokens_field",
+				Message: fmt.Sprintf("%q is not a field ELIDA can send", f),
+				Hint:    "max_tokens (the default) or max_completion_tokens",
+			})
+		}
+	}
+	for _, name := range cf.Allow {
+		backend, ok := c.Backends[name]
+		switch {
+		case !ok:
+			errs = append(errs, ValidationError{
+				Field:   field,
+				Message: fmt.Sprintf("%q is not a backend", name),
+				Hint:    "list names from the backends section",
+			})
+		case backend.Type == "ollama":
+			warnings = append(warnings, ValidationError{
+				Field:   field,
+				Message: fmt.Sprintf("backend %q is of type ollama, which is not translated", name),
+				Hint:    "only the Anthropic and OpenAI-compatible chat APIs are translated; point an openai-type backend at Ollama's /v1 endpoint instead",
+			})
+		case backend.APIKey == "":
+			warnings = append(warnings, ValidationError{
+				Field:   field,
+				Message: fmt.Sprintf("backend %q has no api_key, so it will be skipped", name),
+				Hint:    "a client's credential is never sent to another provider; give the backend its own api_key (any value for a local server that checks none)",
+			})
+		}
+	}
+	return errs, warnings
+}
+
 // validateProxyAuthKeys checks the per-client keys: a usable name, a key, and
 // nothing ambiguous. Two clients must never share a name or a key, and a client
 // key must not equal the shared key, or the key could not say who is calling.
@@ -1704,6 +1783,9 @@ func (c *Config) Validate() *ValidationResult {
 		})
 	}
 	errors = append(errors, validateProxyAuthKeys(c.Proxy.Auth)...)
+	cfErrors, cfWarnings := validateCrossFormat(c)
+	errors = append(errors, cfErrors...)
+	warnings = append(warnings, cfWarnings...)
 
 	for _, cidr := range c.Proxy.Auth.TrustedNetworks {
 		if _, _, err := net.ParseCIDR(cidr); err != nil {

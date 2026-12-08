@@ -15,6 +15,7 @@ import (
 var wireExcluded = map[string]string{
 	"Messages":         "conversation content",
 	"SystemPrompt":     "conversation content",
+	"Transcript":       "conversation content, display only",
 	"RequestTimes":     "rate-limit window; already non-functional under Redis (follow-up)",
 	"SystemPromptHash": "session-local cache, json:\"-\"",
 }
@@ -56,11 +57,19 @@ func fullWireSession() *Session {
 		killChan:          make(chan struct{}),
 		TokensIn:          31,
 		TokensOut:         32,
+		TokensCached:      16,
 		ToolCalls:         2,
 		ToolCallCounts:    map[string]int{"bash": 2},
 		Messages:          []Message{{Role: "user", Content: "hi", Timestamp: wireTime(4)}},
 		SystemPrompt:      "be nice",
 		FailedBackends:    []string{"b9"},
+		PinnedBackend:     "b7",
+
+		PromptSampleTokens: 17,
+		PromptSampleBytes:  18,
+
+		FailoverEvents:     []FailoverEvent{{Time: time.Unix(1700000000, 0).UTC(), From: "a", To: "b", Reason: "timeout", Translated: true}},
+		TranslationDropped: map[string]int{"thinking": 2},
 	}
 	for i := 0; i < maxToolCallHistory; i++ {
 		s.ToolCallHistory = append(s.ToolCallHistory, ToolCallRecord{

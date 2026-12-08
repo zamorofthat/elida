@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
 import { apiFetch } from '../apiFetch'
 import { killSessionRequest } from '../killSession'
+import { fetchFlaggedSessions } from '../flaggedSessions'
 import { SearchInput } from './shared/SearchInput'
 import { IconEmpty } from './shared/Icons'
 import { SessionRow } from './SessionRow'
@@ -8,6 +9,8 @@ import { SessionDetailModal } from './SessionDetailModal'
 
 export function SessionsPage() {
   const [sessions, setSessions] = useState([])
+  // session id -> highest severity flagged, for live and ended sessions alike
+  const [flagSeverity, setFlagSeverity] = useState({})
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all') // all | live | flagged
   const [detailSession, setDetailSession] = useState(null)
@@ -15,9 +18,17 @@ export function SessionsPage() {
 
   const fetchSessions = async () => {
     try {
-      const res = await apiFetch('/control/sessions')
+      // The engine forgets a session's risk score when the session ends, so
+      // flags also come from history: the same list the Flagged page shows.
+      const [res, flagged] = await Promise.all([
+        apiFetch('/control/sessions'),
+        fetchFlaggedSessions().catch(() => null),
+      ])
       const data = await res.json()
       setSessions(data.sessions || [])
+      if (flagged) {
+        setFlagSeverity(Object.fromEntries(flagged.map(f => [f.session_id, f.max_severity])))
+      }
     } catch (err) {
       console.error('Failed to fetch sessions:', err)
     }
@@ -42,7 +53,7 @@ export function SessionsPage() {
   if (filter === 'live') {
     filtered = filtered.filter(s => s.state === 'active')
   } else if (filter === 'flagged') {
-    filtered = filtered.filter(s => (s.risk_score || 0) > 0)
+    filtered = filtered.filter(s => (s.risk_score || 0) > 0 || s.id in flagSeverity)
   }
 
   if (search) {
@@ -96,7 +107,7 @@ export function SessionsPage() {
           </div>
         ) : (
           sorted.map(s => (
-            <SessionRow key={s.id} session={s} onKill={killSession} onViewDetail={setDetailSession} />
+            <SessionRow key={s.id} session={s} flagSeverity={flagSeverity[s.id]} onKill={killSession} onViewDetail={setDetailSession} />
           ))
         )}
       </div>

@@ -413,7 +413,7 @@ func ResolveFailoverModel(originalModel string, target *router.Backend) (string,
 	return "", false
 }
 
-// originalModelFromRequest extracts the "model" field from originalReq's
+// originalModelAndSize extracts the "model" field from originalReq's
 // JSON body without consuming it - the body is restored via a fresh reader
 // so later callers (e.g. Rehydrate) can still read it in full.
 //
@@ -424,9 +424,11 @@ func ResolveFailoverModel(originalModel string, target *router.Backend) (string,
 // *strings.Reader, which is exactly how createBackendRequest builds it),
 // prefer it to get a fresh, undrained copy of the real original bytes
 // rather than reading the now-empty drained Body.
-func originalModelFromRequest(originalReq *http.Request) (string, error) {
+//
+// size is the length of the body in bytes.
+func originalModelAndSize(originalReq *http.Request) (model string, size int64, err error) {
 	if originalReq == nil {
-		return "", nil
+		return "", 0, nil
 	}
 
 	var bodyBytes []byte
@@ -434,21 +436,21 @@ func originalModelFromRequest(originalReq *http.Request) (string, error) {
 	case originalReq.GetBody != nil:
 		rc, err := originalReq.GetBody()
 		if err != nil {
-			return "", fmt.Errorf("failed to get original request body: %w", err)
+			return "", 0, fmt.Errorf("failed to get original request body: %w", err)
 		}
 		bodyBytes, err = io.ReadAll(rc)
 		_ = rc.Close()
 		if err != nil {
-			return "", fmt.Errorf("failed to read original request: %w", err)
+			return "", 0, fmt.Errorf("failed to read original request: %w", err)
 		}
 	case originalReq.Body != nil:
 		var err error
 		bodyBytes, err = io.ReadAll(originalReq.Body)
 		if err != nil {
-			return "", fmt.Errorf("failed to read original request: %w", err)
+			return "", 0, fmt.Errorf("failed to read original request: %w", err)
 		}
 	default:
-		return "", nil
+		return "", 0, nil
 	}
 	originalReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 
@@ -458,8 +460,8 @@ func originalModelFromRequest(originalReq *http.Request) (string, error) {
 	if err := json.Unmarshal(bodyBytes, &payload); err != nil {
 		// Malformed/absent JSON body - treat as "no model specified" rather
 		// than failing the whole failover attempt.
-		return "", nil
+		return "", int64(len(bodyBytes)), nil
 	}
 
-	return payload.Model, nil
+	return payload.Model, int64(len(bodyBytes)), nil
 }

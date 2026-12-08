@@ -2,6 +2,8 @@ package session
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -95,6 +97,9 @@ type Session struct {
 	// Token tracking (for LLM API usage)
 	TokensIn  int64 `json:"tokens_in"`
 	TokensOut int64 `json:"tokens_out"`
+	// TokensCached is the part of TokensIn the provider served from its
+	// prompt cache.
+	TokensCached int64 `json:"tokens_cached"`
 
 	// Tool/function call tracking
 	ToolCalls      int            `json:"tool_calls"`
@@ -102,6 +107,10 @@ type Session struct {
 
 	// Tool call history (who called what)
 	ToolCallHistory []ToolCallRecord `json:"tool_call_history,omitempty"`
+
+	// seenToolCallIDs holds the call IDs RecordToolCallOnce has counted.
+	// Bounded by maxSeenToolCallIDs.
+	seenToolCallIDs map[string]struct{}
 
 	// Shadow-mode semantic decisions, newest first, capped at
 	// MaxSemanticShadow. Never contributes to risk.
@@ -119,11 +128,41 @@ type Session struct {
 	CorrelationShadowDropped int `json:"correlation_shadow_dropped,omitempty"`
 
 	// Conversation history for failover/replay
-	Messages     []Message `json:"messages,omitempty"`
+	Messages []Message `json:"messages,omitempty"`
+
+	// Transcript is the conversation as the dashboard shows it: each user
+	// message as it first arrives and each assistant reply, newest last,
+	// capped at MaxTranscriptEntries entries of MaxTranscriptEntryRunes. It is
+	// display-only and deliberately separate from Messages: failover rebuilds
+	// the upstream request from Messages, and a truncated transcript without
+	// tool results must never be replayed to a backend. Content is stored as
+	// sent and redacted when served. Never sent to Redis or history.
+	Transcript   []Message `json:"transcript,omitempty"`
 	SystemPrompt string    `json:"system_prompt,omitempty"`
 
-	// Failed backends for this session (for failover)
+	// Backends that have failed for this session: a record for operators.
+	// Failover does not exclude a backend because it is listed here.
 	FailedBackends []string `json:"failed_backends,omitempty"`
+
+	// PromptSampleTokens and PromptSampleBytes are the prompt tokens the
+	// provider counted for the session's latest reply and the size of the
+	// request body they were counted from. Together they size the next
+	// request when failover checks it against a backend's context window.
+	PromptSampleTokens int64 `json:"-"`
+	PromptSampleBytes  int64 `json:"-"`
+
+	// PinnedBackend is the backend this session failed over to. While it is
+	// set the session's requests go straight there, not to the routed
+	// backend. Empty when the session is on its routed backend.
+	PinnedBackend string `json:"pinned_backend,omitempty"`
+
+	// FailoverEvents records each time the session moved to another
+	// backend, oldest first.
+	FailoverEvents []FailoverEvent `json:"failover_events,omitempty"`
+	// TranslationDropped counts what was left out of the session's requests
+	// and replies when they were translated for a backend of another API:
+	// "thinking", "cache_control" and so on.
+	TranslationDropped map[string]int `json:"translation_dropped,omitempty"`
 }
 
 // ToolCallRecord tracks a single tool/function call
@@ -222,6 +261,7 @@ type SessionState struct {
 	SystemPrompt   string            `json:"system_prompt,omitempty"`
 	TokensIn       int64             `json:"tokens_in"`
 	TokensOut      int64             `json:"tokens_out"`
+	TokensCached   int64             `json:"tokens_cached"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 	CurrentBackend string            `json:"current_backend"`
 	FailedBackends []string          `json:"failed_backends,omitempty"`
@@ -312,6 +352,42 @@ func (s *Session) AddTokens(in, out int64) {
 	s.TokensOut += out
 }
 
+// AddCachedTokens records how many of the prompt tokens already added were
+// served from the provider's prompt cache.
+func (s *Session) AddCachedTokens(cached int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.TokensCached += cached
+}
+
+// SetPromptSample records what the provider counted for one request: its
+// prompt tokens (cached ones included) and the size of the request body they
+// were counted from. EstimatePromptTokens sizes later requests from it.
+func (s *Session) SetPromptSample(tokens, bodyBytes int64) {
+	if tokens <= 0 || bodyBytes <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.PromptSampleTokens, s.PromptSampleBytes = tokens, bodyBytes
+}
+
+// fallbackBytesPerToken sizes a request before any provider has counted one
+// for the session.
+const fallbackBytesPerToken = 4
+
+// EstimatePromptTokens estimates how many prompt tokens a request body of
+// bodyBytes is, from the tokens-per-byte the provider last reported for this
+// session, or from the body's length alone when it has reported none.
+func (s *Session) EstimatePromptTokens(bodyBytes int64) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.PromptSampleTokens > 0 && s.PromptSampleBytes > 0 {
+		return int64(float64(bodyBytes) * float64(s.PromptSampleTokens) / float64(s.PromptSampleBytes))
+	}
+	return bodyBytes / fallbackBytesPerToken
+}
+
 // GetTokens returns current token counts
 func (s *Session) GetTokens() (in, out int64) {
 	s.mu.RLock()
@@ -319,11 +395,42 @@ func (s *Session) GetTokens() (in, out int64) {
 	return s.TokensIn, s.TokensOut
 }
 
-// RecordToolCall records a tool/function call
-func (s *Session) RecordToolCall(toolName, toolType, requestID, argsJSON string) {
+// maxSeenToolCallIDs bounds the per-session set of counted call IDs. Past it
+// the set starts over, so a call re-sent after that many newer ones could be
+// counted twice; a session that long has far outlived the counts' precision.
+const maxSeenToolCallIDs = 4096
+
+// RecordToolCallOnce records a call the proxy saw on the wire, identified by
+// the provider's call ID (tool_use id, tool_calls id). Every request re-sends
+// the conversation, so the same call arrives in the response that makes it
+// and again in each later request: a call whose ID was already recorded is
+// skipped, and false is returned. A call without an ID cannot be matched and
+// is always recorded.
+func (s *Session) RecordToolCallOnce(toolName, toolType, callID, argsJSON string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if callID != "" {
+		if _, seen := s.seenToolCallIDs[callID]; seen {
+			return false
+		}
+		if s.seenToolCallIDs == nil || len(s.seenToolCallIDs) >= maxSeenToolCallIDs {
+			s.seenToolCallIDs = make(map[string]struct{})
+		}
+		s.seenToolCallIDs[callID] = struct{}{}
+	}
+	s.recordToolCallLocked(toolName, toolType, callID, argsJSON)
+	return true
+}
+
+// RecordToolCall records a tool/function call unconditionally.
+func (s *Session) RecordToolCall(toolName, toolType, requestID, argsJSON string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recordToolCallLocked(toolName, toolType, requestID, argsJSON)
+}
+
+func (s *Session) recordToolCallLocked(toolName, toolType, requestID, argsJSON string) {
 	s.ToolCalls++
 
 	if s.ToolCallCounts == nil {
@@ -776,6 +883,33 @@ func sanitizeUserAgent(raw string) string {
 	return string(b)
 }
 
+// MaxTranscriptEntries caps Session.Transcript; the oldest entries go first.
+const MaxTranscriptEntries = 100
+
+// MaxTranscriptEntryRunes caps one transcript entry's content.
+const MaxTranscriptEntryRunes = 4000
+
+// AppendTranscript adds a conversation entry for display. Empty content and
+// a repeat of the newest entry (a retried request) are ignored.
+func (s *Session) AppendTranscript(role, content, backend string) {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return
+	}
+	if r := []rune(content); len(r) > MaxTranscriptEntryRunes {
+		content = string(r[:MaxTranscriptEntryRunes]) + "…"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := len(s.Transcript); n > 0 && s.Transcript[n-1].Role == role && s.Transcript[n-1].Content == content {
+		return
+	}
+	s.Transcript = append(s.Transcript, Message{Role: role, Content: content, Timestamp: time.Now(), Backend: backend})
+	if over := len(s.Transcript) - MaxTranscriptEntries; over > 0 {
+		s.Transcript = append([]Message(nil), s.Transcript[over:]...)
+	}
+}
+
 // RecordMessage adds a message to the conversation history
 func (s *Session) RecordMessage(role, content, backend string) {
 	s.mu.Lock()
@@ -826,6 +960,60 @@ func (s *Session) AddFailedBackend(backend string) {
 	s.FailedBackends = append(s.FailedBackends, backend)
 }
 
+// GetPinnedBackend returns the backend the session is pinned to, or "".
+func (s *Session) GetPinnedBackend() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.PinnedBackend
+}
+
+// FailoverEvent is one move of a session from a failed backend to another.
+type FailoverEvent struct {
+	Time   time.Time `json:"time"`
+	From   string    `json:"from"`
+	To     string    `json:"to"`
+	Reason string    `json:"reason"`
+	// Translated is true when To speaks another API than the client, so the
+	// session's requests and replies are translated from here on.
+	Translated bool `json:"translated"`
+}
+
+// MaxFailoverEvents bounds the failover record of one session; the oldest
+// events are dropped first.
+const MaxFailoverEvents = 50
+
+// AddFailoverEvent records a move to another backend.
+func (s *Session) AddFailoverEvent(ev FailoverEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.FailoverEvents = append(s.FailoverEvents, ev)
+	if extra := len(s.FailoverEvents) - MaxFailoverEvents; extra > 0 {
+		s.FailoverEvents = slices.Clone(s.FailoverEvents[extra:])
+	}
+}
+
+// AddTranslationDropped adds to the count of what translation left out.
+func (s *Session) AddTranslationDropped(dropped map[string]int) {
+	if len(dropped) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.TranslationDropped == nil {
+		s.TranslationDropped = make(map[string]int, len(dropped))
+	}
+	for kind, n := range dropped {
+		s.TranslationDropped[kind] += n
+	}
+}
+
+// SetPinnedBackend pins the session to a backend; "" removes the pin.
+func (s *Session) SetPinnedBackend(backend string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.PinnedBackend = backend
+}
+
 // GetFailedBackends returns the list of failed backends
 func (s *Session) GetFailedBackends() []string {
 	s.mu.RLock()
@@ -866,6 +1054,7 @@ func (s *Session) Serialize() *SessionState {
 		SystemPrompt:   s.SystemPrompt,
 		TokensIn:       s.TokensIn,
 		TokensOut:      s.TokensOut,
+		TokensCached:   s.TokensCached,
 		Metadata:       metadata,
 		CurrentBackend: s.Backend,
 		FailedBackends: failedBackends,
@@ -899,6 +1088,7 @@ func (s *Session) Snapshot() Session {
 		BinaryFrames: s.BinaryFrames,
 		TokensIn:     s.TokensIn,
 		TokensOut:    s.TokensOut,
+		TokensCached: s.TokensCached,
 		ToolCalls:    s.ToolCalls,
 	}
 	// Snapshots are read-only; a closed killChan prevents nil-channel blocks
@@ -920,6 +1110,10 @@ func (s *Session) Snapshot() Session {
 		snap.ToolCallHistory = make([]ToolCallRecord, len(s.ToolCallHistory))
 		copy(snap.ToolCallHistory, s.ToolCallHistory)
 	}
+	if s.Transcript != nil {
+		snap.Transcript = make([]Message, len(s.Transcript))
+		copy(snap.Transcript, s.Transcript)
+	}
 	if s.SemanticShadow != nil {
 		snap.SemanticShadow = make([]SemanticShadow, len(s.SemanticShadow))
 		copy(snap.SemanticShadow, s.SemanticShadow)
@@ -937,5 +1131,8 @@ func (s *Session) Snapshot() Session {
 		snap.FailedBackends = make([]string, len(s.FailedBackends))
 		copy(snap.FailedBackends, s.FailedBackends)
 	}
+	snap.PinnedBackend = s.PinnedBackend
+	snap.FailoverEvents = slices.Clone(s.FailoverEvents)
+	snap.TranslationDropped = maps.Clone(s.TranslationDropped)
 	return snap
 }

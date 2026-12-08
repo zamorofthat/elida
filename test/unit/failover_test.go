@@ -872,9 +872,10 @@ func TestProxy_FailoverDepthLimit_AllBackendsFail(t *testing.T) {
 	w := httptest.NewRecorder()
 	p.ServeHTTP(w, req)
 
-	// Should get 502 — all backends failed with connection errors
-	if w.Code != http.StatusBadGateway {
-		t.Errorf("expected 502, got %d", w.Code)
+	// Should get the OpenAI-format failover error: all backends failed with
+	// connection errors
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "failover_exhausted") {
+		t.Errorf("expected a 503 failover_exhausted error, got %d (body=%q)", w.Code, w.Body.String())
 	}
 }
 

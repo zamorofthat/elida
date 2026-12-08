@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -1053,5 +1054,94 @@ func TestHandler_BuildSessionInfo_WithPolicy(t *testing.T) {
 	}
 	if info.RiskScore <= 0 {
 		t.Error("expected positive risk_score from policy engine")
+	}
+}
+
+// GET /control/history?flagged=true lists only sessions that ended with
+// violations, so the Flagged page can show flags whose sessions have ended.
+func TestHandler_History_FlaggedFilter(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "elida-control-test-*.db")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+	tmpFile.Close()
+	sqliteStore, err := storage.NewSQLiteStore(tmpFile.Name())
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer sqliteStore.Close()
+
+	now := time.Now()
+	for i, v := range [][]storage.Violation{nil, {{RuleName: "secret_in_request", Severity: "critical", Action: "flag"}}} {
+		if err := sqliteStore.SaveSession(storage.SessionRecord{
+			ID: "hist-flag-" + string(rune('a'+i)), State: "timeout",
+			StartTime: now.Add(-time.Duration(i) * time.Minute), EndTime: now, Backend: "anthropic", Violations: v,
+			CapturedContent: []storage.CapturedRequest{{Method: "POST", Path: "/v1/messages", RequestBody: "CAPTURED-BODY"}},
+		}); err != nil {
+			t.Fatalf("failed to save session: %v", err)
+		}
+	}
+	memStore := session.NewMemoryStore()
+	handler := control.New(memStore, session.NewManager(memStore, 5*time.Minute), control.WithHistory(sqliteStore))
+
+	req := httptest.NewRequest("GET", "/control/history?flagged=true", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	// The Flagged page polls this listing; captured request and response
+	// bodies are served by /control/history/{id} only.
+	if strings.Contains(w.Body.String(), "CAPTURED-BODY") {
+		t.Error("flagged history listing carries captured content")
+	}
+	var resp struct {
+		Sessions []struct {
+			ID string `json:"id"`
+		} `json:"sessions"`
+		TotalCount int `json:"total_count"`
+	}
+	if err := json.NewDecoder(w.Result().Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Sessions) != 1 || resp.Sessions[0].ID != "hist-flag-b" || resp.TotalCount != 1 {
+		t.Errorf("flagged history = %+v, want only hist-flag-b", resp)
+	}
+}
+
+// A session that failed over is pinned to its fallback; the unpin call sends
+// it back through normal routing.
+func TestHandler_UnpinSession(t *testing.T) {
+	handler, manager := newTestHandler()
+	sess := manager.GetOrCreate("pinned-1", "http://primary", "127.0.0.1:1")
+	sess.SetPinnedBackend("fallback")
+
+	post := func(id string) (int, map[string]string) {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest("POST", "/control/sessions/"+id+"/unpin", nil))
+		var body map[string]string
+		_ = json.NewDecoder(w.Body).Decode(&body)
+		return w.Code, body
+	}
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/control/sessions/pinned-1", nil))
+	var info map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&info); err != nil || info["pinned_backend"] != "fallback" {
+		t.Errorf("session detail pinned_backend = %v (%v), want fallback", info["pinned_backend"], err)
+	}
+
+	if code, body := post("pinned-1"); code != http.StatusOK || body["status"] != "unpinned" {
+		t.Errorf("unpin = %d %v, want 200 unpinned", code, body)
+	}
+	if got := sess.GetPinnedBackend(); got != "" {
+		t.Errorf("pinned backend after unpin = %q, want none", got)
+	}
+	if code, body := post("pinned-1"); code != http.StatusOK || body["status"] != "not_pinned" {
+		t.Errorf("second unpin = %d %v, want 200 not_pinned", code, body)
+	}
+	if code, _ := post("no-such-session"); code != http.StatusNotFound {
+		t.Errorf("unpin of an unknown session = %d, want 404", code)
 	}
 }

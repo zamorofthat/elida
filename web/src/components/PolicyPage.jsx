@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
 import { apiFetch } from '../apiFetch'
+import { fetchFlaggedSessions } from '../flaggedSessions'
 import { truncateId } from '../utils'
 import { SeverityBadge } from './shared/Badge'
 
@@ -33,6 +34,8 @@ export function correlationSummary(flaggedStats) {
   }
 }
 
+export { mergeFlagged } from '../flaggedSessions'
+
 export function PolicyPage() {
   const [config, setConfig] = useState(null)
   const [flaggedStats, setFlaggedStats] = useState({})
@@ -41,18 +44,15 @@ export function PolicyPage() {
 
   const fetchAll = async () => {
     try {
-      const [cfgRes, statsRes, flaggedRes] = await Promise.all([
+      const [cfgRes, statsRes, flaggedList] = await Promise.all([
         apiFetch('/control/policy'),
         apiFetch('/control/flagged/stats'),
-        apiFetch('/control/flagged'),
+        fetchFlaggedSessions(),
       ])
 
       if (cfgRes.ok) setConfig(await cfgRes.json())
       if (statsRes.ok) setFlaggedStats(await statsRes.json())
-      if (flaggedRes.ok) {
-        const data = await flaggedRes.json()
-        setFlagged(data.flagged || [])
-      }
+      if (flaggedList) setFlagged(flaggedList)
     } catch (err) {
       console.error('Policy fetch error:', err)
     }
@@ -82,6 +82,9 @@ export function PolicyPage() {
     violationCounts[v.rule_name] = (violationCounts[v.rule_name] || 0) + 1
   })
 
+  // Live and ended flagged sessions (last 24 hours), as listed below.
+  const criticalCount = flagged.filter(f => f.max_severity === 'critical').length
+
   const rules = config?.rules || []
   const mode = config?.mode || 'unknown'
   const riskLadder = config?.risk_ladder || {}
@@ -110,9 +113,9 @@ export function PolicyPage() {
         <div class="policy-preset-card">
           <div class="policy-preset-label">Flagged Sessions</div>
           <div class="policy-preset-value">
-            {flaggedStats.total_flagged || 0}
-            {(flaggedStats.critical || 0) > 0 && (
-              <span class="policy-critical-count"> ({flaggedStats.critical} critical)</span>
+            {flagged.length}
+            {criticalCount > 0 && (
+              <span class="policy-critical-count"> ({criticalCount} critical)</span>
             )}
           </div>
         </div>
@@ -201,7 +204,7 @@ export function PolicyPage() {
                 <span class="policy-violation-time">
                   {v.timestamp ? new Date(v.timestamp).toLocaleTimeString() : ''}
                 </span>
-                <span class="mono policy-violation-session">{truncateId(v.session_id)}</span>
+                <span class="mono policy-violation-session" title={v.session_id}>{truncateId(v.session_id)}</span>
                 <SeverityBadge severity={v.severity} />
                 <span class="policy-violation-rule">{v.rule_name}</span>
                 {v.matched_text && (

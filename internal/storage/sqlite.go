@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"elida/internal/instruction"
@@ -47,6 +48,11 @@ type Violation struct {
 	EventCategory string `json:"event_category,omitempty"`
 	FrameworkRef  string `json:"framework_ref,omitempty"`
 	SourceRole    string `json:"source_role,omitempty"`
+	// EffectiveSeverity is Severity weighted by SourceRole, the severity the
+	// engine reports for a live session. History keeps it so a session shows
+	// the same severity after it ends. Absent on older rows, which fall back
+	// to Severity.
+	EffectiveSeverity string `json:"effective_severity,omitempty"`
 	// EvidenceOnly marks a violation recorded as evidence for correlation
 	// that contributed no risk, so history does not present it as an
 	// ordinary violation. It lives in the violations JSON column: rows
@@ -126,6 +132,9 @@ type SessionRecord struct {
 	RequestCount    int               `json:"request_count"`
 	BytesIn         int64             `json:"bytes_in"`
 	BytesOut        int64             `json:"bytes_out"`
+	TokensIn        int64             `json:"tokens_in"`
+	TokensOut       int64             `json:"tokens_out"`
+	TokensCached    int64             `json:"tokens_cached"`
 	Backend         string            `json:"backend"`
 	ClientAddr      string            `json:"client_addr"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
@@ -161,6 +170,12 @@ type SessionRecord struct {
 	// carried the way violations and shadow matches are (see SaveSession).
 	// Loaded by GetSession only, like SemanticShadow.
 	PanelOpinions []PanelOpinion `json:"panel_opinions,omitempty"`
+
+	// FailoverEvents records each time the session moved to another
+	// backend, and TranslationDropped what translation for a backend of
+	// another API left out; see session.Session.
+	FailoverEvents     []session.FailoverEvent `json:"failover_events,omitempty"`
+	TranslationDropped map[string]int          `json:"translation_dropped,omitempty"`
 }
 
 // PanelOpinion is one panel member's assessment of a session, persisted for
@@ -371,6 +386,14 @@ func SemanticDecisionsFromPolicy(in []policy.SemanticDecision, notBefore time.Ti
 	return out
 }
 
+// failoverColumn is the JSON stored in the failover column. Like the
+// token counts and the backend, it describes the latest session saved under
+// an ID: a reused ID replaces it rather than carrying it in prior_history.
+type failoverColumn struct {
+	Events  []session.FailoverEvent `json:"events,omitempty"`
+	Dropped map[string]int          `json:"dropped,omitempty"`
+}
+
 // semanticDecisionsColumn is the JSON stored in the semantic_decisions column.
 type semanticDecisionsColumn struct {
 	Decisions []SemanticDecision `json:"decisions,omitempty"`
@@ -424,6 +447,9 @@ func (s *SQLiteStore) migrate() error {
 		request_count INTEGER NOT NULL DEFAULT 0,
 		bytes_in INTEGER NOT NULL DEFAULT 0,
 		bytes_out INTEGER NOT NULL DEFAULT 0,
+		tokens_in INTEGER NOT NULL DEFAULT 0,
+		tokens_out INTEGER NOT NULL DEFAULT 0,
+		tokens_cached INTEGER NOT NULL DEFAULT 0,
 		backend TEXT NOT NULL,
 		client_addr TEXT NOT NULL,
 		metadata TEXT,
@@ -597,6 +623,16 @@ func (s *SQLiteStore) migrate() error {
 	// SaveSession). Idempotent — ignore "duplicate column" errors.
 	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN prior_history TEXT DEFAULT ''")
 
+	// The session's failover record (failoverColumn). Idempotent — ignore
+	// "duplicate column" errors.
+	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN failover TEXT DEFAULT ''")
+
+	// Token counts, so they outlive the session. Idempotent — ignore
+	// "duplicate column" errors.
+	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN tokens_in INTEGER NOT NULL DEFAULT 0")
+	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN tokens_out INTEGER NOT NULL DEFAULT 0")
+	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN tokens_cached INTEGER NOT NULL DEFAULT 0")
+
 	return nil
 }
 
@@ -680,10 +716,20 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 		panelOpinions = string(raw)
 	}
 
+	// A session that never failed over stores the empty string, like rows
+	// written before the column existed (see unmarshalJSON).
+	failover := ""
+	if len(record.FailoverEvents) > 0 || len(record.TranslationDropped) > 0 {
+		raw, merr := json.Marshal(failoverColumn{Events: record.FailoverEvents, Dropped: record.TranslationDropped})
+		if merr == nil {
+			failover = string(raw)
+		}
+	}
+
 	_, err = tx.Exec(`
 		INSERT OR REPLACE INTO sessions
-		(id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, prior_history)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, prior_history, tokens_in, tokens_out, tokens_cached, failover)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		record.ID,
 		record.State,
 		record.StartTime,
@@ -705,6 +751,10 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 		string(correlationShadow),
 		panelOpinions,
 		string(priorJSON),
+		record.TokensIn,
+		record.TokensOut,
+		record.TokensCached,
+		failover,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
@@ -730,14 +780,14 @@ func (s *SQLiteStore) GetSession(id string) (*SessionRecord, error) {
 // GetSessionCtx retrieves a session by ID using the provided context.
 func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions
+		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, tokens_in, tokens_out, tokens_cached, failover
 		FROM sessions WHERE id = ?`, id)
 
 	var record SessionRecord
 	var metadataStr, capturedStr, violationsStr sql.NullString
 	var fingerprintDistance sql.NullFloat64
 	var fingerprintBucket, fingerprintClass sql.NullString
-	var semanticShadowStr, semanticDecisionsStr, correlationShadowStr, panelOpinionsStr sql.NullString
+	var semanticShadowStr, semanticDecisionsStr, correlationShadowStr, panelOpinionsStr, failoverStr sql.NullString
 	err := row.Scan(
 		&record.ID,
 		&record.State,
@@ -759,6 +809,10 @@ func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRec
 		&semanticDecisionsStr,
 		&correlationShadowStr,
 		&panelOpinionsStr,
+		&record.TokensIn,
+		&record.TokensOut,
+		&record.TokensCached,
+		&failoverStr,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -790,6 +844,9 @@ func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRec
 	// NULL or '' (rows written before the column existed, and sessions whose
 	// panel seated nothing) loads as no opinions; see unmarshalJSON.
 	unmarshalJSON(panelOpinionsStr, &record.PanelOpinions, "panel_opinions", record.ID)
+	var fo failoverColumn
+	unmarshalJSON(failoverStr, &fo, "failover", record.ID)
+	record.FailoverEvents, record.TranslationDropped = fo.Events, fo.Dropped
 
 	integrity, integrityErr := s.GetSDRIntegrity(ctx, record.ID)
 	if integrityErr != nil {
@@ -809,7 +866,14 @@ type ListSessionsOptions struct {
 	Backend string // Filter by backend
 	Since   *time.Time
 	Until   *time.Time
+	// Flagged keeps only sessions that recorded at least one violation. A
+	// flagged session's state is how it ended, so state cannot select them.
+	Flagged bool
 }
+
+// flaggedClause matches rows whose violations column holds a non-empty JSON
+// array. SaveSession writes "[]" for none; older rows may hold NULL or "null".
+const flaggedClause = " AND violations IS NOT NULL AND violations NOT IN ('', '[]', 'null')"
 
 // CountSessions returns the total number of sessions matching the filter options (ignoring Limit/Offset)
 func (s *SQLiteStore) CountSessions(opts ListSessionsOptions) (int, error) {
@@ -823,6 +887,9 @@ func (s *SQLiteStore) CountSessions(opts ListSessionsOptions) (int, error) {
 	if opts.Backend != "" {
 		query += " AND backend = ?"
 		args = append(args, opts.Backend)
+	}
+	if opts.Flagged {
+		query += flaggedClause
 	}
 	if opts.Since != nil {
 		query += " AND start_time >= ?"
@@ -843,7 +910,7 @@ func (s *SQLiteStore) CountSessions(opts ListSessionsOptions) (int, error) {
 // ListSessions retrieves sessions with filtering and pagination
 func (s *SQLiteStore) ListSessions(opts ListSessionsOptions) ([]SessionRecord, error) {
 	query := `
-		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class
+		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, tokens_in, tokens_out, tokens_cached
 		FROM sessions WHERE 1=1`
 
 	args := []interface{}{}
@@ -855,6 +922,9 @@ func (s *SQLiteStore) ListSessions(opts ListSessionsOptions) ([]SessionRecord, e
 	if opts.Backend != "" {
 		query += " AND backend = ?"
 		args = append(args, opts.Backend)
+	}
+	if opts.Flagged {
+		query += flaggedClause
 	}
 	if opts.Since != nil {
 		query += " AND start_time >= ?"
@@ -905,6 +975,9 @@ func (s *SQLiteStore) ListSessions(opts ListSessionsOptions) ([]SessionRecord, e
 			&fingerprintDistance,
 			&fingerprintBucket,
 			&fingerprintClass,
+			&record.TokensIn,
+			&record.TokensOut,
+			&record.TokensCached,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan session: %w", err)
@@ -1041,6 +1114,10 @@ func (s *SQLiteStore) GetTimeSeries(since time.Time, interval string) ([]TimeSer
 	// and unify the T/space date separator — so strftime() can bucket every format,
 	// with no data migration required. See .kerno/FINDINGS.md (F-4).
 	//
+	// The bucket string is a wall-clock time in the zone the rows were written
+	// in, not UTC. Each bucket's zone is read back from one of its rows' stored
+	// timestamps, so the returned Timestamp is the bucket's actual instant.
+	//
 	// The SQL below is a single static statement: the bucket granularity is
 	// supplied as strftime()'s format via a bind parameter, so no part of the
 	// query is assembled from Go values.
@@ -1050,7 +1127,8 @@ func (s *SQLiteStore) GetTimeSeries(since time.Time, interval string) ([]TimeSer
 			COUNT(*) as session_count,
 			COALESCE(SUM(request_count), 0) as request_count,
 			COALESCE(SUM(bytes_in), 0) as bytes_in,
-			COALESCE(SUM(bytes_out), 0) as bytes_out
+			COALESCE(SUM(bytes_out), 0) as bytes_out,
+			MIN(start_time) as sample_start
 		FROM sessions
 		WHERE replace(substr(start_time, 1, 19), 'T', ' ') >= ?
 		GROUP BY bucket
@@ -1080,18 +1158,36 @@ func (s *SQLiteStore) GetTimeSeries(since time.Time, interval string) ([]TimeSer
 	var points []TimeSeriesPoint
 	for rows.Next() {
 		var point TimeSeriesPoint
-		var bucket string
-		if err := rows.Scan(&bucket, &point.SessionCount, &point.RequestCount, &point.BytesIn, &point.BytesOut); err != nil {
+		var bucket, sample string
+		if err := rows.Scan(&bucket, &point.SessionCount, &point.RequestCount, &point.BytesIn, &point.BytesOut, &sample); err != nil {
 			return nil, err
 		}
-		point.Timestamp, _ = time.Parse("2006-01-02 15:04:05", bucket)
+		loc := storedTimeLocation(sample)
+		point.Timestamp, _ = time.ParseInLocation("2006-01-02 15:04:05", bucket, loc)
 		if point.Timestamp.IsZero() {
-			point.Timestamp, _ = time.Parse("2006-01-02", bucket)
+			point.Timestamp, _ = time.ParseInLocation("2006-01-02", bucket, loc)
 		}
 		points = append(points, point)
 	}
 
 	return points, nil
+}
+
+// storedTimeLocation returns the zone of a start_time as stored: RFC3339 from
+// the current driver ("2026-12-06T00:22:42.26-05:00") or Go's Time.String()
+// from legacy rows ("2026-12-06 00:22:42.26 -0500 EST m=+1.0"). Anything it
+// cannot parse falls back to the server's local zone, which is the zone rows
+// are written in.
+func storedTimeLocation(stored string) *time.Location {
+	if i := strings.Index(stored, " m="); i >= 0 {
+		stored = stored[:i]
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999 -0700 MST", "2006-01-02 15:04:05.999999999-07:00"} {
+		if t, err := time.Parse(layout, stored); err == nil {
+			return t.Location()
+		}
+	}
+	return time.Local
 }
 
 // DB returns the underlying database handle for shared use by subsystems.

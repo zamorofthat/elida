@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,9 +51,25 @@ func (f FailureType) String() string {
 	}
 }
 
-// DetectFailure determines the type of failure from response/error
+// errFirstByteTimeout is the error of a request whose backend sent no
+// response headers within failover.first_byte_timeout.
+var errFirstByteTimeout = errors.New("no response from the backend within first_byte_timeout")
+
+// DetectFailure determines the type of failure from response/error. A 429
+// that carries Retry-After is not a failure; see DetectFailureWithin.
 func DetectFailure(resp *http.Response, err error) FailureType {
+	return DetectFailureWithin(resp, err, 0)
+}
+
+// DetectFailureWithin is DetectFailure with a limit on Retry-After: a 429
+// asking the client to wait longer than maxRetryAfter is a failure. With
+// maxRetryAfter 0, or a Retry-After that cannot be read, a 429 carrying the
+// header is left to the client.
+func DetectFailureWithin(resp *http.Response, err error, maxRetryAfter time.Duration) FailureType {
 	if err != nil {
+		if errors.Is(err, errFirstByteTimeout) {
+			return FailureTimeout
+		}
 		// Check for timeout
 		if os.IsTimeout(err) {
 			return FailureTimeout
@@ -99,7 +116,11 @@ func DetectFailure(resp *http.Response, err error) FailureType {
 	}
 	if resp.StatusCode == 429 {
 		// Check for retry-after header - if missing, treat as hard failure
-		if resp.Header.Get("Retry-After") == "" {
+		header := resp.Header.Get("Retry-After")
+		if header == "" {
+			return FailureRateLimit
+		}
+		if wait, ok := parseRetryAfter(header, time.Now()); ok && maxRetryAfter > 0 && wait > maxRetryAfter {
 			return FailureRateLimit
 		}
 	}
@@ -115,6 +136,17 @@ type FailoverConfig struct {
 	BackendTimeout time.Duration `yaml:"backend_timeout"`
 	PreserveModel  bool          `yaml:"preserve_model"`
 	FallbackOrder  []string      `yaml:"fallback_order"`
+	// FirstByteTimeout is how long a streaming request waits for a backend's
+	// response headers before the backend counts as failed. 0 = no limit.
+	FirstByteTimeout time.Duration `yaml:"first_byte_timeout"`
+	// MaxRetryAfter is the longest Retry-After on a 429 that is left to the
+	// client; a longer wait counts as a failed backend. 0 = a 429 that
+	// carries Retry-After is never a failure.
+	MaxRetryAfter time.Duration `yaml:"max_retry_after"`
+	// CrossFormat lets failover use a backend that speaks another API, when
+	// the backend is named in CrossFormatAllow.
+	CrossFormat      bool     `yaml:"cross_format"`
+	CrossFormatAllow []string `yaml:"cross_format_allow"`
 }
 
 // DefaultFailoverConfig returns sensible defaults
@@ -175,45 +207,92 @@ func (fc *FailoverController) RegisterBackend(name, url, backendType string, pri
 
 // SelectFallback chooses the next available backend
 func (fc *FailoverController) SelectFallback(sess *session.Session, failedBackend string) (*Backend, error) {
-	failedBackends := sess.GetFailedBackends()
+	return fc.selectFallback(sess, failedBackend, nil)
+}
+
+// selectFallback is SelectFallback restricted to backends eligible accepts.
+// A nil eligible accepts every backend.
+func (fc *FailoverController) selectFallback(sess *session.Session, failedBackend string, eligible func(*Backend) bool) (*Backend, error) {
+	return fc.pickFallback(append(sess.GetFailedBackends(), failedBackend), eligible)
+}
+
+// pickFallback chooses the first healthy, eligible backend not in excluded:
+// by the configured fallback order, then by priority.
+func (fc *FailoverController) pickFallback(excluded []string, eligible func(*Backend) bool) (*Backend, error) {
+	usable := func(b *Backend) bool {
+		return b.Healthy && !contains(excluded, b.Name) && (eligible == nil || eligible(b))
+	}
 
 	// If explicit fallback order is configured, use it
-	if len(fc.config.FallbackOrder) > 0 {
-		for _, name := range fc.config.FallbackOrder {
-			if name == failedBackend {
-				continue
-			}
-			if contains(failedBackends, name) {
-				continue
-			}
-			if backend, ok := fc.backends[name]; ok && backend.Healthy {
-				return backend, nil
-			}
+	for _, name := range fc.config.FallbackOrder {
+		if backend, ok := fc.backends[name]; ok && usable(backend) {
+			return backend, nil
 		}
 	}
 
 	// Otherwise, select by priority
 	var bestBackend *Backend
 	for _, backend := range fc.backends {
-		if backend.Name == failedBackend {
-			continue
-		}
-		if contains(failedBackends, backend.Name) {
-			continue
-		}
-		if !backend.Healthy {
+		if !usable(backend) {
 			continue
 		}
 		if bestBackend == nil || backend.Priority < bestBackend.Priority {
 			bestBackend = backend
 		}
 	}
-
 	if bestBackend == nil {
 		return nil, errors.New("no available fallback backends")
 	}
-
 	return bestBackend, nil
+}
+
+// NextFallback picks the backend to retry one request on. tried lists the
+// backends that have failed for this request, the one that just failed last;
+// they are passed over, and their number is what max_retries limits. Nothing
+// is remembered between requests: a backend that failed for an earlier
+// request of the session is a candidate again. Backends eligible rejects are
+// passed over without counting as attempts; a nil eligible accepts every
+// backend.
+func (fc *FailoverController) NextFallback(
+	ctx context.Context,
+	sess *session.Session,
+	tried []string,
+	failureType FailureType,
+	eligible func(*Backend) bool,
+) (*Backend, error) {
+	if !fc.config.Enabled {
+		return nil, errors.New("failover not enabled")
+	}
+	if len(tried) == 0 {
+		return nil, errors.New("no failed backend to fail over from")
+	}
+	failed := tried[len(tried)-1]
+	// Kept on the session as a record for operators only.
+	sess.AddFailedBackend(failed)
+
+	slog.Info("failover triggered",
+		"session_id", sess.ID,
+		"failed_backend", failed,
+		"failure_type", failureType.String(),
+		"attempt", len(tried),
+	)
+	if len(tried) > fc.config.MaxRetries {
+		return nil, fmt.Errorf("max failover retries exceeded (%d)", fc.config.MaxRetries)
+	}
+
+	fallback, err := fc.pickFallback(tried, eligible)
+	if err != nil {
+		return nil, err
+	}
+	if fc.config.RetryDelay > 0 {
+		select {
+		case <-time.After(fc.config.RetryDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	slog.Info("failover selected", "session_id", sess.ID, "from", failed, "to", fallback.Name)
+	return fallback, nil
 }
 
 // HandleFailover attempts to failover to another backend
@@ -222,6 +301,20 @@ func (fc *FailoverController) HandleFailover(
 	sess *session.Session,
 	failedBackend string,
 	failureType FailureType,
+) (*Backend, error) {
+	return fc.HandleFailoverAmong(ctx, sess, failedBackend, failureType, nil)
+}
+
+// HandleFailoverAmong is HandleFailover restricted to backends eligible
+// accepts. Backends it rejects are passed over without being recorded as
+// failed, so they do not use up the session's retry budget. A nil eligible
+// accepts every backend.
+func (fc *FailoverController) HandleFailoverAmong(
+	ctx context.Context,
+	sess *session.Session,
+	failedBackend string,
+	failureType FailureType,
+	eligible func(*Backend) bool,
 ) (*Backend, error) {
 	if !fc.config.Enabled {
 		return nil, errors.New("failover not enabled")
@@ -244,7 +337,7 @@ func (fc *FailoverController) HandleFailover(
 	}
 
 	// Select fallback
-	fallback, err := fc.SelectFallback(sess, failedBackend)
+	fallback, err := fc.selectFallback(sess, failedBackend, eligible)
 	if err != nil {
 		return nil, err
 	}
@@ -314,6 +407,11 @@ func BuildFailoverController(cfg config.FailoverConfig, rt *router.Router) *Fail
 		RetryDelay:    cfg.RetryDelay,
 		PreserveModel: cfg.PreserveModel,
 		FallbackOrder: cfg.FallbackOrder,
+
+		FirstByteTimeout: cfg.FirstByteTimeout,
+		MaxRetryAfter:    cfg.MaxRetryAfter,
+		CrossFormat:      cfg.CrossFormat.Enabled,
+		CrossFormatAllow: cfg.CrossFormat.Allow,
 	})
 
 	priority := make(map[string]int, len(cfg.FallbackOrder))
@@ -331,6 +429,48 @@ func BuildFailoverController(cfg config.FailoverConfig, rt *router.Router) *Fail
 	}
 
 	return fc
+}
+
+// parseRetryAfter reads a Retry-After header: a number of seconds or an
+// HTTP date. ok is false when the header is absent or unreadable.
+func parseRetryAfter(header string, now time.Time) (wait time.Duration, ok bool) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0, false
+	}
+	if seconds, err := strconv.ParseFloat(header, 64); err == nil {
+		if seconds < 0 || seconds > maxRetryAfterSeconds {
+			return 0, false
+		}
+		return time.Duration(seconds * float64(time.Second)), true
+	}
+	at, err := http.ParseTime(header)
+	if err != nil {
+		return 0, false
+	}
+	return max(at.Sub(now), 0), true
+}
+
+// maxRetryAfterSeconds bounds a numeric Retry-After so it cannot overflow a
+// time.Duration; nothing legitimate asks for more than a year.
+const maxRetryAfterSeconds = 365 * 24 * 3600
+
+// FirstByteTimeout is how long a streaming request waits for a backend's
+// response headers; 0 means no limit.
+func (fc *FailoverController) FirstByteTimeout() time.Duration {
+	return fc.config.FirstByteTimeout
+}
+
+// CrossFormatAllowed reports whether the operator approved the named
+// backend to receive traffic translated from another API.
+func (fc *FailoverController) CrossFormatAllowed(name string) bool {
+	return fc.config.CrossFormat && contains(fc.config.CrossFormatAllow, name)
+}
+
+// DetectFailure is the package-level DetectFailure with the controller's
+// max_retry_after applied.
+func (fc *FailoverController) DetectFailure(resp *http.Response, err error) FailureType {
+	return DetectFailureWithin(resp, err, fc.config.MaxRetryAfter)
 }
 
 func contains(slice []string, item string) bool {

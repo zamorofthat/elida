@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
-import { formatBytes, formatDuration, formatDurationStr, truncateId } from '../utils'
-import { StateBadge, FingerprintBadge } from './shared/Badge'
+import { formatBytes, formatDuration, formatDurationStr, truncateId, userAgentInfo, formatRisk } from '../utils'
+import { StateBadge, FingerprintBadge, SeverityBadge } from './shared/Badge'
 import { SessionTurns } from './SessionTurns'
 import { KillControl, killBlockLabel } from './KillControl'
 
@@ -26,7 +26,9 @@ function DurationTicker({ startTime, durationMs, duration, state }) {
   return <span class="mono duration">{formatDurationStr(duration)}</span>
 }
 
-export function SessionRow({ session, onKill, onViewDetail }) {
+// flagSeverity is the highest severity the session was flagged at. It stands
+// in for the risk score once the session has ended and the score is gone.
+export function SessionRow({ session, flagSeverity, onKill, onViewDetail }) {
   const [expanded, setExpanded] = useState(false)
 
   const formatBackends = (s) => {
@@ -42,8 +44,11 @@ export function SessionRow({ session, onKill, onViewDetail }) {
     }
   }
 
-  const riskScore = session.risk_score || 0
-  const riskClass = riskScore >= 30 ? 'risk-high' : riskScore >= 10 ? 'risk-med' : ''
+  const ua = userAgentInfo(session.metadata)
+  const riskScore = formatRisk(session.risk_score)
+  const showFlag = !(riskScore > 0) && !!flagSeverity
+  const riskClass = riskScore >= 30 ? 'risk-high' : riskScore >= 10 ? 'risk-med'
+    : !showFlag ? '' : flagSeverity === 'critical' ? 'risk-high' : flagSeverity === 'warning' ? 'risk-med' : ''
 
   return (
     <div class={'session-row-wrapper' + (expanded ? ' expanded' : '')}>
@@ -54,13 +59,19 @@ export function SessionRow({ session, onKill, onViewDetail }) {
         <div class="session-row-left">
           <span class="session-row-expand">{expanded ? '\u25BE' : '\u25B8'}</span>
           {session.state === 'active' && <span class="live-dot" />}
-          <span class="mono session-row-id">{truncateId(session.id)}</span>
+          <span class="mono session-row-id" title={session.id}>{truncateId(session.id)}</span>
           <StateBadge state={session.state} />
           {killBlockLabel(session) && <span class="kill-block-note">{killBlockLabel(session)}</span>}
         </div>
 
         <div class="session-row-center">
           <span class="mono muted session-row-backends">{formatBackends(session)}</span>
+          {ua && (
+            <span class="mono muted session-row-ua" title={ua.full}>
+              {ua.label}
+              {ua.changed && <span class="session-row-ua-changed" title="User-Agent changed during this session"> changed</span>}
+            </span>
+          )}
           <span class="session-row-reqs">{session.request_count} req</span>
           <span class="mono session-row-bytes">
             {formatBytes(session.bytes_in)} / {formatBytes(session.bytes_out)}
@@ -77,6 +88,11 @@ export function SessionRow({ session, onKill, onViewDetail }) {
           {riskScore > 0 && (
             <span class={'session-row-risk ' + riskClass}>
               {riskScore}
+            </span>
+          )}
+          {showFlag && (
+            <span class="session-row-flag" title="Flagged by policy">
+              <SeverityBadge severity={flagSeverity} />
             </span>
           )}
           <FingerprintBadge bucket={session.fingerprint_bucket} distance={session.fingerprint_distance} />

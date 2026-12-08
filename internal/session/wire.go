@@ -51,10 +51,18 @@ type sessionData struct {
 
 	TokensIn        int64          `json:"tokens_in,omitempty"`
 	TokensOut       int64          `json:"tokens_out,omitempty"`
+	TokensCached    int64          `json:"tokens_cached,omitempty"`
 	ToolCalls       int            `json:"tool_calls,omitempty"`
 	ToolCallCounts  map[string]int `json:"tool_call_counts,omitempty"`
 	ToolCallHistory []toolCallWire `json:"tool_call_history,omitempty"`
 	FailedBackends  []string       `json:"failed_backends,omitempty"`
+	PinnedBackend   string         `json:"pinned_backend,omitempty"`
+
+	PromptSampleTokens int64 `json:"prompt_sample_tokens,omitempty"`
+	PromptSampleBytes  int64 `json:"prompt_sample_bytes,omitempty"`
+
+	FailoverEvents     []FailoverEvent `json:"failover_events,omitempty"`
+	TranslationDropped map[string]int  `json:"translation_dropped,omitempty"`
 
 	// The shadow structs are numbers, enums, identifiers and timestamps;
 	// TestSemanticShadow_CarriesNoContentFields proves the first content-free.
@@ -112,11 +120,19 @@ func sessionToData(sess *Session) *sessionData {
 		BinaryFrames:      sess.BinaryFrames,
 		TokensIn:          sess.TokensIn,
 		TokensOut:         sess.TokensOut,
+		TokensCached:      sess.TokensCached,
 		ToolCalls:         sess.ToolCalls,
 		ToolCallCounts:    maps.Clone(sess.ToolCallCounts),
 		FailedBackends:    slices.Clone(sess.FailedBackends),
-		SemanticShadow:    slices.Clone(sess.SemanticShadow),
-		CorrelationShadow: cloneCorrelationShadow(sess.CorrelationShadow),
+		PinnedBackend:     sess.PinnedBackend,
+
+		PromptSampleTokens: sess.PromptSampleTokens,
+		PromptSampleBytes:  sess.PromptSampleBytes,
+
+		FailoverEvents:     slices.Clone(sess.FailoverEvents),
+		TranslationDropped: maps.Clone(sess.TranslationDropped),
+		SemanticShadow:     slices.Clone(sess.SemanticShadow),
+		CorrelationShadow:  cloneCorrelationShadow(sess.CorrelationShadow),
 
 		SemanticShadowDropped:    sess.SemanticShadowDropped,
 		CorrelationShadowDropped: sess.CorrelationShadowDropped,
@@ -163,11 +179,19 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 		killChan:          killChan,
 		TokensIn:          sd.TokensIn,
 		TokensOut:         sd.TokensOut,
+		TokensCached:      sd.TokensCached,
 		ToolCalls:         sd.ToolCalls,
 		ToolCallCounts:    sd.ToolCallCounts,
 		FailedBackends:    sd.FailedBackends,
-		SemanticShadow:    clampHead(sd.SemanticShadow, MaxSemanticShadow),
-		CorrelationShadow: clampHead(sd.CorrelationShadow, MaxCorrelationShadow),
+		PinnedBackend:     sd.PinnedBackend,
+
+		PromptSampleTokens: sd.PromptSampleTokens,
+		PromptSampleBytes:  sd.PromptSampleBytes,
+
+		FailoverEvents:     sd.FailoverEvents,
+		TranslationDropped: sd.TranslationDropped,
+		SemanticShadow:     clampHead(sd.SemanticShadow, MaxSemanticShadow),
+		CorrelationShadow:  clampHead(sd.CorrelationShadow, MaxCorrelationShadow),
 
 		SemanticShadowDropped:    sd.SemanticShadowDropped + overCap(sd.SemanticShadow, MaxSemanticShadow),
 		CorrelationShadowDropped: sd.CorrelationShadowDropped + overCap(sd.CorrelationShadow, MaxCorrelationShadow),
@@ -187,6 +211,13 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 		sess.ToolCallHistory = make([]ToolCallRecord, len(hist))
 		for i, r := range hist {
 			sess.ToolCallHistory[i] = ToolCallRecord{Timestamp: r.Timestamp, ToolName: r.ToolName, ToolType: r.ToolType, RequestID: r.RequestID}
+			// Calls still in the history stay counted after a store round trip.
+			if r.RequestID != "" {
+				if sess.seenToolCallIDs == nil {
+					sess.seenToolCallIDs = make(map[string]struct{})
+				}
+				sess.seenToolCallIDs[r.RequestID] = struct{}{}
+			}
 		}
 	}
 	return sess

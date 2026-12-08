@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"net/http"
 	"testing"
+	"time"
 
 	"elida/internal/config"
 	"elida/internal/router"
@@ -44,5 +46,30 @@ func TestBuildFailoverControllerRegistersAllBackends(t *testing.T) {
 	mist, _ := fc.GetBackend("mistral")
 	if local.Priority >= nemo.Priority || nemo.Priority >= mist.Priority {
 		t.Errorf("priorities wrong: local=%d nemotron=%d mistral=%d", local.Priority, nemo.Priority, mist.Priority)
+	}
+}
+
+func TestBuildFailoverControllerCarriesDetectionSettings(t *testing.T) {
+	fc := BuildFailoverController(config.FailoverConfig{
+		Enabled: true, FirstByteTimeout: 30 * time.Second, MaxRetryAfter: 10 * time.Second,
+	}, buildTestRouter(t))
+	if got := fc.FirstByteTimeout(); got != 30*time.Second {
+		t.Errorf("FirstByteTimeout = %v, want 30s", got)
+	}
+	long := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"60"}}}
+	if got := fc.DetectFailure(long, nil); got != FailureRateLimit {
+		t.Errorf("a 429 asking for 60s with max_retry_after 10s = %v, want rate_limit", got)
+	}
+}
+
+func TestRouterCarriesContextWindow(t *testing.T) {
+	rt, err := router.NewRouter(map[string]config.BackendConfig{
+		"local": {URL: "http://127.0.0.1:1", Type: "openai", Default: true, ContextWindow: 32000},
+	}, config.RoutingConfig{Methods: []string{"default"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := rt.GetBackend("local"); b.ContextWindow != 32000 {
+		t.Errorf("ContextWindow = %d, want 32000", b.ContextWindow)
 	}
 }

@@ -78,6 +78,9 @@ curl -X POST http://localhost:9090/control/sessions/{session-id}/kill
 
 # Resume a killed session
 curl -X POST http://localhost:9090/control/sessions/{session-id}/resume
+
+# Send a session that failed over back through normal routing
+curl -X POST http://localhost:9090/control/sessions/{session-id}/unpin
 ```
 
 ### Policy & Flagging

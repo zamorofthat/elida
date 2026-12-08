@@ -423,6 +423,9 @@ func (a *app) initSessionEndCallback() {
 			RequestCount: snap.RequestCount,
 			BytesIn:      snap.BytesIn,
 			BytesOut:     snap.BytesOut,
+			TokensIn:     snap.TokensIn,
+			TokensOut:    snap.TokensOut,
+			TokensCached: snap.TokensCached,
 			Backend:      snap.Backend,
 			ClientAddr:   snap.ClientAddr,
 			Metadata:     snap.Metadata,
@@ -432,6 +435,10 @@ func (a *app) initSessionEndCallback() {
 			// Shadow correlation matches carry no content. Unbind above ran
 			// before this snapshot, so no further match can land on sess.
 			CorrelationShadow: storage.CorrelationShadowFromSession(snap.CorrelationShadow),
+			// The failover record carries backend names, reasons and
+			// counts, no content.
+			FailoverEvents:     snap.FailoverEvents,
+			TranslationDropped: snap.TranslationDropped,
 		}
 
 		a.enrichRecordFromPolicy(&record, snap.ID, snap.StartTime)
@@ -505,9 +512,11 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 			EventCategory: v.EventCategory,
 			FrameworkRef:  v.FrameworkRef,
 			SourceRole:    v.SourceRole,
-			EvidenceOnly:  v.EvidenceOnly,
-			EventID:       v.EventID,
-			Timestamp:     v.Timestamp,
+			// The severity the engine shows while the session is live.
+			EffectiveSeverity: string(v.EffectiveSeverity),
+			EvidenceOnly:      v.EvidenceOnly,
+			EventID:           v.EventID,
+			Timestamp:         v.Timestamp,
 			// Decision metadata carries no content, so it needs no redaction.
 			Semantic: storage.SemanticEvidenceFromPolicy(v.Semantic),
 			// Match evidence carries no content either.
@@ -524,13 +533,12 @@ func (a *app) enrichRecordFromCaptureBuffer(record *storage.SessionRecord, sessi
 	if a.proxyCaptureBuf == nil || !a.proxyCaptureBuf.HasContent(sessionID) {
 		return
 	}
-	capturedAll := a.proxyCaptureBuf.GetContent(sessionID)
-	if len(record.CapturedContent) > 0 {
-		// Policy captures take priority (they include violation context)
-		return
-	}
-	for _, c := range capturedAll {
-		record.CapturedContent = append(record.CapturedContent, storage.CapturedRequest{
+	// A flagged session already has the policy engine's captures, cut to the
+	// engine's own limit; the buffer has every forwarded request at
+	// storage.max_capture_size. Keep the fuller copy of each.
+	var all []storage.CapturedRequest
+	for _, c := range a.proxyCaptureBuf.GetContent(sessionID) {
+		all = append(all, storage.CapturedRequest{
 			Timestamp:    c.Timestamp,
 			Method:       c.Method,
 			Path:         c.Path,
@@ -539,6 +547,7 @@ func (a *app) enrichRecordFromCaptureBuffer(record *storage.SessionRecord, sessi
 			StatusCode:   c.StatusCode,
 		})
 	}
+	record.CapturedContent = storage.MergeCaptures(all, record.CapturedContent)
 }
 
 // redactRecord applies redaction to all sensitive fields in a session record
@@ -1425,6 +1434,12 @@ func (a *app) initControlAPI() {
 	}
 	if a.cfg.Control.Auth.Enabled {
 		controlOpts = append(controlOpts, control.WithAuth(a.cfg.Control.Auth.APIKey))
+	}
+	// The same redactor that scrubs stored records scrubs flagged content
+	// served live. Checked here so a nil *PatternRedactor never becomes a
+	// non-nil interface.
+	if a.redactor != nil {
+		controlOpts = append(controlOpts, control.WithRedactor(a.redactor))
 	}
 	// Deprecated compatibility shim, deliberately an environment variable and
 	// not a config key: it is temporary, it changes nothing at runtime, and it
