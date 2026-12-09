@@ -2,7 +2,6 @@ package control
 
 import (
 	"crypto/subtle"
-	"elida/internal/framework"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -18,6 +17,7 @@ import (
 	"elida/internal/correlation"
 	"elida/internal/dashboard"
 	"elida/internal/fingerprint"
+	"elida/internal/framework"
 	"elida/internal/instruction"
 	"elida/internal/panel"
 	"elida/internal/policy"

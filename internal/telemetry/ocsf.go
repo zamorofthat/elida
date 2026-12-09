@@ -1,9 +1,10 @@
 package telemetry
 
 import (
-	"elida/internal/framework"
 	"encoding/json"
 	"time"
+
+	"elida/internal/framework"
 )
 
 // OCSF schema version

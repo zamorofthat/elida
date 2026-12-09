@@ -1,7 +1,6 @@
 package config
 
 import (
-	"elida/internal/framework"
 	"fmt"
 	"log/slog"
 	"math"
@@ -17,6 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"elida/internal/correlation"
+	"elida/internal/framework"
 )
 
 // envRefPattern matches ${IDENTIFIER} references in config values.
