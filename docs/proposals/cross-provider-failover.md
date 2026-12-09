@@ -358,3 +358,19 @@ None of design; see Decisions. Left to check or decide after delivery:
   `first_byte_timeout` set, that limit covers this wait too, and a stalled
   fallback is left for the next one. With it unset (the default) the wait
   has no limit, as before this work.
+- **Fixing requests between backends of the same format: deferred.**
+  Translation adapts a request only when a failover crosses formats: it
+  keeps the options the other API understands and counts the rest. When
+  client and backend share a format, the request passes through as sent.
+  OpenAI-compatible providers differ in what they accept, so a fallback
+  between two of them can fail on a parameter one does not take (for
+  example `reasoning_effort`). Some gateways drop such a parameter and
+  retry after the 400.
+
+  Not done until users ask for it. Providers also disagree on how they
+  report an over-long context (Groq's 413 against others' 400), which
+  parameters they accept and how tool calls come back, so a gateway can
+  only patch them one provider at a time; the lasting fix is a shared
+  standard for those responses. If it is built, it follows this design's
+  rules: drop only from a list of options known to be safe, never
+  content or tools, and count every drop on the session.
