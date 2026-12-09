@@ -2,6 +2,14 @@
   "version": "1",
   "lines": [
     {
+      "id": "kerno",
+      "source": "local",
+      "spec": "kerno",
+      "stageIds": [],
+      "programPath": ".har/lines/kerno/line.json",
+      "installedAt": "2026-12-09T14:44:23.848Z"
+    },
+    {
       "id": "verify",
       "source": "local",
       "spec": "verify",

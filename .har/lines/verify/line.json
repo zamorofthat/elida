@@ -51,11 +51,6 @@
         "id": "agent-usable",
         "fromStation": "full",
         "tier": "full"
-      },
-      {
-        "id": "backend-validation",
-        "fromStation": "full",
-        "tier": "full"
       }
     ]
   },

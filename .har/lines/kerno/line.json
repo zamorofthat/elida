@@ -1,0 +1,38 @@
+{
+  "contractVersion": 1,
+  "id": "kerno",
+  "title": "Kerno backend validation",
+  "description": "Re-runs the local Kerno scenario suite (.kerno/scenarios, gitignored) against a slot's control API. Opt-in: needs 'kerno init' in the slot's worktree, which stops any other Kerno agent on the machine, and runs one slot at a time. Not required, so it never gates commits.",
+  "skills": [],
+  "mcp": [],
+  "plugins": [],
+  "stations": [
+    {
+      "id": "validate",
+      "title": "Kerno scenario suite",
+      "description": "Every scenario in .kerno/scenarios/endpoints passes against the slot's control API (SITE_URL).",
+      "work": {
+        "source": "none",
+        "ids": [],
+        "optional": true
+      }
+    }
+  ],
+  "gate": {
+    "cumulative": true,
+    "optInEnv": null,
+    "stages": [
+      {
+        "id": "backend-validation",
+        "fromStation": "validate",
+        "tier": "full"
+      }
+    ]
+  },
+  "extraStages": [],
+  "handoff": {
+    "autonomousShip": false,
+    "waitFor": "human review before merge or release"
+  },
+  "prototypeNotes": []
+}
