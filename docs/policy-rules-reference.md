@@ -852,7 +852,7 @@ The known IDs:
 | `owasp-mcp-2025` | MCP01 Token Mismanagement & Secret Exposure, MCP02 Privilege Escalation via Scope Creep, MCP03 Tool Poisoning, MCP04 Software Supply Chain Attacks & Dependency Tampering, MCP05 Command Injection & Execution, MCP06 Prompt Injection via Contextual Payloads, MCP07 Insufficient Authentication & Authorization, MCP08 Lack of Audit and Telemetry, MCP09 Shadow MCP Servers, MCP10 Context Injection & Over-Sharing |
 | `mitre-atlas` | AML.T0024 Exfiltration via AI Inference API, AML.T0029 Denial of AI Service, AML.T0034 Cost Harvesting, AML.T0040 AI Model Inference API Access, AML.T0051 LLM Prompt Injection (.000 Direct, .001 Indirect, .002 Triggered), AML.T0053 AI Agent Tool Invocation, AML.T0054 LLM Jailbreak, AML.T0055 Unsecured Credentials |
 
-Tag your own rules the same way, in `policy.rules` or in a custom rule saved from the dashboard:
+Tag your own rules the same way, in `policy.rules` or in a custom rule (`policy.custom_rules` in the saved settings, or through the settings API). The dashboard keeps a custom rule's tags when you edit the rule, but has no field for adding them:
 
 ```yaml
 policy:
@@ -866,7 +866,7 @@ policy:
         - "owasp-llm-2026:LLM02"
 ```
 
-An unknown framework key or ID is refused: at startup for `policy.rules`, and on save for a dashboard custom rule.
+An unknown framework key or ID is refused: at startup for `policy.rules`, and on save for a custom rule.
 
 Where tags appear:
 
