@@ -79,7 +79,7 @@
     {
       "id": "api-health",
       "kind": "test",
-      "description": "ELIDA proxy listener /health (API_PORT)",
+      "description": "ELIDA control listener /control/health (API_PORT; HARNESS_HEALTH_CHECK_PATH)",
       "script": "stages/api-health.sh",
       "artifacts": [],
       "requiresAgentId": true,

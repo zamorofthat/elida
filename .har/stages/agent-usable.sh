@@ -13,8 +13,9 @@ AGENT_ID="${1:-${AGENT_ID:?Usage: agent-usable.sh <agent-id>}}"
 : "${FE_PORT:?FE_PORT not set — is ${ENV_FILE} the slot env?}"
 : "${API_PORT:?API_PORT not set — is ${ENV_FILE} the slot env?}"
 
-control="http://127.0.0.1:${FE_PORT}"
-proxy="http://127.0.0.1:${API_PORT}"
+# API_PORT is the control listener and FE_PORT the proxy (see harness.env).
+control="http://127.0.0.1:${API_PORT}"
+proxy="http://127.0.0.1:${FE_PORT}"
 start_ms=$(($(date +%s) * 1000))
 result() { printf '{"status":"%s","stageId":"agent-usable","agent_id":"%s","total_ms":%d}\n' "$1" "$AGENT_ID" $(( $(date +%s) * 1000 - start_ms )); }
 fail() { echo "agent-usable: ✗ $*" >&2; result fail; exit 1; }

@@ -42,7 +42,7 @@ Customize the harness only through `harness.env`, `stages.json` + `.har/stages/`
 ### ELIDA in a slot
 
 - **One process,** `har-elida-agent-<id>-elida` under PM2: it builds `./cmd/elida` from the work dir and runs it with `configs/elida.yaml`. After editing Go code, `har env agent <id> restart` rebuilds and restarts it.
-- **Two listeners,** with ports from `.env.agent.<id>` (never hardcode them; `har env agent <id> url` prints them): `FE_PORT` is the control API (`/control/*`) and the dashboard (`/`), and `API_PORT` is the proxy, where an agent's LLM base URL points.
+- **Two listeners,** with ports from `.env.agent.<id>` (never hardcode them; `har env agent <id> url` prints them): `API_PORT` is the control API (`/control/*`) and the dashboard (`/`), and `FE_PORT` is the proxy, where an agent's LLM base URL points. `.env.agent.<id>` also has them as `DASHBOARD_URL`, `CONTROL_URL` and `PROXY_URL`.
 - **State:** sessions are in memory, and history is `data/elida.db` inside the work dir, so each slot starts empty. There is no shared infrastructure.
 - **Credentials:** the control API has auth off and listens on loopback, so it needs none. Proxying real LLM traffic needs your own provider key in the client's environment; never write a key into a file, config or commit.
 - **Dashboard changes:** the slot serves the committed bundle, so after a `web/src` change run `make web-build` in the work dir and restart the slot.
