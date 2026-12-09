@@ -2229,7 +2229,7 @@ func secretInRequestRule(observe bool) PolicyRule {
 }
 
 // getMinimalPreset returns basic rate limiting rules only (development/testing)
-func getMinimalPreset() []PolicyRule {
+func getMinimalPresetRules() []PolicyRule {
 	return []PolicyRule{
 		{Name: "rate_limit_high", Type: "requests_per_minute", Threshold: 60, Severity: "critical", Action: "block", Description: "FIREWALL: Request rate exceeds 60/min"},
 		{Name: "high_request_count", Type: "request_count", Threshold: 500, Severity: "warning", Action: "flag", Description: "FIREWALL: Session exceeded 500 requests"},
@@ -2244,7 +2244,7 @@ func getMinimalPreset() []PolicyRule {
 // agents legitimately emit bash -c / sudo / rm -rf / curl|sh in their own
 // output, and their rapid tool loops look like high-rate high-entropy
 // bursts to anomaly detectors (integration feedback #3).
-func getCodingAgentPreset() []PolicyRule {
+func getCodingAgentPresetRules() []PolicyRule {
 	return append([]PolicyRule{
 		// ---- Enforced: structural, can't false-fire on agent output ----
 		{Name: "block_dangerous_tools", Type: "tool_blocked", Target: "response", Patterns: []string{
@@ -2310,7 +2310,7 @@ func getCodingAgentPreset() []PolicyRule {
 }
 
 // getStandardPreset returns OWASP basics + rate limits (production default)
-func getStandardPreset() []PolicyRule {
+func getStandardPresetRules() []PolicyRule {
 	return append([]PolicyRule{
 		// Rate limiting (applies to metrics, not content)
 		{Name: "rate_limit_high", Type: "requests_per_minute", Threshold: 60, Severity: "critical", Action: "block", Description: "FIREWALL: Request rate exceeds 60/min"},
@@ -2458,7 +2458,7 @@ func getStandardPreset() []PolicyRule {
 }
 
 // getStrictPreset returns full OWASP + NIST + PII detection (high-security)
-func getStrictPreset() []PolicyRule {
+func getStrictPresetRules() []PolicyRule {
 	rules := getStandardPreset()
 
 	// Additional OWASP LLM02 - Insecure Output Handling (RESPONSE-SIDE)
@@ -2600,7 +2600,7 @@ func getStrictPreset() []PolicyRule {
 // getMCPPreset returns MCP-specific security rules mapped to OWASP MCP Top 10.
 // These rules detect attacks against Model Context Protocol server communication
 // including tool poisoning, rug pulls, prompt injection via tools, and protocol abuse.
-func getMCPPreset() []PolicyRule {
+func getMCPPresetRules() []PolicyRule {
 	rules := getStandardPreset()
 
 	rules = append(rules, []PolicyRule{

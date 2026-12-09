@@ -2,6 +2,7 @@ package unit
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -125,6 +126,10 @@ func TestEnforce_RecordsAnOrdinaryViolationThatRaisesRisk(t *testing.T) {
 	}
 	if v.Action != "flag" {
 		t.Fatalf("Action = %q, want flag: the ladder decides what happens, not the rule", v.Action)
+	}
+	wantTags := []string{"owasp-llm-2026:LLM01", "owasp-agentic-2026:ASI01", "mitre-atlas:AML.T0051"}
+	if !slices.Equal(v.Frameworks, wantTags) {
+		t.Fatalf("Frameworks = %v, want %v", v.Frameworks, wantTags)
 	}
 }
 
