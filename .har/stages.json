@@ -89,8 +89,14 @@
       "id": "unit-tests",
       "kind": "test",
       "description": "Go unit tests with the race detector, as CI's Unit Tests job (internal/... and test/unit/...)",
-      "command": "${GO_BIN:-go} test -race -count=1 ./internal/... ./test/unit/...",
-      "artifacts": [],
+      "command": "log=\"$HAR_HARNESS_DIR/artifacts/unit-tests/go-test-agent-{agentId}.log\"; mkdir -p \"$(dirname \"$log\")\"; ${GO_BIN:-go} test -race -count=1 ./internal/... ./test/unit/... >\"$log\" 2>&1; rc=$?; grep -E -- \"--- FAIL|^FAIL|^panic:|_test.go:[0-9]+:\" \"$log\" | tail -60; echo \"full go test output: $log\"; exit $rc",
+      "artifacts": [
+        {
+          "path": ".har/artifacts/unit-tests",
+          "kind": "directory",
+          "description": "Full go test output per slot (the runner keeps only the tail)"
+        }
+      ],
       "requiresAgentId": true,
       "tier": "full",
       "env": {
