@@ -1,6 +1,6 @@
 # Proposal: framework tags on policy rules
 
-**Status:** design agreed 2026-12-08, implementation in progress.
+**Status:** design agreed 2026-12-08; implemented on `feat/framework-tags`.
 
 ## Why
 
