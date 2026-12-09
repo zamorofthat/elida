@@ -2,6 +2,7 @@ package control
 
 import (
 	"crypto/subtle"
+	"elida/internal/framework"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -432,6 +433,7 @@ func (h *Handler) layeredRules(merged config.Settings) []policy.Rule {
 			Severity:       policy.Severity(cr.Severity),
 			Description:    cr.Description,
 			Action:         cr.Action,
+			Frameworks:     cr.Frameworks,
 		}
 		rules = append(rules, rule)
 	}
@@ -2395,6 +2397,13 @@ func (h *Handler) saveSettings(w http.ResponseWriter, r *http.Request, settings 
 			continue
 		}
 		problems = append(problems, "policy.custom_rules: the rule name "+strconv.Quote(cr.Name)+" is reserved for semantic detection or temporal correlation; choose another name")
+	}
+	for _, cr := range next.Policy.CustomRules {
+		for _, tag := range cr.Frameworks {
+			if _, err := framework.Parse(tag); err != nil {
+				problems = append(problems, "policy.custom_rules: rule "+strconv.Quote(cr.Name)+": "+err.Error())
+			}
+		}
 	}
 	changes := config.DecisionSettingsChanges(prev.Decision, next.Decision)
 	if len(changes) > 0 {

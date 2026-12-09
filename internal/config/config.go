@@ -1,6 +1,7 @@
 package config
 
 import (
+	"elida/internal/framework"
 	"fmt"
 	"log/slog"
 	"math"
@@ -532,6 +533,10 @@ type PolicyRule struct {
 	Action         string   `yaml:"action"`       // flag, block, terminate (for content/tool rules)
 	Observe        bool     `yaml:"observe"`      // Observe only: flag + capture, never enforces, contributes 0 to the risk ladder
 	RedactMatch    bool     `yaml:"redact_match"` // Record "[redacted]" instead of the matched text, for rules that match credentials
+	// Frameworks tag the rule with framework IDs, such as
+	// "owasp-llm-2026:LLM01" (see internal/framework). Validate rejects an
+	// unknown framework or ID.
+	Frameworks []string `yaml:"frameworks"`
 }
 
 // BackendConfig defines a single backend configuration
@@ -1744,6 +1749,15 @@ func (c *Config) Validate() *ValidationResult {
 	// config rule sharing one would merge into the same per-rule display
 	// entry as semantic decisions.
 	for i, r := range c.Policy.Rules {
+		for j, tag := range r.Frameworks {
+			if _, err := framework.Parse(tag); err != nil {
+				errors = append(errors, ValidationError{
+					Field:   fmt.Sprintf("policy.rules[%d].frameworks[%d]", i, j),
+					Message: err.Error(),
+					Hint:    "use a tag such as owasp-llm-2026:LLM01; the known IDs are listed in docs/policy-rules-reference.md",
+				})
+			}
+		}
 		if reservedSemanticRuleNames[r.Name] {
 			errors = append(errors, ValidationError{
 				Field:   fmt.Sprintf("policy.rules[%d].name", i),

@@ -1036,6 +1036,7 @@ func (a *app) setupPolicyEngine() error {
 			Action:         r.Action,
 			Observe:        r.Observe,
 			RedactMatch:    r.RedactMatch,
+			Frameworks:     r.Frameworks,
 		}
 	}
 
