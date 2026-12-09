@@ -1,6 +1,7 @@
 # Proposal: framework tags on policy rules
 
-**Status:** proposed 2026-12-08, not agreed, not implemented.
+**Status:** design agreed 2026-12-08, not implemented. Plan:
+`docs/superpowers/plans/2026-12-08-framework-tags.md`.
 
 ## Why
 
@@ -31,20 +32,24 @@ Three problems follow:
    description that the parser does not recognise, so their findings
    export with no reference. Of 96 preset rule descriptions, 48 start with
    an OWASP LLM ID.
-2. **The OWASP numbering is the 2023 list (v1.1), not the current 2025
-   list, and the reference does not say which.** The same ID means a
-   different risk in each:
+2. **The OWASP numbering is the 2023 list (v1.1), not the current 2026
+   list (released 2026-09-01), and the reference does not say which.** The
+   same ID means a different risk in each:
 
-   | ID | ELIDA uses it for (2023 meaning) | 2025 meaning |
+   | ID | ELIDA uses it for (2023 meaning) | 2026 meaning |
    | --- | --- | --- |
    | LLM02 | SQL in a response (Insecure Output Handling) | Sensitive Information Disclosure |
-   | LLM06 | Credentials, card numbers (Sensitive Information Disclosure) | Excessive Agency |
-   | LLM07 | Dangerous tool calls (Insecure Plugin Design) | System Prompt Leakage |
-   | LLM08 | Shell, destructive file operations (Excessive Agency) | Vector and Embedding Weaknesses |
-   | LLM10 | Model extraction (Model Theft) | Unbounded Consumption |
+   | LLM06 | Credentials, card numbers (Sensitive Information Disclosure) | Unbounded Consumption |
+   | LLM07 | Dangerous tool calls (Insecure Plugin Design) | Misinformation |
+   | LLM08 | Shell, destructive file operations (Excessive Agency) | Hidden Context Exposure |
+   | LLM10 | Model extraction (Model Theft) | Improper Output Handling |
 
    A SIEM rule written against the current list files ELIDA's
-   `OWASP-LLM07` (a dangerous tool call) under system prompt leakage.
+   `OWASP-LLM07` (a dangerous tool call) under misinformation.
+
+   The MCP rules have the same problem: their `MCP-01` to `MCP-10`
+   numbers do not follow the published OWASP MCP Top 10 (2025). ELIDA's
+   `MCP-01` is tool poisoning, which OWASP numbers MCP03.
    `docs/policy-rules-reference.md` uses the 2023 names too.
 3. **One reference per rule.** A credential in a tool argument is both an
    OWASP LLM risk and a MITRE ATLAS technique; a rule cannot say both.
@@ -53,7 +58,7 @@ Three problems follow:
 
 - Every preset rule carries structured framework tags, set in the rule,
   not parsed from its description.
-- Each tag names its framework and version, so the 2023 and 2025 OWASP
+- Each tag names its framework and version, so the 2023 and 2026 OWASP
   lists cannot be confused.
 - A rule can carry several tags across frameworks.
 - Tags reach every place `framework_ref` reaches today: OCSF findings,
@@ -65,8 +70,9 @@ Three problems follow:
 
 - Compliance reporting (control coverage, audit evidence packs). Tags are
   the input such a report would need, not the report.
-- Mapping to every framework. The first set is OWASP LLM Top 10 (2025),
-  OWASP Top 10 for Agentic Applications, OWASP MCP Top 10 and MITRE ATLAS.
+- Mapping to every framework. The first set is OWASP LLM Top 10 (2026),
+  OWASP Top 10 for Agentic Applications (2026), OWASP MCP Top 10 (2025)
+  and MITRE ATLAS (data version 2026.11).
   NIST AI 600-1 and the EU AI Act can follow on request.
 
 ## Anti-goals
@@ -88,8 +94,8 @@ policy:
     - name: dangerous_tool_call
       description: "Block dangerous tool calls"
       frameworks:
-        - "owasp-llm-2025:LLM06"
-        - "owasp-agentic-2025:ASI02"
+        - "owasp-llm-2026:LLM03"
+        - "owasp-agentic-2026:ASI02"
         - "mitre-atlas:AML.T0053"
 ```
 
@@ -136,13 +142,13 @@ records add the list.
   naming the rule and the tag.
 - An OCSF finding for a tagged rule carries the ATLAS technique in
   `attacks` and all tags in `unmapped.frameworks`.
-- The 2023 → 2025 remapping is a reviewed table, each row checked against
+- The 2023 → 2026 remapping is a reviewed table, each row checked against
   the published OWASP lists.
 
 ## Delivery
 
 1. Known-ID table and validation; `frameworks` on rules and violations.
-2. Tag every preset rule; remap OWASP to 2025; fix
+2. Tag every preset rule; remap OWASP to 2026; fix
    `docs/policy-rules-reference.md`.
 3. OCSF, history and dashboard carry the list; the transition for
    `analytic.uid`.
@@ -151,5 +157,7 @@ records add the list.
 
 - Which ATLAS techniques fit the behavioural detectors (rate, anomaly,
   tool-chain), which describe sessions rather than an attack technique?
-- Whether the MCP rules' `MCP-01` to `MCP-10` titles match the published
-  OWASP MCP Top 10; they need checking item by item.
+- The MCP rules' names and descriptions keep their `mcpNN_` numbering
+  for now; tags carry the published IDs. Renaming the rules would break
+  saved `disabled_rules` and custom-rule overrides, so it waits for a
+  decision of its own.
