@@ -93,6 +93,8 @@ policy:
         - "mitre-atlas:AML.T0053"
 ```
 
+The IDs above illustrate the form only; the real mapping for each rule is checked against the published lists in delivery step 2.
+
 A tag is `<framework>-<version>:<id>`. Config validation rejects an
 unknown framework or an ID that is not on that framework's list, so a typo
 fails at startup rather than exporting a bad tag. The known frameworks and
