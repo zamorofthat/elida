@@ -150,6 +150,21 @@ describe('SessionDetailModal evidence lifecycle', () => {
     expect(count('/control/history/' + SID)).toBe(1)
   })
 
+  it('shows every framework tag on a violation, and framework_ref for a record without tags', async () => {
+    const tagged = { rule_name: 'prompt_injection_ignore', severity: 'warning', description: 'd',
+      framework_ref: 'OWASP-LLM01', frameworks: ['owasp-llm-2026:LLM01', 'mitre-atlas:AML.T0051'] }
+    const legacy = { rule_name: 'secret_in_request', severity: 'critical', description: 'd', framework_ref: 'OWASP-LLM06' }
+    routes['/control/history/sess-tags'] = () => json({ id: 'sess-tags', state: 'completed', violations: [tagged, legacy] })
+    const r = open({ id: 'sess-tags', state: 'completed' })
+    await flush()
+
+    const rows = r.container.querySelectorAll('.detail-violation')
+    expect(rows.length).toBe(2)
+    const refs = (row) => [...row.querySelectorAll('.detail-violation-ref')].map((el) => el.textContent)
+    expect(refs(rows[0])).toEqual(['owasp-llm-2026:LLM01', 'mitre-atlas:AML.T0051'])
+    expect(refs(rows[1])).toEqual(['OWASP-LLM06'])
+  })
+
   it('switches to the persisted record on a live-detail 404 and renders it with resolved links', async () => {
     routes['/control/history/' + fixture.id] = () => json(fixture)
     const r = open({ id: fixture.id, state: 'completed' })

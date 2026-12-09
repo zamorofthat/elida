@@ -64,3 +64,60 @@ describe('SessionsPage flagged sessions', () => {
     expect(rowFor(container, 'ended-clean').querySelector('.session-row-flag')).toBeNull()
   })
 })
+
+describe('SessionsPage framework filter', () => {
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', { getItem: vi.fn(() => 'k'), setItem: vi.fn(), removeItem: vi.fn() })
+    vi.stubGlobal('fetch', vi.fn((url) => {
+      if (url.includes('/control/history?flagged=true')) {
+        return Promise.resolve(json({ sessions: [
+          { id: 'ended-mcp', violations: [{ rule_name: 'mcp07_initialize_without_auth', severity: 'warning', frameworks: ['owasp-mcp-2025:MCP07'] }] },
+        ] }))
+      }
+      if (url.endsWith('/control/flagged')) {
+        return Promise.resolve(json({ flagged: [
+          { session_id: 'live-atlas', max_severity: 'critical', violations: [{ severity: 'critical', frameworks: ['owasp-llm-2026:LLM03', 'mitre-atlas:AML.T0053'] }] },
+          { session_id: 'live-untagged', max_severity: 'warning', violations: [{ severity: 'warning' }] },
+        ] }))
+      }
+      if (url.endsWith('/control/sessions')) {
+        return Promise.resolve(json({ sessions: [
+          { id: 'live-atlas', state: 'active', risk_score: 10, request_count: 1, start_time: '2026-12-06T20:00:04Z' },
+          { id: 'live-untagged', state: 'active', risk_score: 5, request_count: 1, start_time: '2026-12-06T20:00:03Z' },
+          { id: 'ended-mcp', state: 'timeout', request_count: 1, start_time: '2026-12-06T20:00:02Z' },
+          { id: 'ended-clean', state: 'timeout', request_count: 1, start_time: '2026-12-06T20:00:01Z' },
+        ] }))
+      }
+      return Promise.resolve(json({}))
+    }))
+  })
+  afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+  const shownIds = (container) =>
+    [...container.querySelectorAll('.session-row-id')].map((el) => el.getAttribute('title'))
+  const frameworkChips = (container) =>
+    [...container.querySelectorAll('.sessions-framework-filters .filter-chip')].map((el) => el.textContent)
+
+  it('offers the framework filter only under Flagged', async () => {
+    const { container, getByText } = render(<SessionsPage />)
+    await waitFor(() => expect(shownIds(container)).toHaveLength(4))
+    expect(frameworkChips(container)).toEqual([])
+    fireEvent.click(getByText('Flagged'))
+    await waitFor(() => expect(frameworkChips(container)).toEqual(['Any', 'OWASP LLM', 'OWASP Agentic', 'OWASP MCP', 'MITRE ATLAS']))
+    fireEvent.click(getByText('Live'))
+    await waitFor(() => expect(frameworkChips(container)).toEqual([]))
+  })
+
+  it('shows only flagged sessions with a violation tagged in the chosen framework', async () => {
+    const { container, getByText } = render(<SessionsPage />)
+    await waitFor(() => expect(shownIds(container)).toHaveLength(4))
+    fireEvent.click(getByText('Flagged'))
+    await waitFor(() => expect(shownIds(container)).toEqual(['live-atlas', 'live-untagged', 'ended-mcp']))
+    fireEvent.click(getByText('MITRE ATLAS'))
+    await waitFor(() => expect(shownIds(container)).toEqual(['live-atlas']))
+    fireEvent.click(getByText('OWASP MCP'))
+    await waitFor(() => expect(shownIds(container)).toEqual(['ended-mcp']))
+    fireEvent.click(getByText('Any'))
+    await waitFor(() => expect(shownIds(container)).toEqual(['live-atlas', 'live-untagged', 'ended-mcp']))
+  })
+})
