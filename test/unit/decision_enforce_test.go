@@ -2,6 +2,7 @@ package unit
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"elida/internal/decision/decisiontest"
 	"elida/internal/decision/runner"
 	"elida/internal/decision/scheduler"
+	"elida/internal/framework"
 	"elida/internal/policy"
 	"elida/internal/session"
 )
@@ -125,6 +127,15 @@ func TestEnforce_RecordsAnOrdinaryViolationThatRaisesRisk(t *testing.T) {
 	}
 	if v.Action != "flag" {
 		t.Fatalf("Action = %q, want flag: the ladder decides what happens, not the rule", v.Action)
+	}
+	wantTags := []string{"owasp-llm-2026:LLM01", "owasp-agentic-2026:ASI01", "mitre-atlas:AML.T0051"}
+	for _, tag := range v.Frameworks {
+		if _, err := framework.Parse(tag); err != nil {
+			t.Fatalf("the semantic violation's tag is not in the catalog: %v", err)
+		}
+	}
+	if !slices.Equal(v.Frameworks, wantTags) {
+		t.Fatalf("Frameworks = %v, want %v", v.Frameworks, wantTags)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -84,6 +85,10 @@ type Rule struct {
 	Severity       Severity   `yaml:"severity" json:"severity"`
 	Description    string     `yaml:"description" json:"description"`
 	Action         string     `yaml:"action" json:"action,omitempty"` // "flag", "block", "terminate"
+	// Frameworks are the rule's framework tags ("owasp-llm-2026:LLM01",
+	// "mitre-atlas:AML.T0051"; see internal/framework). They describe the
+	// rule and never change its severity, action or risk.
+	Frameworks []string `yaml:"frameworks" json:"frameworks,omitempty"`
 	// Observe marks a rule observe-only: flag + capture, excluded from risk
 	// scoring. The engine normalizes Action to "flag" for observe rules at
 	// ingest (NewEngine/ReloadConfig), so this is safe even for Rule values
@@ -205,6 +210,10 @@ type Violation struct {
 	// Framework/SIEM classification
 	EventCategory string `json:"event_category,omitempty"` // "prompt_injection", "data_exfil", "rate_limit", etc.
 	FrameworkRef  string `json:"framework_ref,omitempty"`  // "OWASP-LLM01", "NIST-AI-600-1", etc.
+	// Frameworks are the framework tags of the rule that recorded the
+	// violation. The engine copies the rule's tags when the violation has
+	// none of its own.
+	Frameworks []string `json:"frameworks,omitempty"`
 
 	// EvidenceOnly marks a violation whose event contributes no risk. Used
 	// by feature-level audit mode and by sub-threshold semantic evidence.
@@ -581,9 +590,10 @@ type Engine struct {
 	compiledToolRules []CompiledToolRule // Tool call rules with compiled patterns
 	flaggedSessions   map[string]*FlaggedSession
 	captureContent    bool
-	maxCaptureSize    int             // Max bytes to capture per request
-	auditMode         bool            // If true, log but don't enforce (dry-run)
-	observeRules      map[string]bool // rule name -> observe-only (excluded from risk scoring)
+	maxCaptureSize    int                 // Max bytes to capture per request
+	auditMode         bool                // If true, log but don't enforce (dry-run)
+	observeRules      map[string]bool     // rule name -> observe-only (excluded from risk scoring)
+	ruleFrameworks    map[string][]string // rule name -> framework tags
 
 	// seenSemanticEvents makes RecordSemanticViolation idempotent per
 	// DecisionID: session ID -> the event IDs (derived from semantic
@@ -786,6 +796,24 @@ type RiskLadderConfig struct {
 	Thresholds []RiskThreshold `yaml:"thresholds" json:"thresholds"`
 }
 
+// ruleFrameworksFrom indexes each tagged rule's framework tags by name.
+func ruleFrameworksFrom(rules []Rule) map[string][]string {
+	m := make(map[string][]string)
+	for _, r := range rules {
+		if len(r.Frameworks) > 0 {
+			m[r.Name] = slices.Clone(r.Frameworks)
+		}
+	}
+	return m
+}
+
+// RuleFrameworks returns a copy of the named rule's framework tags, or nil.
+func (e *Engine) RuleFrameworks(name string) []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return slices.Clone(e.ruleFrameworks[name])
+}
+
 // observeRulesFrom indexes which rule names are observe-only.
 func observeRulesFrom(rules []Rule) map[string]bool {
 	m := make(map[string]bool)
@@ -855,6 +883,7 @@ func NewEngine(cfg Config) *Engine {
 		riskThresholds:    thresholds,
 		detectors:         make(map[string]*SessionDetector),
 		observeRules:      observeRulesFrom(cfg.Rules),
+		ruleFrameworks:    ruleFrameworksFrom(cfg.Rules),
 
 		seenSemanticEvents: make(map[string]*seenDecisionIDs),
 		seenMatchEvents:    make(map[string]*seenDecisionIDs),
@@ -959,6 +988,7 @@ func (e *Engine) ReloadConfig(cfg Config) {
 
 	e.auditMode = cfg.Mode == "audit"
 	e.observeRules = observeRulesFrom(cfg.Rules)
+	e.ruleFrameworks = ruleFrameworksFrom(cfg.Rules)
 
 	e.captureContent = cfg.CaptureContent
 	if cfg.MaxCaptureSize > 0 {
@@ -1879,6 +1909,11 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 	contributed := false
 
 	for _, v := range violations {
+		if len(v.Frameworks) == 0 {
+			v.Frameworks = slices.Clone(e.ruleFrameworks[v.RuleName])
+		} else {
+			v.Frameworks = slices.Clone(v.Frameworks)
+		}
 		if v.EventID == "" {
 			v.EventID = eventIDFor(sessionID, flagged.ViolationCounts[v.RuleName], v)
 		}
@@ -1988,6 +2023,9 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 					}
 					existing.ActualValue = v.ActualValue
 					existing.Timestamp = v.Timestamp
+					// The tags in force when the rule last fired, like its
+					// EventID: a reload may have changed them.
+					existing.Frameworks = v.Frameworks
 					// Once a rule has contributed, a later evidence-only
 					// firing must not relabel the entry as evidence-only.
 					if !v.EvidenceOnly || existing.EvidenceOnly {

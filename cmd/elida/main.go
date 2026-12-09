@@ -510,6 +510,7 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 			Action:        v.Action,
 			EventCategory: v.EventCategory,
 			FrameworkRef:  v.FrameworkRef,
+			Frameworks:    v.Frameworks,
 			SourceRole:    v.SourceRole,
 			// The severity the engine shows while the session is live.
 			EffectiveSeverity: string(v.EffectiveSeverity),
@@ -866,6 +867,7 @@ func telemetryRecordFrom(record *storage.SessionRecord, snap *session.Session, e
 			Action:        v.Action,
 			EventCategory: v.EventCategory,
 			FrameworkRef:  v.FrameworkRef,
+			Frameworks:    v.Frameworks,
 			SourceRole:    v.SourceRole,
 			EvidenceOnly:  v.EvidenceOnly,
 			EventID:       v.EventID,
@@ -1036,6 +1038,7 @@ func (a *app) setupPolicyEngine() error {
 			Action:         r.Action,
 			Observe:        r.Observe,
 			RedactMatch:    r.RedactMatch,
+			Frameworks:     r.Frameworks,
 		}
 	}
 

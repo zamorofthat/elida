@@ -3,6 +3,8 @@ package telemetry
 import (
 	"encoding/json"
 	"time"
+
+	"elida/internal/framework"
 )
 
 // OCSF schema version
@@ -59,6 +61,45 @@ type OCSFFinding struct {
 	Title string   `json:"title"`
 	Desc  string   `json:"desc"`
 	Types []string `json:"types"`
+	// Attacks are the finding's MITRE ATLAS techniques (OCSF Attack
+	// objects), from the rule's mitre-atlas framework tags.
+	Attacks []OCSFAttack `json:"attacks,omitempty"`
+}
+
+// OCSFAttack is the OCSF Attack object for one MITRE ATLAS technique.
+type OCSFAttack struct {
+	Technique    *OCSFTechnique `json:"technique,omitempty"`
+	SubTechnique *OCSFTechnique `json:"sub_technique,omitempty"`
+	Version      string         `json:"version,omitempty"` // the ATLAS data version
+}
+
+// OCSFTechnique is an OCSF technique or sub_technique object.
+type OCSFTechnique struct {
+	UID  string `json:"uid"`
+	Name string `json:"name"`
+}
+
+// ocsfAttacks turns a violation's mitre-atlas tags into OCSF Attack
+// objects, in tag order. A sub-technique carries its parent as the
+// technique. Other tags, and any tag the catalog does not know (config
+// validation refuses those at load), are skipped.
+func ocsfAttacks(tags []string) []OCSFAttack {
+	var out []OCSFAttack
+	for _, s := range tags {
+		tag, err := framework.Parse(s)
+		if err != nil || !tag.ATLAS() {
+			continue
+		}
+		a := OCSFAttack{Version: framework.ATLASVersion}
+		if parent, ok := tag.ParentTechnique(); ok {
+			a.Technique = &OCSFTechnique{UID: parent.ID, Name: parent.Title}
+			a.SubTechnique = &OCSFTechnique{UID: tag.ID, Name: tag.Title}
+		} else {
+			a.Technique = &OCSFTechnique{UID: tag.ID, Name: tag.Title}
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // OCSFAnalytic describes the detection analytic
@@ -88,18 +129,19 @@ type OCSFMessageContext struct {
 
 // OCSFUnmapped holds ELIDA-specific fields not in OCSF schema
 type OCSFUnmapped struct {
-	Backend       string  `json:"elida.backend,omitempty"`
-	Action        string  `json:"elida.action,omitempty"`
-	MatchedText   string  `json:"elida.matched_text,omitempty"`
-	SourceRole    string  `json:"elida.source_role,omitempty"`
-	Model         string  `json:"elida.model,omitempty"`
-	CompoundScore float64 `json:"elida.compound_score,omitempty"`
-	RateScore     float64 `json:"elida.rate_score,omitempty"`
-	EntropyScore  float64 `json:"elida.entropy_score,omitempty"`
-	SDRRootHash   string  `json:"elida.sdr_root_hash,omitempty"`
-	SDREventHash  string  `json:"elida.sdr_event_hash,omitempty"`
-	SDREventIndex *int    `json:"elida.sdr_event_index,omitempty"`
-	SDRProof      any     `json:"elida.sdr_proof,omitempty"`
+	Backend       string   `json:"elida.backend,omitempty"`
+	Action        string   `json:"elida.action,omitempty"`
+	MatchedText   string   `json:"elida.matched_text,omitempty"`
+	SourceRole    string   `json:"elida.source_role,omitempty"`
+	Model         string   `json:"elida.model,omitempty"`
+	CompoundScore float64  `json:"elida.compound_score,omitempty"`
+	RateScore     float64  `json:"elida.rate_score,omitempty"`
+	EntropyScore  float64  `json:"elida.entropy_score,omitempty"`
+	SDRRootHash   string   `json:"elida.sdr_root_hash,omitempty"`
+	Frameworks    []string `json:"elida.frameworks,omitempty"`
+	SDREventHash  string   `json:"elida.sdr_event_hash,omitempty"`
+	SDREventIndex *int     `json:"elida.sdr_event_index,omitempty"`
+	SDRProof      any      `json:"elida.sdr_proof,omitempty"`
 	// EvidenceOnly marks a finding recorded as evidence for correlation
 	// that contributed no risk. Such a finding is exported at severity_id
 	// Informational whatever its rule severity.
@@ -262,9 +304,10 @@ func BuildPolicyDetection(sessionID string, v Violation, record SessionRecord) O
 		Message:     message,
 		Metadata:    newMetadata(),
 		FindingInfo: OCSFFinding{
-			Title: v.RuleName,
-			Desc:  v.Description,
-			Types: []string{eventCategory},
+			Title:   v.RuleName,
+			Desc:    v.Description,
+			Types:   []string{eventCategory},
+			Attacks: ocsfAttacks(v.Frameworks),
 		},
 		Analytic: OCSFAnalytic{
 			Name: v.RuleName,
@@ -282,6 +325,7 @@ func BuildPolicyDetection(sessionID string, v Violation, record SessionRecord) O
 			Model:        record.Model,
 			SDRRootHash:  record.SDRRootHash,
 			EvidenceOnly: v.EvidenceOnly,
+			Frameworks:   v.Frameworks,
 		},
 	}
 	if v.Semantic != nil || v.Correlation != nil {
@@ -317,7 +361,7 @@ func BuildPolicyDetection(sessionID string, v Violation, record SessionRecord) O
 
 // BuildBlockDetection builds a Detection Finding (class 2004) for real-time block events.
 // Replaces the former BuildPolicyViolation (class 6003, removed in OCSF 1.8).
-func BuildBlockDetection(sessionID, ruleName, matchedText, backend, model string) OCSFDetectionFinding {
+func BuildBlockDetection(sessionID, ruleName, matchedText, backend, model string, frameworks []string) OCSFDetectionFinding {
 	finding := OCSFDetectionFinding{
 		ClassUID:    OCSFClassDetectionFinding,
 		CategoryUID: OCSFCategoryFindings,
@@ -328,9 +372,10 @@ func BuildBlockDetection(sessionID, ruleName, matchedText, backend, model string
 		Message:     "Request blocked: " + ruleName,
 		Metadata:    newMetadata(),
 		FindingInfo: OCSFFinding{
-			Title: ruleName,
-			Desc:  "Real-time block",
-			Types: []string{"policy_violation"},
+			Title:   ruleName,
+			Desc:    "Real-time block",
+			Types:   []string{"policy_violation"},
+			Attacks: ocsfAttacks(frameworks),
 		},
 		Analytic: OCSFAnalytic{
 			Name: ruleName,
@@ -343,6 +388,7 @@ func BuildBlockDetection(sessionID, ruleName, matchedText, backend, model string
 			Backend:     backend,
 			Action:      "block",
 			MatchedText: matchedText,
+			Frameworks:  frameworks,
 			Model:       model,
 		},
 	}

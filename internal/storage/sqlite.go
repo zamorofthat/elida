@@ -40,14 +40,15 @@ type CapturedRequest struct {
 
 // Violation records a policy violation for session records
 type Violation struct {
-	RuleName      string `json:"rule_name"`
-	Description   string `json:"description"`
-	Severity      string `json:"severity"`
-	MatchedText   string `json:"matched_text,omitempty"`
-	Action        string `json:"action"`
-	EventCategory string `json:"event_category,omitempty"`
-	FrameworkRef  string `json:"framework_ref,omitempty"`
-	SourceRole    string `json:"source_role,omitempty"`
+	RuleName      string   `json:"rule_name"`
+	Description   string   `json:"description"`
+	Severity      string   `json:"severity"`
+	MatchedText   string   `json:"matched_text,omitempty"`
+	Action        string   `json:"action"`
+	EventCategory string   `json:"event_category,omitempty"`
+	FrameworkRef  string   `json:"framework_ref,omitempty"`
+	Frameworks    []string `json:"frameworks,omitempty"`
+	SourceRole    string   `json:"source_role,omitempty"`
 	// EffectiveSeverity is Severity weighted by SourceRole, the severity the
 	// engine reports for a live session. History keeps it so a session shows
 	// the same severity after it ends. Absent on older rows, which fall back

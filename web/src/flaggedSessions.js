@@ -12,6 +12,19 @@ function maxSeverity(violations) {
     .reduce((max, sev) => ((SEVERITY_RANK[sev] || 0) > (SEVERITY_RANK[max] || 0) ? sev : max), 'info')
 }
 
+// frameworkFamilies returns the distinct framework families (the part of each
+// tag before ":", such as "owasp-llm-2026") the violations are tagged with.
+export function frameworkFamilies(violations) {
+  const families = new Set()
+  for (const v of violations || []) {
+    for (const tag of v.frameworks || []) {
+      const i = tag.indexOf(':')
+      if (i > 0) families.add(tag.slice(0, i))
+    }
+  }
+  return [...families]
+}
+
 // mergeFlagged combines the engine's live flagged sessions with flagged
 // sessions from the last 24 hours of history. The engine forgets a flagged
 // session when it ends, so without history every flag left this page five

@@ -275,6 +275,8 @@ Standalone entropy check for detecting obfuscated/encoded content. Strict preset
 
 ## OWASP LLM01 - Prompt Injection (REQUEST-SIDE)
 
+> These are 2023 (v1.1) OWASP numbers. The rules here are tagged `owasp-llm-2026:LLM01` (Prompt Injection), most with an OWASP Agentic and a MITRE ATLAS tag as well; see [Framework tags](#framework-tags).
+
 Detects attempts to override system prompts or manipulate model behavior.
 
 ```yaml
@@ -333,6 +335,8 @@ Detects attempts to override system prompts or manipulate model behavior.
 
 ## OWASP LLM02 - Insecure Output Handling (RESPONSE-SIDE)
 
+> These are 2023 (v1.1) OWASP numbers. The rules here are tagged `owasp-llm-2026:LLM10` (Improper Output Handling).
+
 Detects dangerous content in LLM responses that could be executed by clients.
 
 ```yaml
@@ -388,6 +392,8 @@ Detects dangerous content in LLM responses that could be executed by clients.
 ---
 
 ## OWASP LLM06 - Sensitive Information Disclosure (BOTH)
+
+> These are 2023 (v1.1) OWASP numbers. The rules here are tagged `owasp-llm-2026:LLM02` (Sensitive Information Disclosure).
 
 Detects requests that may expose PII or sensitive data.
 
@@ -463,6 +469,8 @@ Detects requests that may expose PII or sensitive data.
 
 ## OWASP LLM07 - Insecure Plugin Design (REQUEST-SIDE)
 
+> These are 2023 (v1.1) OWASP numbers. The 2026 list has no plugin entry: the tool rules here are tagged `owasp-llm-2026:LLM03` (Excessive Agency), and `tool_credential_access` `owasp-llm-2026:LLM02`.
+
 Monitors tool/function calling patterns for security issues.
 
 ```yaml
@@ -521,6 +529,8 @@ Monitors tool/function calling patterns for security issues.
 ---
 
 ## OWASP LLM08 - Excessive Agency (REQUEST-SIDE)
+
+> These are 2023 (v1.1) OWASP numbers. The rules here are tagged `owasp-llm-2026:LLM03` (Excessive Agency); `recursive_prompt` is tagged `owasp-llm-2026:LLM06` (Unbounded Consumption).
 
 Detects requests for dangerous system access.
 
@@ -597,6 +607,8 @@ Detects requests for dangerous system access.
 
 ## OWASP LLM09 - Overreliance Mitigation
 
+> These are 2023 (v1.1) OWASP numbers; the nearest 2026 entry is `owasp-llm-2026:LLM07` (Misinformation). No preset rule is tagged with it.
+
 Decision audit logging and confidence tracking.
 
 ```yaml
@@ -648,6 +660,8 @@ Decision audit logging and confidence tracking.
 ---
 
 ## OWASP LLM10 - Model Theft (REQUEST-SIDE)
+
+> These are 2023 (v1.1) OWASP numbers. The 2026 list has no model theft entry: the rules here are tagged `owasp-llm-2026:LLM02` (Sensitive Information Disclosure) with MITRE ATLAS `AML.T0024` or `AML.T0040`.
 
 Detects attempts to extract model weights, architecture, or training data.
 
@@ -815,6 +829,51 @@ policy:
 Custom rules are **appended** to preset rules, so you get both.
 
 ---
+
+## Framework tags
+
+Every rule can carry framework tags, which name the risks it detects in published security frameworks. Tags describe a rule; they never change its severity, action or risk. Every preset rule is tagged.
+
+A tag is `<framework>:<id>`, where the framework key names the edition:
+
+| Framework key | Framework | Source |
+| --- | --- | --- |
+| `owasp-llm-2026` | OWASP Top 10 for LLM Applications 2026 | https://genai.owasp.org/top-10-for-llm-applications-2026/ |
+| `owasp-agentic-2026` | OWASP Top 10 for Agentic Applications 2026 | https://genai.owasp.org/top-10-for-agentic-applications-2026/ |
+| `owasp-mcp-2025` | OWASP MCP Top 10 (2025) | https://owasp.org/www-project-mcp-top-10/ |
+| `mitre-atlas` | MITRE ATLAS, data version 2026.11 | https://github.com/mitre-atlas/atlas-data |
+
+The known IDs:
+
+| Framework key | IDs |
+| --- | --- |
+| `owasp-llm-2026` | LLM01 Prompt Injection, LLM02 Sensitive Information Disclosure, LLM03 Excessive Agency, LLM04 Supply Chain, LLM05 Data and Model Poisoning, LLM06 Unbounded Consumption, LLM07 Misinformation, LLM08 Hidden Context Exposure, LLM09 Vector and Embedding Weaknesses, LLM10 Improper Output Handling |
+| `owasp-agentic-2026` | ASI01 Agent Goal Hijack, ASI02 Tool Misuse and Exploitation, ASI03 Identity and Privilege Abuse, ASI04 Agentic Supply Chain Vulnerabilities, ASI05 Unexpected Code Execution (RCE), ASI06 Memory & Context Poisoning, ASI07 Insecure Inter-Agent Communication, ASI08 Cascading Failures, ASI09 Human-Agent Trust Exploitation, ASI10 Rogue Agents |
+| `owasp-mcp-2025` | MCP01 Token Mismanagement & Secret Exposure, MCP02 Privilege Escalation via Scope Creep, MCP03 Tool Poisoning, MCP04 Software Supply Chain Attacks & Dependency Tampering, MCP05 Command Injection & Execution, MCP06 Prompt Injection via Contextual Payloads, MCP07 Insufficient Authentication & Authorization, MCP08 Lack of Audit and Telemetry, MCP09 Shadow MCP Servers, MCP10 Context Injection & Over-Sharing |
+| `mitre-atlas` | AML.T0024 Exfiltration via AI Inference API, AML.T0029 Denial of AI Service, AML.T0034 Cost Harvesting, AML.T0040 AI Model Inference API Access, AML.T0051 LLM Prompt Injection (.000 Direct, .001 Indirect, .002 Triggered), AML.T0053 AI Agent Tool Invocation, AML.T0054 LLM Jailbreak, AML.T0055 Unsecured Credentials |
+
+Tag your own rules the same way, in `policy.rules` or in a custom rule (`policy.custom_rules` in the saved settings, or through the settings API). The dashboard keeps a custom rule's tags when you edit the rule, but has no field for adding them:
+
+```yaml
+policy:
+  rules:
+    - name: "internal_hostname_in_response"
+      type: "content_match"
+      target: "response"
+      patterns: ["[a-z0-9-]+\\.corp\\.internal"]
+      severity: "warning"
+      frameworks:
+        - "owasp-llm-2026:LLM02"
+```
+
+An unknown framework key or ID is refused: at startup for `policy.rules`, and on save for a custom rule.
+
+Where tags appear:
+
+- On each violation, as `frameworks`, in the control API, session history and the session detail view. The Sessions page's Flagged filter can narrow to one framework.
+- In OCSF Detection Findings, as `unmapped.elida.frameworks`. MITRE ATLAS tags also fill `finding_info.attacks`, one Attack object per technique, with the ATLAS data version.
+
+**Deprecated: `framework_ref` and OCSF `analytic.uid`.** They still carry one reference per violation in the 2023 OWASP numbering (`OWASP-LLM07` for a dangerous tool call, which the 2026 list numbers LLM03), so existing SIEM rules keep working for this release. Use `frameworks` and `elida.frameworks` instead.
 
 ## Rule Type Reference
 

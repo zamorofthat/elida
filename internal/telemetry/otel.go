@@ -525,7 +525,7 @@ func (p *Provider) EmitSessionKilledLog(ctx context.Context, sessionID, reason, 
 }
 
 // EmitBlockLog emits a real-time block event OTEL log record
-func (p *Provider) EmitBlockLog(ctx context.Context, sessionID, ruleName, matchedText, backend, model string) {
+func (p *Provider) EmitBlockLog(ctx context.Context, sessionID, ruleName, matchedText, backend, model string, frameworks []string) {
 	if p.logger != nil {
 		var rec otellog.Record
 		rec.SetTimestamp(time.Now())
@@ -540,6 +540,9 @@ func (p *Provider) EmitBlockLog(ctx context.Context, sessionID, ruleName, matche
 			attribute.String("elida.violation.matched_text", truncateBody(p.redact(matchedText), 200)),
 			attribute.String("elida.violation.action", "block"),
 		)
+		if len(frameworks) > 0 {
+			rec.AddAttributes(attribute.StringSlice("elida.violation.frameworks", frameworks))
+		}
 
 		setTraceContext(&rec, ctx)
 		p.logger.Emit(ctx, rec)
@@ -547,7 +550,7 @@ func (p *Provider) EmitBlockLog(ctx context.Context, sessionID, ruleName, matche
 
 	// Emit OCSF Detection Finding for block event
 	if p.ocsfEmitter != nil {
-		bd := BuildBlockDetection(sessionID, ruleName, p.redact(matchedText), backend, model)
+		bd := BuildBlockDetection(sessionID, ruleName, p.redact(matchedText), backend, model, frameworks)
 		p.ocsfEmitter.Emit(ctx, OCSFClassDetectionFinding, bd.SeverityID, bd)
 	}
 }
@@ -778,6 +781,7 @@ type Violation struct {
 	Action        string
 	EventCategory string
 	FrameworkRef  string
+	Frameworks    []string // framework tags; see internal/framework
 	SourceRole    string
 	// EvidenceOnly marks a violation recorded as evidence for correlation
 	// that contributed no risk (semantic detection in audit mode, and every

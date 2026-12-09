@@ -595,7 +595,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				// Real-time OTEL block log
 				if p.telemetry != nil {
 					for _, v := range result.Violations {
-						p.telemetry.EmitBlockLog(ctx, sess.ID, v.RuleName, v.MatchedText, backend.Name, "")
+						p.telemetry.EmitBlockLog(ctx, sess.ID, v.RuleName, v.MatchedText, backend.Name, "", p.violationFrameworks(v))
 					}
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -613,7 +613,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				// Real-time OTEL block log
 				if p.telemetry != nil {
 					for _, v := range result.Violations {
-						p.telemetry.EmitBlockLog(ctx, sess.ID, v.RuleName, v.MatchedText, backend.Name, "")
+						p.telemetry.EmitBlockLog(ctx, sess.ID, v.RuleName, v.MatchedText, backend.Name, "", p.violationFrameworks(v))
 					}
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -2462,6 +2462,7 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 			Action:        v.Action,
 			EventCategory: v.EventCategory,
 			FrameworkRef:  v.FrameworkRef,
+			Frameworks:    v.Frameworks,
 			SourceRole:    v.SourceRole,
 			// The severity the engine shows while the session is live.
 			EffectiveSeverity: string(v.EffectiveSeverity),
@@ -2961,4 +2962,14 @@ func stripTrustedTags(content string, compiledRegexes []*regexp.Regexp) string {
 	}
 
 	return result
+}
+
+// violationFrameworks returns a violation's framework tags: its own, or its
+// rule's. A check returns its violations before the engine records them, so
+// a violation acted on at once may not carry its rule's tags yet.
+func (p *Proxy) violationFrameworks(v policy.Violation) []string {
+	if len(v.Frameworks) > 0 || p.policy == nil {
+		return v.Frameworks
+	}
+	return p.policy.RuleFrameworks(v.RuleName)
 }

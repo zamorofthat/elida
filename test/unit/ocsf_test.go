@@ -19,6 +19,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -131,7 +133,7 @@ func TestBuildPolicyDetection(t *testing.T) {
 }
 
 func TestBuildBlockDetection(t *testing.T) {
-	bd := telemetry.BuildBlockDetection("sess-456", "shell_execution", "curl http://evil.com", "anthropic", "claude-3")
+	bd := telemetry.BuildBlockDetection("sess-456", "shell_execution", "curl http://evil.com", "anthropic", "claude-3", nil)
 
 	if bd.ClassUID != 2004 {
 		t.Errorf("expected class_uid 2004, got %d", bd.ClassUID)
@@ -378,7 +380,7 @@ func TestPolicyDetectionNoTokens(t *testing.T) {
 }
 
 func TestBlockDetectionNoBackend(t *testing.T) {
-	bd := telemetry.BuildBlockDetection("s", "rule", "text", "", "")
+	bd := telemetry.BuildBlockDetection("s", "rule", "text", "", "", nil)
 
 	// ai_model should be nil when backend is empty
 	if bd.AIModel != nil {
@@ -445,7 +447,7 @@ func TestOCSFEmitterFanOut(t *testing.T) {
 	emitter := telemetry.NewOCSFEmitterForTest([]telemetry.OCSFNozzle{&mockNozzle{}, &mockNozzle{}})
 
 	ctx := context.Background()
-	finding := telemetry.BuildBlockDetection("s1", "test_rule", "bad text", "openai", "gpt-4")
+	finding := telemetry.BuildBlockDetection("s1", "test_rule", "bad text", "openai", "gpt-4", nil)
 	emitter.Emit(ctx, telemetry.OCSFClassDetectionFinding, finding.SeverityID, finding)
 
 	// Both nozzles should receive the event
@@ -478,7 +480,7 @@ func TestOCSFEmitterErrorDoesNotBlock(t *testing.T) {
 	emitter := telemetry.NewOCSFEmitterForTest([]telemetry.OCSFNozzle{failing, working})
 
 	ctx := context.Background()
-	finding := telemetry.BuildBlockDetection("s1", "rule", "text", "openai", "gpt-4")
+	finding := telemetry.BuildBlockDetection("s1", "rule", "text", "openai", "gpt-4", nil)
 	emitter.Emit(ctx, telemetry.OCSFClassDetectionFinding, finding.SeverityID, finding)
 
 	// Working nozzle should still receive the event
@@ -511,7 +513,7 @@ func TestOCSFEmitterMultipleEvents(t *testing.T) {
 
 	ctx := context.Background()
 	for i := 0; i < 5; i++ {
-		finding := telemetry.BuildBlockDetection("s1", "rule", "text", "openai", "gpt-4")
+		finding := telemetry.BuildBlockDetection("s1", "rule", "text", "openai", "gpt-4", nil)
 		emitter.Emit(ctx, telemetry.OCSFClassDetectionFinding, finding.SeverityID, finding)
 	}
 
@@ -829,7 +831,7 @@ func TestWebhookMTLSEndToEnd(t *testing.T) {
 	defer emitter.Close()
 
 	// Emit an event and verify the server received valid OCSF JSON
-	finding := telemetry.BuildBlockDetection("sess-mtls", "test_rule", "bad", "openai", "gpt-4")
+	finding := telemetry.BuildBlockDetection("sess-mtls", "test_rule", "bad", "openai", "gpt-4", nil)
 	emitter.Emit(context.Background(), telemetry.OCSFClassDetectionFinding, finding.SeverityID, finding)
 
 	if len(received) == 0 {
@@ -939,7 +941,7 @@ func TestSyslogTLSEndToEnd(t *testing.T) {
 	defer emitter.Close()
 
 	// Emit an event
-	finding := telemetry.BuildBlockDetection("sess-syslog", "test_rule", "bad", "openai", "gpt-4")
+	finding := telemetry.BuildBlockDetection("sess-syslog", "test_rule", "bad", "openai", "gpt-4", nil)
 	emitter.Emit(context.Background(), telemetry.OCSFClassDetectionFinding, finding.SeverityID, finding)
 
 	// Verify the syslog server got an RFC 5424 message with OCSF JSON payload
@@ -1321,7 +1323,7 @@ func TestSyslogUDPNozzle(t *testing.T) {
 	}
 	defer emitter.Close()
 
-	finding := telemetry.BuildBlockDetection("sess-udp", "test", "bad", "openai", "gpt-4")
+	finding := telemetry.BuildBlockDetection("sess-udp", "test", "bad", "openai", "gpt-4", nil)
 	emitter.Emit(context.Background(), telemetry.OCSFClassDetectionFinding, finding.SeverityID, finding)
 
 	buf := make([]byte, 8192)
@@ -1371,7 +1373,7 @@ func TestSyslogTCPNozzle(t *testing.T) {
 	}
 	defer emitter.Close()
 
-	finding := telemetry.BuildBlockDetection("sess-tcp", "test", "bad", "openai", "gpt-4")
+	finding := telemetry.BuildBlockDetection("sess-tcp", "test", "bad", "openai", "gpt-4", nil)
 	emitter.Emit(context.Background(), telemetry.OCSFClassDetectionFinding, finding.SeverityID, finding)
 
 	select {
@@ -1405,7 +1407,7 @@ func TestSyslogDefaultProtocol(t *testing.T) {
 	}
 	defer emitter.Close()
 
-	finding := telemetry.BuildBlockDetection("sess-def", "test", "bad", "openai", "gpt-4")
+	finding := telemetry.BuildBlockDetection("sess-def", "test", "bad", "openai", "gpt-4", nil)
 	emitter.Emit(context.Background(), telemetry.OCSFClassDetectionFinding, finding.SeverityID, finding)
 
 	buf := make([]byte, 8192)
@@ -1472,7 +1474,7 @@ func TestProviderSetOCSFEmitter(t *testing.T) {
 	provider.SetOCSFEmitter(emitter)
 
 	// EmitBlockLog should emit to OCSF even with telemetry disabled
-	provider.EmitBlockLog(context.Background(), "sess-1", "test_rule", "bad text", "openai", "gpt-4")
+	provider.EmitBlockLog(context.Background(), "sess-1", "test_rule", "bad text", "openai", "gpt-4", nil)
 
 	events := nozzle.getEvents()
 	if len(events) != 1 {
@@ -1711,5 +1713,44 @@ func TestToolChainAnomalySeverityThresholds(t *testing.T) {
 		if got := telemetry.BuildToolChainAnomalyDetection("s", c.percentile, 1.0, "global", "c").SeverityID; got != c.want {
 			t.Errorf("percentile %.2f: severity = %d, want %d", c.percentile, got, c.want)
 		}
+	}
+}
+
+func TestPolicyDetectionCarriesFrameworkTags(t *testing.T) {
+	v := telemetry.Violation{RuleName: "r", Severity: "critical", FrameworkRef: "OWASP-LLM01",
+		Frameworks: []string{"owasp-llm-2026:LLM01", "mitre-atlas:AML.T0051.000", "mitre-atlas:AML.T0054"}}
+	f := telemetry.BuildPolicyDetection("s1", v, telemetry.SessionRecord{})
+	if f.Analytic.UID != "OWASP-LLM01" {
+		t.Errorf("analytic.uid = %q; must not change during the transition", f.Analytic.UID)
+	}
+	if !slices.Equal(f.Unmapped.Frameworks, v.Frameworks) {
+		t.Errorf("elida.frameworks = %v", f.Unmapped.Frameworks)
+	}
+	want := []telemetry.OCSFAttack{
+		{Technique: &telemetry.OCSFTechnique{UID: "AML.T0051", Name: "LLM Prompt Injection"},
+			SubTechnique: &telemetry.OCSFTechnique{UID: "AML.T0051.000", Name: "Direct"}, Version: "2026.11"},
+		{Technique: &telemetry.OCSFTechnique{UID: "AML.T0054", Name: "LLM Jailbreak"}, Version: "2026.11"},
+	}
+	if !reflect.DeepEqual(f.FindingInfo.Attacks, want) {
+		t.Errorf("attacks = %+v", f.FindingInfo.Attacks)
+	}
+}
+
+func TestDetectionWithoutATLASTagsHasNoAttacksKey(t *testing.T) {
+	v := telemetry.Violation{RuleName: "r", Severity: "warning", Frameworks: []string{"owasp-llm-2026:LLM02"}}
+	raw, err := json.Marshal(telemetry.BuildPolicyDetection("s1", v, telemetry.SessionRecord{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"attacks"`) || !strings.Contains(string(raw), `"elida.frameworks":["owasp-llm-2026:LLM02"]`) {
+		t.Fatalf("finding = %s", raw)
+	}
+}
+
+func TestBlockDetectionCarriesFrameworkTags(t *testing.T) {
+	f := telemetry.BuildBlockDetection("s1", "block_dangerous_tools", "x", "b", "m", []string{"mitre-atlas:AML.T0053"})
+	want := []telemetry.OCSFAttack{{Technique: &telemetry.OCSFTechnique{UID: "AML.T0053", Name: "AI Agent Tool Invocation"}, Version: "2026.11"}}
+	if !reflect.DeepEqual(f.FindingInfo.Attacks, want) || !slices.Equal(f.Unmapped.Frameworks, []string{"mitre-atlas:AML.T0053"}) {
+		t.Fatalf("attacks = %+v, frameworks = %v", f.FindingInfo.Attacks, f.Unmapped.Frameworks)
 	}
 }

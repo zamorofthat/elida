@@ -27,6 +27,9 @@ linters:
         - fieldalignment
     misspell:
       locale: US
+      # MITRE (as in MITRE ATLAS) is a name, not a misspelling of "miter".
+      ignore-rules:
+        - mitre
 
   exclusions:
     rules:
