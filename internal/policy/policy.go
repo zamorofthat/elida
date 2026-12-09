@@ -2023,6 +2023,9 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 					}
 					existing.ActualValue = v.ActualValue
 					existing.Timestamp = v.Timestamp
+					// The tags in force when the rule last fired, like its
+					// EventID: a reload may have changed them.
+					existing.Frameworks = v.Frameworks
 					// Once a rule has contributed, a later evidence-only
 					// firing must not relabel the entry as evidence-only.
 					if !v.EvidenceOnly || existing.EvidenceOnly {

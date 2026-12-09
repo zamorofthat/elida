@@ -540,6 +540,9 @@ func (p *Provider) EmitBlockLog(ctx context.Context, sessionID, ruleName, matche
 			attribute.String("elida.violation.matched_text", truncateBody(p.redact(matchedText), 200)),
 			attribute.String("elida.violation.action", "block"),
 		)
+		if len(frameworks) > 0 {
+			rec.AddAttributes(attribute.StringSlice("elida.violation.frameworks", frameworks))
+		}
 
 		setTraceContext(&rec, ctx)
 		p.logger.Emit(ctx, rec)

@@ -122,8 +122,8 @@ tags carry the reference.
 ### Dashboard and history
 
 - The session detail view shows every tag, not one.
-- History stores the list; the flagged sessions page can filter by
-  framework and ID.
+- History stores the list; the Sessions page's Flagged filter can narrow
+  to one framework. Filtering by a single ID is left for later.
 
 ## Compatibility
 

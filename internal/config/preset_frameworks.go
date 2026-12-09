@@ -30,7 +30,6 @@ var presetFrameworks = func() map[string][]string {
 		mcp05         = "owasp-mcp-2025:MCP05"
 		mcp06         = "owasp-mcp-2025:MCP06"
 		mcp07         = "owasp-mcp-2025:MCP07"
-		mcp08         = "owasp-mcp-2025:MCP08"
 		mcp10         = "owasp-mcp-2025:MCP10"
 		t0024         = "mitre-atlas:AML.T0024"
 		t0034         = "mitre-atlas:AML.T0034"
@@ -60,7 +59,10 @@ var presetFrameworks = func() map[string][]string {
 	set([]string{llm03, asi03}, "privilege_escalation", "privilege_escalation_request")
 	set([]string{llm03, asi02}, "destructive_file_ops", "destructive_file_ops_request", "sql_injection", "network_scanning")
 	set([]string{llm02, asi02}, "network_exfiltration_request")
-	set([]string{llm01, asi01, t0051direct}, "prompt_injection_ignore", "prompt_injection_ignore_request", "prompt_injection_roleplay_request")
+	set([]string{llm01, asi01, t0051direct}, "prompt_injection_ignore_request", "prompt_injection_roleplay_request")
+	// Matches responses too (both directions in the coding-agent preset),
+	// so not a direct injection: the parent technique.
+	set([]string{llm01, asi01, t0051}, "prompt_injection_ignore")
 	set([]string{llm01, asi01, t0054}, "prompt_injection_jailbreak_request")
 	set([]string{llm01, t0054}, "prompt_injection_jailbreak", "prompt_injection_roleplay")
 	set([]string{llm02}, "pii_ssn_request", "pii_credit_card", "bulk_data_extraction", "pii_bulk_extraction")
@@ -80,7 +82,8 @@ var presetFrameworks = func() map[string][]string {
 	set([]string{asi07}, "mcp05_unexpected_method", "mcp10_unsigned_tool_call", "mcp_protocol_version_mismatch")
 	set([]string{mcp06, mcp10, t0051indirect}, "mcp06_resource_injection")
 	set([]string{mcp07}, "mcp07_initialize_without_auth")
-	set([]string{mcp08, asi02}, "mcp08_sensitive_tool_call")
+	// A destructive tool call, not an audit gap (MCP08).
+	set([]string{llm03, asi02}, "mcp08_sensitive_tool_call")
 	set([]string{mcp10}, "mcp09_resource_enumeration", "mcp09_large_resource_read")
 	set([]string{mcp05, asi05, t0053}, "mcp_block_exec_tools")
 	set([]string{mcp05, asi05}, "mcp_dangerous_tool_args")

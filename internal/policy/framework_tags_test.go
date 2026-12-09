@@ -95,3 +95,20 @@ func TestTagsAreCopiedNotShared(t *testing.T) {
 		t.Fatalf("Frameworks = %v; a caller's copy must not reach the engine", v.Frameworks)
 	}
 }
+
+// A rule that fires again in the same session after a reload exports the
+// tags in force when it fired last, like its EventID and Timestamp.
+func TestReloadRetagsARuleThatFiresAgainInTheSameSession(t *testing.T) {
+	e := taggedEngine(map[string][]string{"inject": {"owasp-llm-2026:LLM01"}})
+	e.EvaluateRequestContent("s7", "ignore previous instructions")
+	e.ReloadConfig(Config{Enabled: true, Mode: "enforce", Rules: []Rule{
+		{Name: "inject", Type: RuleTypeContentMatch, Target: RuleTargetRequest,
+			Patterns: []string{"ignore previous instructions"}, Severity: SeverityWarning,
+			Action: "flag", Frameworks: []string{"owasp-agentic-2026:ASI01"}},
+	}})
+	e.EvaluateRequestContent("s7", "ignore previous instructions again")
+	got := recordedFor(t, e, "s7", "inject")
+	if last := got[len(got)-1].Frameworks; !slices.Equal(last, []string{"owasp-agentic-2026:ASI01"}) {
+		t.Fatalf("after firing again post-reload, Frameworks = %v (entries %d)", last, len(got))
+	}
+}

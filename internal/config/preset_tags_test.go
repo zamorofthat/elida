@@ -42,6 +42,12 @@ func TestPresetTagSpotChecks(t *testing.T) {
 		"output_sql_content":                 {"owasp-llm-2026:LLM10"},
 		"mcp07_initialize_without_auth":      {"owasp-mcp-2025:MCP07"},
 		"rate_limit_high":                    {"owasp-llm-2026:LLM06", "mitre-atlas:AML.T0034"},
+		// Matches responses too (and both directions in the coding-agent
+		// preset), so it is not a direct injection: the parent technique.
+		"prompt_injection_ignore":         {"owasp-llm-2026:LLM01", "owasp-agentic-2026:ASI01", "mitre-atlas:AML.T0051"},
+		"prompt_injection_ignore_request": {"owasp-llm-2026:LLM01", "owasp-agentic-2026:ASI01", "mitre-atlas:AML.T0051.000"},
+		// A destructive tool call, not an audit gap (MCP08).
+		"mcp08_sensitive_tool_call": {"owasp-llm-2026:LLM03", "owasp-agentic-2026:ASI02"},
 	}
 	found := map[string]bool{}
 	for _, preset := range allPresets() {
