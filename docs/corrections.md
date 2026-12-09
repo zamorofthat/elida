@@ -38,6 +38,8 @@ Each rule in `AGENTS.md`, tagged as enforceable (it should become a check) or ju
 | No Claude attribution in commits or PR text | Enforceable | Nothing yet; a commit-message and PR-body check would cover it |
 | Run `make check` before committing; don't bypass the hook | Enforceable | The pre-commit hook (`make hooks`) and the CI build |
 | Branch from and target `staging` | Enforceable | Dependabot only; a check on PR base branch would cover the rest |
+| Launch a HAR slot and work in its worktree; full verify before done | Enforceable | The har commit gate (`.har/stages.json` `commitGate`, installed by `har hooks install`) refuses unverified commits in slot worktrees |
+| Stop at handoff: never `complete`, `teardown`, push or open a PR unasked | Judgment | — |
 | Promote staging with a merge commit | Enforceable | Nothing yet; a repository setting would cover it |
 | Never rewrite a commit you did not make | Judgment | — |
 

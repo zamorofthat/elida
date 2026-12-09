@@ -25,3 +25,28 @@ Releases are cut by semantic-release on every push to `main` (`.releaserc`, defa
 ## Compile before you commit
 
 Every commit that stages Go code, merge commits included, must leave the module compiling: run `make check` (builds every package and every test binary) before committing. `make hooks` installs that check into the clone's pre-commit and pre-merge-commit hooks; do not bypass it with `--no-verify` or `ELIDA_SKIP_BUILD_GATE=1`. Conflict resolution is how declarations go missing, so after resolving a merge conflict run `make check` before committing even if the hook is not installed.
+
+<!-- har:agent-environment:start -->
+
+## HAR / agent environment
+
+This repository uses a `.har/` harness. It is **how you run and verify ELIDA**: launch a slot to see it live (dashboard, proxy, screenshots); never hand-roll `make run`, `docker compose` or a dev server for that. If a harness command fails, fix the harness or report it; do not fall back to ad-hoc setup.
+
+1. **Launch first:** `har_launch_environment` / `har env launch <id>`. Make all edits under the returned **work dir** (a git worktree), never the main checkout. Bind tracker work with `--work-id` / `--work-url` when the task names an issue.
+2. **Verify before done:** `har_run_verification` (`full: true`) / `har env verify <id> --full`. Commit in the session worktree; the commit gate refuses a change that has not passed full verify.
+3. **Stop at handoff:** report the summary, session branch and URLs, then wait. Never `complete`, `teardown`, push or open a PR on your own.
+4. **All slots taken?** Occupied slots always block a launch, and you never free one yourself. Run `har env status`, show the user every slot (branch, work unit, what it achieves, last verify, and whether its commits are merged, pushed or unpushed) and recommend which to close: merged or abandoned work first, never one with unpushed commits. On approval: `complete` / `teardown <id>`, then launch.
+
+Customize the harness only through `harness.env`, `stages.json` + `.har/stages/`, `.har/hooks/` and `.har/plugins/`.
+
+### ELIDA in a slot
+
+- **One process,** `har-elida-agent-<id>-elida` under PM2: it builds `./cmd/elida` from the work dir and runs it with `configs/elida.yaml`. After editing Go code, `har env agent <id> restart` rebuilds and restarts it.
+- **Two listeners,** with ports from `.env.agent.<id>` (never hardcode them; `har env agent <id> url` prints them): `FE_PORT` is the control API (`/control/*`) and the dashboard (`/`), and `API_PORT` is the proxy, where an agent's LLM base URL points.
+- **State:** sessions are in memory, and history is `data/elida.db` inside the work dir, so each slot starts empty. There is no shared infrastructure.
+- **Credentials:** the control API has auth off and listens on loopback, so it needs none. Proxying real LLM traffic needs your own provider key in the client's environment; never write a key into a file, config or commit.
+- **Dashboard changes:** the slot serves the committed bundle, so after a `web/src` change run `make web-build` in the work dir and restart the slot.
+- **Done** means `har env verify <id> --full` passes, plus the rules above (staging base, `type(scope)` subjects, `make check`). The stages and what "agent usable" means here are in [`.har/README.md`](.har/README.md).
+- **Launch starts from the main checkout's HEAD:** keep that checkout on current `staging` before launching.
+
+<!-- har:agent-environment:end -->

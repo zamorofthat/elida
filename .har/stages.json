@@ -1,0 +1,168 @@
+{
+  "version": "1",
+  "artifactsDir": "artifacts",
+  "logsDir": "logs",
+  "agentSlots": {
+    "min": 1,
+    "max": 3
+  },
+  "stages": [
+    {
+      "id": "setup-infra",
+      "kind": "setup",
+      "description": "Shared infrastructure (Docker, template DB)",
+      "artifacts": []
+    },
+    {
+      "id": "launch",
+      "kind": "launch",
+      "description": "Launch an isolated agent environment slot",
+      "artifacts": [
+        {
+          "path": ".env.agent.{agentId}",
+          "kind": "file",
+          "description": "Generated per-agent environment file in the session work dir"
+        }
+      ]
+    },
+    {
+      "id": "verify",
+      "kind": "verify",
+      "description": "Verification: runs the verify line (.har/lines/verify) up to quick by default; --full runs it up to full, then the other required lines",
+      "artifacts": [
+        {
+          "path": ".har/artifacts",
+          "kind": "directory",
+          "description": "Optional verification outputs such as reports, traces, screenshots, and logs"
+        }
+      ],
+      "acceptsArgs": [
+        "--full"
+      ]
+    },
+    {
+      "id": "status",
+      "kind": "inspect",
+      "description": "Inspect a running agent environment slot",
+      "artifacts": [
+        {
+          "path": ".har/logs",
+          "kind": "directory",
+          "description": "Optional harness logs"
+        }
+      ]
+    },
+    {
+      "id": "logs",
+      "kind": "inspect",
+      "description": "Read recent logs for an agent slot",
+      "artifacts": []
+    },
+    {
+      "id": "teardown",
+      "kind": "teardown",
+      "description": "Stop processes and release agent slot resources",
+      "artifacts": []
+    },
+    {
+      "id": "build",
+      "kind": "test",
+      "description": "Compile every package and test binary (make check, the repo's pre-commit build gate)",
+      "command": "make check",
+      "artifacts": [],
+      "requiresAgentId": true,
+      "tier": "quick",
+      "env": {
+        "GOEXPERIMENT": ""
+      }
+    },
+    {
+      "id": "api-health",
+      "kind": "test",
+      "description": "ELIDA proxy listener /health (API_PORT)",
+      "script": "stages/api-health.sh",
+      "artifacts": [],
+      "requiresAgentId": true,
+      "tier": "quick"
+    },
+    {
+      "id": "unit-tests",
+      "kind": "test",
+      "description": "Go unit tests with the race detector, as CI's Unit Tests job (internal/... and test/unit/...)",
+      "command": "${GO_BIN:-go} test -race -count=1 ./internal/... ./test/unit/...",
+      "artifacts": [],
+      "requiresAgentId": true,
+      "tier": "full",
+      "env": {
+        "TZ": "UTC",
+        "GOEXPERIMENT": "",
+        "ELIDA_LISTEN": "",
+        "ELIDA_CONTROL_LISTEN": "",
+        "ELIDA_STORAGE_ENABLED": "",
+        "ELIDA_STORAGE_PATH": "",
+        "ELIDA_POLICY_ENABLED": "",
+        "ELIDA_POLICY_MODE": "",
+        "ELIDA_POLICY_PRESET": ""
+      },
+      "timeoutMs": 1200000
+    },
+    {
+      "id": "web-tests",
+      "kind": "test",
+      "description": "Dashboard Vitest suite, as CI's web job (cd web && bun run test)",
+      "command": "cd web && bun run test",
+      "artifacts": [],
+      "requiresAgentId": true,
+      "tier": "full",
+      "env": {
+        "TZ": "UTC"
+      }
+    },
+    {
+      "id": "lint",
+      "kind": "test",
+      "description": "golangci-lint (CI pins v2.14.0; config in .golangci.yml)",
+      "command": "PATH=\"$PATH:$(${GO_BIN:-go} env GOPATH)/bin\" golangci-lint run ./...",
+      "artifacts": [],
+      "requiresAgentId": true,
+      "tier": "full",
+      "env": {
+        "GOEXPERIMENT": ""
+      }
+    },
+    {
+      "id": "agent-usable",
+      "kind": "test",
+      "description": "ELIDA agent-usable smoke: control API health, dashboard and bundle served, a prompt injection blocked through the proxy and listed as flagged",
+      "script": "stages/agent-usable.sh",
+      "artifacts": [],
+      "requiresAgentId": true,
+      "tier": "full"
+    },
+    {
+      "id": "backend-validation",
+      "kind": "test",
+      "description": "Kerno deterministic backend/API scenario validation against the running slot",
+      "script": "stages/backend-validation.sh",
+      "artifacts": [
+        {
+          "path": ".har/artifacts/backend-validation",
+          "kind": "directory",
+          "description": "Per-endpoint run responses, aggregated verdicts, and copied Kerno report.json files"
+        },
+        {
+          "path": ".har/artifacts/backend-validation/report.json",
+          "kind": "report"
+        }
+      ],
+      "requiresAgentId": true,
+      "tier": "full"
+    }
+  ],
+  "commitGate": {
+    "enabled": true,
+    "mode": "block",
+    "scope": "worktrees",
+    "recordedBy": "onboard"
+  }
+}

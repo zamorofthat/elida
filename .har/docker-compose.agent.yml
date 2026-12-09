@@ -1,0 +1,7 @@
+# Shared infrastructure — ONE instance serves all agent slots (fixed ports).
+#
+# ELIDA needs none: sessions are in memory and history is a per-slot SQLite
+# file, so HARNESS_INFRA_SERVICES in harness.env is empty and
+# `har env setup-infra` starts nothing. Redis (session.store: redis) is only
+# exercised by test/integration, which this harness does not run.
+services: {}

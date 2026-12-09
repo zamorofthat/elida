@@ -11,6 +11,7 @@ bin/
 # Not a secret: the public model pins (upstream commit and artifact sha256s),
 # tracked on purpose as their single source of truth.
 !/scripts/models/pins.env
+!/.har/harness.env
 # Test binary, built with `go test -c`
 *.test
 
@@ -93,3 +94,7 @@ docs/superpowers/
 # generated scenarios, analysis cache, job logs)
 .kerno/
 web/.kerno/
+
+# HAR agent harness (.har/): per-slot files written at launch
+.env.agent.*
+ecosystem.agent.*.config.cjs
