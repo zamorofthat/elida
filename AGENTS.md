@@ -30,23 +30,42 @@ Every commit that stages Go code, merge commits included, must leave the module 
 
 ## HAR / agent environment
 
-This repository uses a `.har/` harness. It is **how you run and verify ELIDA**: launch a slot to see it live (dashboard, proxy, screenshots); never hand-roll `make run`, `docker compose` or a dev server for that. If a harness command fails, fix the harness or report it; do not fall back to ad-hoc setup.
+This repository uses a `.har/` harness. It is **how you run and verify this
+project** — launch a slot for live apps, browsers and screenshots; never
+hand-roll docker or dev-server startup. If a harness command fails, fix the
+harness or report it; do not fall back to ad-hoc commands.
 
-1. **Launch first:** `har_launch_environment` / `har env launch <id>`. Make all edits under the returned **work dir** (a git worktree), never the main checkout. Bind tracker work with `--work-id` / `--work-url` when the task names an issue.
-2. **Verify before done:** `har_run_verification` (`full: true`) / `har env verify <id> --full`. Commit in the session worktree; the commit gate refuses a change that has not passed full verify.
-3. **Stop at handoff:** report the summary, session branch and URLs, then wait. Never `complete`, `teardown`, push or open a PR on your own.
-4. **All slots taken?** Occupied slots always block a launch, and you never free one yourself. Run `har env status`, show the user every slot (branch, work unit, what it achieves, last verify, and whether its commits are merged, pushed or unpushed) and recommend which to close: merged or abandoned work first, never one with unpushed commits. On approval: `complete` / `teardown <id>`, then launch.
+1. **Launch first** — `har_launch_environment` / `har env launch <id>`. Make ALL
+   edits under the returned **work dir**, never the main checkout. Bind tracker
+   work with `--work-id` / `--work-url` when the task names an issue.
+2. **Verify before done** — `har_run_verification` (`full: true`) /
+   `har env verify <id> --full`. Commit in the session worktree.
+3. **Stop at handoff** — report summary, session branch and preview URLs, then
+   wait. Never autonomously `complete`, `teardown`, push, or open a PR.
+4. **All slots taken?** Occupied slots always block a launch, and you never free
+   one yourself. Run `har env status`, then show the user every slot — branch,
+   work unit, what it achieves, last verify, and whether its commits are merged,
+   pushed or unpushed — and recommend which to close: merged or abandoned work
+   with nothing left to do first; never one with unpushed commits. On approval:
+   `complete` / `teardown <id>`, then launch.
 
-Customize the harness only through `harness.env`, `stages.json` + `.har/stages/`, `.har/hooks/` and `.har/plugins/`.
+Customize the harness only through `harness.env`, `stages.json` + `.har/stages/`,
+`.har/hooks/` and `.har/plugins/` — there is no generated `.har/*.sh` entry-point
+surface.
 
-### ELIDA in a slot
+Full detail — slot environment, readiness, definition of done, project commands,
+commit gate: [`.har/README.md`](.har/README.md) and [`.har/stages.json`](.har/stages.json).
+
+<!-- har:agent-environment:end -->
+
+## ELIDA in a HAR slot
+
+Project notes for the harness above; `har env maintain` rewrites only the marked block.
 
 - **One process,** `har-elida-agent-<id>-elida` under PM2: it builds `./cmd/elida` from the work dir and runs it with `configs/elida.yaml`. After editing Go code, `har env agent <id> restart` rebuilds and restarts it.
-- **Two listeners,** with ports from `.env.agent.<id>` (never hardcode them; `har env agent <id> url` prints them): `API_PORT` is the control API (`/control/*`) and the dashboard (`/`), and `FE_PORT` is the proxy, where an agent's LLM base URL points. `.env.agent.<id>` also has them as `DASHBOARD_URL`, `CONTROL_URL` and `PROXY_URL`.
+- **Two listeners,** with ports from `.env.agent.<id>` (never hardcode them; `har env agent <id> url` prints them): `API_PORT` is the control API (`/control/*`) and the dashboard (`/`), and `FE_PORT` is the proxy, where an agent's LLM base URL points. The env file also has them as `DASHBOARD_URL`, `CONTROL_URL` and `PROXY_URL`.
 - **State:** sessions are in memory, and history is `data/elida.db` inside the work dir, so each slot starts empty. There is no shared infrastructure.
 - **Credentials:** the control API has auth off and listens on loopback, so it needs none. Proxying real LLM traffic needs your own provider key in the client's environment; never write a key into a file, config or commit.
 - **Dashboard changes:** the slot serves the committed bundle, so after a `web/src` change run `make web-build` in the work dir and restart the slot.
-- **Done** means `har env verify <id> --full` passes, plus the rules above (staging base, `type(scope)` subjects, `make check`). The stages and what "agent usable" means here are in [`.har/README.md`](.har/README.md).
+- **Done** means `har env verify <id> --full` passes, plus the rules above (staging base, `type(scope)` subjects, `make check`). The commit gate refuses a slot commit until it does. Kerno validation is an opt-in line that never gates commits; see `.har/README.md`.
 - **Launch starts from the main checkout's HEAD:** keep that checkout on current `staging` before launching.
-
-<!-- har:agent-environment:end -->
