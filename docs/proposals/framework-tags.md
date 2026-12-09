@@ -1,7 +1,6 @@
 # Proposal: framework tags on policy rules
 
-**Status:** design agreed 2026-12-08, not implemented. Plan:
-`docs/superpowers/plans/2026-12-08-framework-tags.md`.
+**Status:** design agreed 2026-12-08, implementation in progress.
 
 ## Why
 
