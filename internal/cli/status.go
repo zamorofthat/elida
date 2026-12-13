@@ -1,10 +1,10 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -22,7 +22,7 @@ var openURL = func(url string) error {
 	if runtime.GOOS == "darwin" {
 		opener = "open"
 	}
-	return exec.Command(opener, url).Run() // #nosec G204 -- fixed opener, URL built from the local config
+	return exec.CommandContext(context.Background(), opener, url).Run() // #nosec G204 -- fixed opener, URL built from the local config
 }
 
 // localClient talks to ELIDA's own control listener on loopback.
@@ -53,7 +53,7 @@ func GetStatus(h Home, svc *Service, version string, client *http.Client) Status
 	st.ProxyAddr, st.ControlAddr = proxy, control
 
 	// Health is served without a key even when the control API has one.
-	resp, err := client.Get("http://" + control + "/control/health")
+	resp, err := httpGet(client, "http://"+control+"/control/health")
 	if err != nil {
 		return st
 	}
@@ -63,11 +63,11 @@ func GetStatus(h Home, svc *Service, version string, client *http.Client) Status
 		return st
 	}
 
-	resp, err = client.Get("http://" + control + "/control/stats")
+	resp, err = httpGet(client, "http://"+control+"/control/stats")
 	if err != nil {
 		return st
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return st
 	}
@@ -108,44 +108,44 @@ func runStatus(_ []string, version string, stdout, stderr io.Writer) int {
 	case !st.Healthy:
 		state = "not running"
 	}
-	fmt.Fprintf(stdout, "ELIDA %s is %s\n", st.Version, state)
-	fmt.Fprintf(stdout, "  AI tools connect to  http://%s\n", st.ProxyAddr)
-	fmt.Fprintf(stdout, "  Dashboard            http://%s\n", st.ControlAddr)
+	outf(stdout, "ELIDA %s is %s\n", st.Version, state)
+	outf(stdout, "  AI tools connect to  http://%s\n", st.ProxyAddr)
+	outf(stdout, "  Dashboard            http://%s\n", st.ControlAddr)
 	switch {
 	case st.Service.Installed:
-		fmt.Fprintln(stdout, "  Background service   installed (starts at login)")
+		outln(stdout, "  Background service   installed (starts at login)")
 	default:
-		fmt.Fprintln(stdout, "  Background service   not installed")
+		outln(stdout, "  Background service   not installed")
 	}
 	if st.Healthy {
 		if st.SessionsKnown {
-			fmt.Fprintf(stdout, "  Sessions             %d active\n", st.ActiveSessions)
+			outf(stdout, "  Sessions             %d active\n", st.ActiveSessions)
 		} else {
-			fmt.Fprintln(stdout, "  Sessions             not shown: the control API key is needed to read them")
+			outln(stdout, "  Sessions             not shown: the control API key is needed to read them")
 		}
 		return 0
 	}
-	fmt.Fprintln(stdout, "\nTo find out why, run: elida doctor")
+	outln(stdout, "\nTo find out why, run: elida doctor")
 	return 1
 }
 
 func runDashboard(_ []string, _ string, stdout, stderr io.Writer) int {
 	h, err := ResolveHome()
 	if err != nil {
-		fmt.Fprintf(stderr, "elida dashboard: %v\n", err)
+		outf(stderr, "elida dashboard: %v\n", err)
 		return 1
 	}
 	_, control, err := LoadAddrs(h)
 	if err != nil {
-		fmt.Fprintf(stderr, "elida dashboard: %v\n", err)
+		outf(stderr, "elida dashboard: %v\n", err)
 		return 1
 	}
 	url := "http://" + control + "/"
 	if err := openURL(url); err != nil {
-		fmt.Fprintf(stdout, "Open this address in your browser:\n  %s\n", url)
+		outf(stdout, "Open this address in your browser:\n  %s\n", url)
 		return 0
 	}
-	fmt.Fprintf(stdout, "Opened %s\n", url)
+	outf(stdout, "Opened %s\n", url)
 	return 0
 }
 
@@ -158,33 +158,33 @@ func runLogs(args []string, _ string, stdout, stderr io.Writer) int {
 	}
 	h, err := ResolveHome()
 	if err != nil {
-		fmt.Fprintf(stderr, "elida logs: %v\n", err)
+		outf(stderr, "elida logs: %v\n", err)
 		return 1
 	}
 	path := h.LogPath()
-	if _, err := os.Stat(path); err != nil {
-		fmt.Fprintf(stderr, "elida logs: no log at %s yet.\n  The background service writes it; start it with: elida start\n", path)
+	if _, statErr := os.Stat(path); statErr != nil {
+		outf(stderr, "elida logs: no log at %s yet.\n  The background service writes it; start it with: elida start\n", path)
 		return 1
 	}
-	if prev, err := os.ReadFile(path + ".1"); err == nil {
+	if prev, readErr := os.ReadFile(path + ".1"); readErr == nil {
 		_, _ = stdout.Write(prev)
 	}
 	offset, err := copyFrom(stdout, path, 0)
 	if err != nil {
-		fmt.Fprintf(stderr, "elida logs: %v\n", err)
+		outf(stderr, "elida logs: %v\n", err)
 		return 1
 	}
 	for *follow {
 		time.Sleep(500 * time.Millisecond)
-		st, err := os.Stat(path)
-		if err != nil {
+		st, statErr := os.Stat(path)
+		if statErr != nil {
 			continue // between a rotation's rename and the new file
 		}
 		if st.Size() < offset {
 			offset = 0 // the log was rotated: start the new file from the top
 		}
 		if offset, err = copyFrom(stdout, path, offset); err != nil && !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(stderr, "elida logs: %v\n", err)
+			outf(stderr, "elida logs: %v\n", err)
 			return 1
 		}
 	}
@@ -197,9 +197,9 @@ func copyFrom(w io.Writer, path string, offset int64) (int64, error) {
 	if err != nil {
 		return offset, err
 	}
-	defer f.Close()
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return offset, err
+	defer func() { _ = f.Close() }()
+	if _, seekErr := f.Seek(offset, io.SeekStart); seekErr != nil {
+		return offset, seekErr
 	}
 	n, err := io.Copy(w, f)
 	return offset + n, err

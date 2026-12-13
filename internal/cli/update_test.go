@@ -295,10 +295,10 @@ func TestUpdateResolvesLatest(t *testing.T) {
 	mux.HandleFunc("/latest", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/tag/v1.3.0", http.StatusFound)
 	})
-	mux.HandleFunc("/tag/v1.3.0", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "release page") })
+	mux.HandleFunc("/tag/v1.3.0", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, "release page") })
 	mux.HandleFunc("/download/v1.3.0/"+testArchive, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(archive) })
 	mux.HandleFunc("/download/v1.3.0/checksums.txt", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, sumLine(testArchive, archive))
+		_, _ = fmt.Fprint(w, sumLine(testArchive, archive))
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -348,7 +348,7 @@ func TestUninstallScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, gone := range []string{unit, o.BinPath} {
-		if _, err := os.Stat(gone); err == nil {
+		if _, statErr := os.Stat(gone); statErr == nil {
 			t.Errorf("%s still exists", gone)
 		}
 		if !contains(removed, gone) {
@@ -361,8 +361,8 @@ func TestUninstallScript(t *testing.T) {
 	if !contains(removed, rc) {
 		t.Errorf("removed list %q does not mention the PATH line in %s", removed, rc)
 	}
-	if _, err := os.Stat(o.Home.ConfigPath()); err != nil {
-		t.Errorf("the home folder was removed without --purge: %v", err)
+	if _, statErr := os.Stat(o.Home.ConfigPath()); statErr != nil {
+		t.Errorf("the home folder was removed without --purge: %v", statErr)
 	}
 	if !contains(kept, o.Home.Dir) {
 		t.Errorf("kept list %q does not name the home folder", kept)

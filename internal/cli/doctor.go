@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -326,13 +327,13 @@ func printChecks(w io.Writer, checks []Check) int {
 	code := 0
 	for _, c := range checks {
 		if c.OK {
-			fmt.Fprintf(w, "✓ %s\n", c.Name)
+			outf(w, "✓ %s\n", c.Name)
 			continue
 		}
 		code = 1
-		fmt.Fprintf(w, "✗ %s: %s\n", c.Name, c.Problem)
+		outf(w, "✗ %s: %s\n", c.Name, c.Problem)
 		if c.Fix != "" {
-			fmt.Fprintf(w, "  fix: %s\n", strings.ReplaceAll(c.Fix, "\n", "\n  "))
+			outf(w, "  fix: %s\n", strings.ReplaceAll(c.Fix, "\n", "\n  "))
 		}
 	}
 	return code
@@ -341,7 +342,7 @@ func printChecks(w io.Writer, checks []Check) int {
 // portHolder asks lsof who is listening on a port. Without lsof it can only
 // say whether something is.
 func portHolder(port int) (pid int, name string, ok bool) {
-	out, err := exec.Command("lsof", "-nP", "-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN", "-Fpc").Output() // #nosec G204 -- fixed command, numeric port
+	out, err := exec.CommandContext(context.Background(), "lsof", "-nP", "-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN", "-Fpc").Output() // #nosec G204 -- fixed command, numeric port
 	if err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
 			switch {
@@ -353,12 +354,16 @@ func portHolder(port int) (pid int, name string, ok bool) {
 		}
 		return pid, name, pid != 0
 	}
-	conn, dialErr := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
+	conn, dialErr := dialTCP(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
 	if dialErr != nil {
 		return 0, "", false
 	}
 	_ = conn.Close()
 	return 0, "", true
+}
+
+func dialTCP(hostport string, timeout time.Duration) (net.Conn, error) {
+	return (&net.Dialer{Timeout: timeout}).DialContext(context.Background(), "tcp", hostport)
 }
 
 func shellStartupFiles() []string {
@@ -382,12 +387,12 @@ func runDoctor(args []string, version string, stdout, stderr io.Writer) int {
 	}
 	h, err := ResolveHome()
 	if err != nil {
-		fmt.Fprintf(stderr, "elida doctor: %v\n", err)
+		outf(stderr, "elida doctor: %v\n", err)
 		return 1
 	}
 	svc, err := newService(h)
 	if err != nil {
-		fmt.Fprintf(stderr, "elida doctor: %v\n", err)
+		outf(stderr, "elida doctor: %v\n", err)
 		return 1
 	}
 	code := printChecks(stdout, RunDoctor(DoctorEnv{
@@ -399,7 +404,7 @@ func runDoctor(args []string, version string, stdout, stderr io.Writer) int {
 		PortHolder: portHolder,
 		FreeBytes:  freeBytes,
 		Dial: func(hostport string) error {
-			conn, err := net.DialTimeout("tcp", hostport, 3*time.Second)
+			conn, err := dialTCP(hostport, 3*time.Second)
 			if err != nil {
 				return err
 			}
@@ -410,7 +415,7 @@ func runDoctor(args []string, version string, stdout, stderr io.Writer) int {
 		Latest:     func() (string, error) { return LatestVersion(&http.Client{Timeout: 10 * time.Second}) },
 	}))
 	if code == 0 {
-		fmt.Fprintln(stdout, "\nEverything looks good.")
+		outln(stdout, "\nEverything looks good.")
 	}
 	return code
 }

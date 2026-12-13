@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 )
 
@@ -52,10 +54,10 @@ func Main(args []string, version string, stdout, stderr io.Writer) (handled bool
 		printHelp(stdout)
 		return true, 0
 	case "version":
-		fmt.Fprintf(stdout, "elida %s\n", version)
+		outf(stdout, "elida %s\n", version)
 		return true, 0
 	case "__capabilities":
-		fmt.Fprintln(stdout, CapabilityMarker)
+		outln(stdout, CapabilityMarker)
 		return true, 0
 	}
 	for _, c := range commands() {
@@ -63,20 +65,35 @@ func Main(args []string, version string, stdout, stderr io.Writer) (handled bool
 			return true, c.run(args[1:], version, stdout, stderr)
 		}
 	}
-	fmt.Fprintf(stderr, "elida: unknown command %q\n\n", args[0])
+	outf(stderr, "elida: unknown command %q\n\n", args[0])
 	printHelp(stderr)
 	return true, 2
 }
 
-func printHelp(w io.Writer) {
-	fmt.Fprintln(w, "Usage: elida <command>")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Commands:")
-	for _, c := range commands() {
-		fmt.Fprintf(w, "  %-18s %s\n", c.name, c.summary)
+// outf and outln write user-facing output. A failed write to the terminal
+// has nowhere better to be reported, so the error is dropped on purpose.
+func outf(w io.Writer, format string, a ...any) { _, _ = fmt.Fprintf(w, format, a...) }
+func outln(w io.Writer, a ...any)               { _, _ = fmt.Fprintln(w, a...) }
+
+// httpGet is client.Get with a context, for requests with no caller context
+// to inherit: these are one-shot commands bounded by the client's timeout.
+func httpGet(client *http.Client, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
 	}
-	fmt.Fprintf(w, "  %-18s %s\n", "version", "Print the version")
-	fmt.Fprintf(w, "  %-18s %s\n", "help", "Show this list")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Run the server directly:  elida -config <file>")
+	return client.Do(req)
+}
+
+func printHelp(w io.Writer) {
+	outln(w, "Usage: elida <command>")
+	outln(w)
+	outln(w, "Commands:")
+	for _, c := range commands() {
+		outf(w, "  %-18s %s\n", c.name, c.summary)
+	}
+	outf(w, "  %-18s %s\n", "version", "Print the version")
+	outf(w, "  %-18s %s\n", "help", "Show this list")
+	outln(w)
+	outln(w, "Run the server directly:  elida -config <file>")
 }

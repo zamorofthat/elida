@@ -39,11 +39,11 @@ const maxBinaryBytes = 1 << 30
 // follows the redirect GitHub serves at /releases/latest, which needs no API
 // token and is not rate-limited like the API.
 func LatestVersion(client *http.Client) (string, error) {
-	resp, err := client.Get(releasesURL + "/latest")
+	resp, err := httpGet(client, releasesURL+"/latest")
 	if err != nil {
 		return "", fmt.Errorf("asking GitHub for the latest release: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("asking GitHub for the latest release: %s", resp.Status)
 	}
@@ -149,11 +149,11 @@ func Update(o UpdateOptions) (UpdateResult, error) {
 }
 
 func fetch(client *http.Client, url string) ([]byte, error) {
-	resp, err := client.Get(url)
+	resp, err := httpGet(client, url)
 	if err != nil {
 		return nil, fmt.Errorf("downloading %s: %w", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("downloading %s: %s", url, resp.Status)
 	}
@@ -185,12 +185,12 @@ func installBinary(archive []byte, target string) (err error) {
 	}
 	tr := tar.NewReader(gz)
 	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
+		hdr, nextErr := tr.Next()
+		if errors.Is(nextErr, io.EOF) {
 			return errors.New("the download holds no elida binary")
 		}
-		if err != nil {
-			return fmt.Errorf("cannot unpack the download: %w", err)
+		if nextErr != nil {
+			return fmt.Errorf("cannot unpack the download: %w", nextErr)
 		}
 		if hdr.Typeflag == tar.TypeReg && path.Base(hdr.Name) == "elida" && path.Dir(hdr.Name) == "." {
 			break
@@ -330,7 +330,7 @@ func removeMarkedLines(file string) (bool, error) {
 // downloadClient fetches releases. It also understands file:// so the
 // installer's tests can serve a locally built release from disk.
 func downloadClient() *http.Client {
-	t := http.DefaultTransport.(*http.Transport).Clone()
+	t := &http.Transport{Proxy: http.ProxyFromEnvironment}
 	t.RegisterProtocol("file", http.NewFileTransport(http.Dir("/")))
 	return &http.Client{Transport: t, Timeout: 5 * time.Minute}
 }
@@ -347,7 +347,7 @@ func runUpdate(args []string, version string, stdout, stderr io.Writer) int {
 	}
 	bin, err := stableBinPath()
 	if err != nil {
-		fmt.Fprintf(stderr, "elida update: %v\n", err)
+		outf(stderr, "elida update: %v\n", err)
 		return 1
 	}
 	res, err := Update(UpdateOptions{
@@ -358,14 +358,14 @@ func runUpdate(args []string, version string, stdout, stderr io.Writer) int {
 	})
 	switch {
 	case err != nil:
-		fmt.Fprintf(stderr, "elida update: %v\n", err)
+		outf(stderr, "elida update: %v\n", err)
 		return 1
 	case res.Instruction != "":
-		fmt.Fprintf(stdout, "This ELIDA was not installed by the install script, so update it this way:\n  %s\n", res.Instruction)
+		outf(stdout, "This ELIDA was not installed by the install script, so update it this way:\n  %s\n", res.Instruction)
 	case !res.Updated:
-		fmt.Fprintf(stdout, "ELIDA %s is already the latest version.\n", res.To)
+		outf(stdout, "ELIDA %s is already the latest version.\n", res.To)
 	default:
-		fmt.Fprintf(stdout, "Updated ELIDA from %s to %s.\n", res.From, res.To)
+		outf(stdout, "Updated ELIDA from %s to %s.\n", res.From, res.To)
 	}
 	return 0
 }
@@ -379,34 +379,34 @@ func runUninstall(args []string, _ string, stdout, stderr io.Writer) int {
 	}
 	h, err := ResolveHome()
 	if err != nil {
-		fmt.Fprintf(stderr, "elida uninstall: %v\n", err)
+		outf(stderr, "elida uninstall: %v\n", err)
 		return 1
 	}
 	svc, err := newService(h)
 	if err != nil {
-		fmt.Fprintf(stderr, "elida uninstall: %v\n", err)
+		outf(stderr, "elida uninstall: %v\n", err)
 		return 1
 	}
 	bin, err := stableBinPath()
 	if err != nil {
-		fmt.Fprintf(stderr, "elida uninstall: %v\n", err)
+		outf(stderr, "elida uninstall: %v\n", err)
 		return 1
 	}
 	removed, kept, err := Uninstall(UninstallOptions{Home: h, Service: svc, BinPath: bin, Purge: *purge, ShellFiles: shellStartupFiles()})
 	if len(removed) > 0 {
-		fmt.Fprintln(stdout, "Removed:")
+		outln(stdout, "Removed:")
 		for _, r := range removed {
-			fmt.Fprintf(stdout, "  %s\n", r)
+			outf(stdout, "  %s\n", r)
 		}
 	}
 	if len(kept) > 0 {
-		fmt.Fprintln(stdout, "Kept:")
+		outln(stdout, "Kept:")
 		for _, k := range kept {
-			fmt.Fprintf(stdout, "  %s\n", k)
+			outf(stdout, "  %s\n", k)
 		}
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "elida uninstall: %v\n", err)
+		outf(stderr, "elida uninstall: %v\n", err)
 		return 1
 	}
 	return 0

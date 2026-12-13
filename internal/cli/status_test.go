@@ -26,10 +26,10 @@ func (f fakeControl) serve(t *testing.T) *httptest.Server {
 		switch r.URL.Path {
 		case "/control/health":
 			w.WriteHeader(f.healthStatus)
-			fmt.Fprint(w, `{"status":"ok"}`)
+			_, _ = fmt.Fprint(w, `{"status":"ok"}`)
 		case "/control/stats":
 			w.WriteHeader(f.statsStatus)
-			fmt.Fprint(w, f.statsBody)
+			_, _ = fmt.Fprint(w, f.statsBody)
 		default:
 			http.NotFound(w, r)
 		}
@@ -57,7 +57,7 @@ func statusHome(t *testing.T, controlAddr string) (Home, *atomic.Int64) {
 
 // useFakeService makes commands build a Service backed by a fake runner, so
 // no test reaches the real launchctl or systemctl.
-func useFakeService(t *testing.T) *fakeRunner {
+func useFakeService(t *testing.T) {
 	t.Helper()
 	r := &fakeRunner{replies: map[string]fakeReply{}}
 	userHome := t.TempDir()
@@ -66,7 +66,6 @@ func useFakeService(t *testing.T) *fakeRunner {
 		return &Service{Home: h, BinPath: "/x/elida", GOOS: "linux", UserHome: userHome, UID: 501, Run: r}, nil
 	}
 	t.Cleanup(func() { newService = prev })
-	return r
 }
 
 func addrOf(srv *httptest.Server) string { return srv.Listener.Addr().String() }

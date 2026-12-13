@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -37,7 +38,7 @@ type Runner interface {
 type execRunner struct{}
 
 func (execRunner) Run(name string, args ...string) (string, error) {
-	out, err := exec.Command(name, args...).CombinedOutput() // #nosec G204 -- fixed service-manager commands
+	out, err := exec.CommandContext(context.Background(), name, args...).CombinedOutput() // #nosec G204 -- fixed service-manager commands
 	return string(out), err
 }
 

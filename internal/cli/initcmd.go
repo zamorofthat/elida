@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -47,12 +48,12 @@ func Init(h Home, opts InitOptions) (InitResult, error) {
 
 	created := false
 	if _, err := os.Stat(h.ConfigPath()); errors.Is(err, os.ErrNotExist) {
-		proxyPort, controlPort, err := choosePorts(opts)
-		if err != nil {
-			return InitResult{}, err
+		proxyPort, controlPort, portErr := choosePorts(opts)
+		if portErr != nil {
+			return InitResult{}, portErr
 		}
-		if err := os.WriteFile(h.ConfigPath(), []byte(renderConfig(h, proxyPort, controlPort)), 0o600); err != nil {
-			return InitResult{}, fmt.Errorf("writing %s: %w", h.ConfigPath(), err)
+		if writeErr := os.WriteFile(h.ConfigPath(), []byte(renderConfig(h, proxyPort, controlPort)), 0o600); writeErr != nil {
+			return InitResult{}, fmt.Errorf("writing %s: %w", h.ConfigPath(), writeErr)
 		}
 		created = true
 	} else if err != nil {
@@ -135,7 +136,7 @@ func nextFreePort(from int, free func(int) bool) (int, error) {
 }
 
 func portFree(port int) bool {
-	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		return false
 	}
@@ -224,7 +225,7 @@ func runInit(args []string, version string, stdout, stderr io.Writer) int {
 	switch *method {
 	case "", MethodScript, MethodBrew, MethodPackage, MethodManual:
 	default:
-		fmt.Fprintf(stderr, "elida init: unknown --method %q (use script, brew, package or manual)\n", *method)
+		outf(stderr, "elida init: unknown --method %q (use script, brew, package or manual)\n", *method)
 		return 2
 	}
 	if *label == "" {
@@ -233,21 +234,21 @@ func runInit(args []string, version string, stdout, stderr io.Writer) int {
 
 	h, err := ResolveHome()
 	if err != nil {
-		fmt.Fprintf(stderr, "elida init: %v\n", err)
+		outf(stderr, "elida init: %v\n", err)
 		return 1
 	}
 	res, err := Init(h, InitOptions{Method: *method, Version: *label})
 	if err != nil {
-		fmt.Fprintf(stderr, "elida init: %v\n", err)
+		outf(stderr, "elida init: %v\n", err)
 		return 1
 	}
 	if res.Created {
-		fmt.Fprintf(stdout, "Created %s\n", h.ConfigPath())
+		outf(stdout, "Created %s\n", h.ConfigPath())
 	} else {
-		fmt.Fprintf(stdout, "Kept your existing %s\n", h.ConfigPath())
+		outf(stdout, "Kept your existing %s\n", h.ConfigPath())
 	}
-	fmt.Fprintf(stdout, "  AI tools connect to  http://%s\n", res.ProxyAddr)
-	fmt.Fprintf(stdout, "  Dashboard            http://%s\n", res.ControlAddr)
-	fmt.Fprintf(stdout, "Next: elida start\n")
+	outf(stdout, "  AI tools connect to  http://%s\n", res.ProxyAddr)
+	outf(stdout, "  Dashboard            http://%s\n", res.ControlAddr)
+	outf(stdout, "Next: elida start\n")
 	return 0
 }

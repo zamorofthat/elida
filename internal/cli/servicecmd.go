@@ -2,7 +2,6 @@ package cli
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"time"
@@ -13,53 +12,53 @@ import (
 func serviceEnv(name string, stderr io.Writer) (Home, *Service, bool) {
 	h, err := ResolveHome()
 	if err != nil {
-		fmt.Fprintf(stderr, "elida %s: %v\n", name, err)
+		outf(stderr, "elida %s: %v\n", name, err)
 		return Home{}, nil, false
 	}
-	if _, err := os.Stat(h.ConfigPath()); err != nil {
-		fmt.Fprintf(stderr, "elida %s: ELIDA is not set up yet (no %s).\n  fix: elida init\n", name, h.ConfigPath())
+	if _, statErr := os.Stat(h.ConfigPath()); statErr != nil {
+		outf(stderr, "elida %s: ELIDA is not set up yet (no %s).\n  fix: elida init\n", name, h.ConfigPath())
 		return Home{}, nil, false
 	}
 	svc, err := newService(h)
 	if err != nil {
-		fmt.Fprintf(stderr, "elida %s: %v\n", name, err)
+		outf(stderr, "elida %s: %v\n", name, err)
 		return Home{}, nil, false
 	}
 	return h, svc, true
 }
 
 func printNoSystemd(w io.Writer, h Home) {
-	fmt.Fprintln(w, "This system has no systemd user session, so ELIDA cannot be installed as a background service.")
-	fmt.Fprintf(w, "Run it yourself instead:\n  elida -config %s\n", h.ConfigPath())
+	outln(w, "This system has no systemd user session, so ELIDA cannot be installed as a background service.")
+	outf(w, "Run it yourself instead:\n  elida -config %s\n", h.ConfigPath())
 }
 
 func reportBackup(w io.Writer, svc *Service, backup string) {
 	if backup != "" {
-		fmt.Fprintf(w, "A different service file was already at %s.\n  It was saved as %s and replaced.\n", svc.UnitPath(), backup)
+		outf(w, "A different service file was already at %s.\n  It was saved as %s and replaced.\n", svc.UnitPath(), backup)
 	}
 }
 
 func runService(args []string, _ string, stdout, stderr io.Writer) int {
 	if len(args) != 1 || (args[0] != "install" && args[0] != "uninstall") {
-		fmt.Fprintln(stderr, "Usage: elida service install | uninstall")
+		outln(stderr, "Usage: elida service install | uninstall")
 		return 2
 	}
 	if args[0] == "uninstall" {
 		h, err := ResolveHome()
 		if err != nil {
-			fmt.Fprintf(stderr, "elida service uninstall: %v\n", err)
+			outf(stderr, "elida service uninstall: %v\n", err)
 			return 1
 		}
 		svc, err := newService(h)
 		if err != nil {
-			fmt.Fprintf(stderr, "elida service uninstall: %v\n", err)
+			outf(stderr, "elida service uninstall: %v\n", err)
 			return 1
 		}
 		if err := svc.Uninstall(); err != nil {
-			fmt.Fprintf(stderr, "elida service uninstall: %v\n", err)
+			outf(stderr, "elida service uninstall: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "Removed the background service (%s).\n", svc.UnitPath())
+		outf(stdout, "Removed the background service (%s).\n", svc.UnitPath())
 		return 0
 	}
 
@@ -75,11 +74,11 @@ func runService(args []string, _ string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "elida service install: %v\n", err)
+		outf(stderr, "elida service install: %v\n", err)
 		return 1
 	}
 	reportBackup(stdout, svc, backup)
-	fmt.Fprintln(stdout, "ELIDA now runs in the background and starts when you log in.")
+	outln(stdout, "ELIDA now runs in the background and starts when you log in.")
 	// Installing the service also starts it; wait so that "installed" means
 	// it is answering, and the next command the user runs sees it up.
 	return reportStarted(h, stdout)
@@ -97,11 +96,11 @@ func runStart(_ []string, _ string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "elida start: %v\n  for details: elida doctor\n", err)
+		outf(stderr, "elida start: %v\n  for details: elida doctor\n", err)
 		return 1
 	}
 	if !wasInstalled {
-		fmt.Fprintln(stdout, "Installed the background service.")
+		outln(stdout, "Installed the background service.")
 	}
 	return reportStarted(h, stdout)
 }
@@ -112,10 +111,10 @@ func runStop(_ []string, _ string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if err := svc.Stop(); err != nil {
-		fmt.Fprintf(stderr, "elida stop: %v\n", err)
+		outf(stderr, "elida stop: %v\n", err)
 		return 1
 	}
-	fmt.Fprintln(stdout, "ELIDA is stopped. AI tools pointed at it will fail until you run: elida start")
+	outln(stdout, "ELIDA is stopped. AI tools pointed at it will fail until you run: elida start")
 	return 0
 }
 
@@ -130,7 +129,7 @@ func runRestart(_ []string, _ string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "elida restart: %v\n  for details: elida doctor\n", err)
+		outf(stderr, "elida restart: %v\n  for details: elida doctor\n", err)
 		return 1
 	}
 	return reportStarted(h, stdout)
@@ -142,10 +141,10 @@ var startWait = 15 * time.Second
 // reportStarted waits for ELIDA to answer, so "started" means it works.
 func reportStarted(h Home, stdout io.Writer) int {
 	if !waitHealthy(h, startWait) {
-		fmt.Fprintln(stdout, "ELIDA was started but is not answering yet.\nTo find out why, run: elida doctor")
+		outln(stdout, "ELIDA was started but is not answering yet.\nTo find out why, run: elida doctor")
 		return 1
 	}
 	_, control, _ := LoadAddrs(h)
-	fmt.Fprintf(stdout, "ELIDA is running. Dashboard: http://%s\n", control)
+	outf(stdout, "ELIDA is running. Dashboard: http://%s\n", control)
 	return 0
 }

@@ -17,12 +17,12 @@ func TestRotatingWriterCaps(t *testing.T) {
 	line := bytes.Repeat([]byte("x"), 99)
 	line = append(line, '\n')
 	for written := 0; written < 3*max; written += len(line) {
-		if n, err := w.Write(line); err != nil || n != len(line) {
-			t.Fatalf("Write = %d, %v", n, err)
+		if n, writeErr := w.Write(line); writeErr != nil || n != len(line) {
+			t.Fatalf("Write = %d, %v", n, writeErr)
 		}
 	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
+	if closeErr := w.Close(); closeErr != nil {
+		t.Fatal(closeErr)
 	}
 
 	cur, err := os.Stat(path)
