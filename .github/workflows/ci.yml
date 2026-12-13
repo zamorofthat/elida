@@ -549,8 +549,11 @@ jobs:
           distribution: goreleaser
           version: "~> v2"
           args: release --snapshot --clean --skip=publish
+        env:
+          # Empty: the cask is generated but its upload is skipped.
+          HOMEBREW_TAP_TOKEN: ""
 
-      - name: Check the release would carry every archive
+      - name: Check the release would carry every archive and the cask
         run: scripts/check-release-dist.sh dist
 
   # scripts/install.sh end to end, against a release packed from this
