@@ -208,3 +208,15 @@ func TestLogsMissingFile(t *testing.T) {
 		t.Errorf("code=%d stderr=%q; want 1 and the path that is missing", code, errOut.String())
 	}
 }
+
+// downClient is an HTTP client whose every request fails, as when nothing
+// is listening.
+func downClient() *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -20,6 +20,7 @@ func commands() []command {
 		{"stop", "Stop the background ELIDA", runStop},
 		{"restart", "Restart the background ELIDA", runRestart},
 		{"status", "Show whether ELIDA is running and where to reach it", runStatus},
+		{"doctor", "Check the install and say how to fix what is wrong (--online: also check for updates)", runDoctor},
 		{"dashboard", "Open the dashboard in your browser", runDashboard},
 		{"logs", "Print the background service's log (-f to follow)", runLogs},
 		{"service", "service install | uninstall: add or remove the background service", runService},
