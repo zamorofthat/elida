@@ -19,6 +19,9 @@ func commands() []command {
 		{"start", "Start ELIDA in the background (and at every login)", runStart},
 		{"stop", "Stop the background ELIDA", runStop},
 		{"restart", "Restart the background ELIDA", runRestart},
+		{"status", "Show whether ELIDA is running and where to reach it", runStatus},
+		{"dashboard", "Open the dashboard in your browser", runDashboard},
+		{"logs", "Print the background service's log (-f to follow)", runLogs},
 		{"service", "service install | uninstall: add or remove the background service", runService},
 	}
 }

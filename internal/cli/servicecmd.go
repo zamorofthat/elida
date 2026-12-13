@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 )
 
 // serviceEnv resolves the home and service for a command, reporting a
@@ -19,7 +20,7 @@ func serviceEnv(name string, stderr io.Writer) (Home, *Service, bool) {
 		fmt.Fprintf(stderr, "elida %s: ELIDA is not set up yet (no %s).\n  fix: elida init\n", name, h.ConfigPath())
 		return Home{}, nil, false
 	}
-	svc, err := NewService(h)
+	svc, err := newService(h)
 	if err != nil {
 		fmt.Fprintf(stderr, "elida %s: %v\n", name, err)
 		return Home{}, nil, false
@@ -49,7 +50,7 @@ func runService(args []string, _ string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "elida service uninstall: %v\n", err)
 			return 1
 		}
-		svc, err := NewService(h)
+		svc, err := newService(h)
 		if err != nil {
 			fmt.Fprintf(stderr, "elida service uninstall: %v\n", err)
 			return 1
@@ -100,8 +101,7 @@ func runStart(_ []string, _ string, stdout, stderr io.Writer) int {
 	if !wasInstalled {
 		fmt.Fprintln(stdout, "Installed the background service.")
 	}
-	fmt.Fprintln(stdout, "ELIDA is starting. Check it with: elida status")
-	return 0
+	return reportStarted(h, stdout)
 }
 
 func runStop(_ []string, _ string, stdout, stderr io.Writer) int {
@@ -131,6 +131,19 @@ func runRestart(_ []string, _ string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "elida restart: %v\n  for details: elida doctor\n", err)
 		return 1
 	}
-	fmt.Fprintln(stdout, "ELIDA is restarting. Check it with: elida status")
+	return reportStarted(h, stdout)
+}
+
+// startWait is how long start and restart wait for ELIDA to answer.
+var startWait = 15 * time.Second
+
+// reportStarted waits for ELIDA to answer, so "started" means it works.
+func reportStarted(h Home, stdout io.Writer) int {
+	if !waitHealthy(h, startWait) {
+		fmt.Fprintln(stdout, "ELIDA was started but is not answering yet.\nTo find out why, run: elida doctor")
+		return 1
+	}
+	_, control, _ := LoadAddrs(h)
+	fmt.Fprintf(stdout, "ELIDA is running. Dashboard: http://%s\n", control)
 	return 0
 }
