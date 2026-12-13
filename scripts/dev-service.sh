@@ -1,6 +1,9 @@
 #!/bin/bash
-# ELIDA Install Script - Cross-platform service installation
-# Usage: ./scripts/install.sh [install|uninstall|status]
+# ELIDA developer service script: runs the binary built in this checkout
+# (bin/elida with configs/elida.yaml) as a per-user background service named
+# com.elida.dev / elida-dev. This is for working on ELIDA. To install a
+# released ELIDA, use scripts/install.sh.
+# Usage: ./scripts/dev-service.sh [install|uninstall|status]
 
 set -e
 
@@ -22,7 +25,7 @@ OS=$(detect_os)
 
 # macOS: LaunchAgent
 install_macos() {
-    PLIST_PATH="$HOME/Library/LaunchAgents/com.elida.proxy.plist"
+    PLIST_PATH="$HOME/Library/LaunchAgents/com.elida.dev.plist"
 
     cat > "$PLIST_PATH" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -30,7 +33,7 @@ install_macos() {
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.elida.proxy</string>
+    <string>com.elida.dev</string>
     <key>ProgramArguments</key>
     <array>
         <string>$ELIDA_BIN</string>
@@ -59,16 +62,16 @@ EOF
 }
 
 uninstall_macos() {
-    PLIST_PATH="$HOME/Library/LaunchAgents/com.elida.proxy.plist"
+    PLIST_PATH="$HOME/Library/LaunchAgents/com.elida.dev.plist"
     launchctl unload "$PLIST_PATH" 2>/dev/null || true
     rm -f "$PLIST_PATH"
     echo "ELIDA LaunchAgent removed"
 }
 
 status_macos() {
-    if launchctl list | grep -q "com.elida.proxy"; then
+    if launchctl list | grep -q "com.elida.dev"; then
         echo "ELIDA is running (macOS LaunchAgent)"
-        launchctl list | grep "com.elida.proxy"
+        launchctl list | grep "com.elida.dev"
     else
         echo "ELIDA is not running"
     fi
@@ -77,7 +80,7 @@ status_macos() {
 # Linux: systemd user service
 install_linux() {
     SERVICE_DIR="$HOME/.config/systemd/user"
-    SERVICE_PATH="$SERVICE_DIR/elida.service"
+    SERVICE_PATH="$SERVICE_DIR/elida-dev.service"
 
     mkdir -p "$SERVICE_DIR"
 
@@ -99,8 +102,8 @@ EOF
 
     mkdir -p "$HOME/.elida"
     systemctl --user daemon-reload
-    systemctl --user enable elida
-    systemctl --user start elida
+    systemctl --user enable elida-dev
+    systemctl --user start elida-dev
     echo "ELIDA installed as systemd user service"
     echo "  Status: systemctl --user status elida"
     echo "  Logs: journalctl --user -u elida -f"
@@ -108,15 +111,15 @@ EOF
 }
 
 uninstall_linux() {
-    systemctl --user stop elida 2>/dev/null || true
-    systemctl --user disable elida 2>/dev/null || true
-    rm -f "$HOME/.config/systemd/user/elida.service"
+    systemctl --user stop elida-dev 2>/dev/null || true
+    systemctl --user disable elida-dev 2>/dev/null || true
+    rm -f "$HOME/.config/systemd/user/elida-dev.service"
     systemctl --user daemon-reload
     echo "ELIDA systemd service removed"
 }
 
 status_linux() {
-    systemctl --user status elida 2>/dev/null || echo "ELIDA is not running"
+    systemctl --user status elida-dev 2>/dev/null || echo "ELIDA is not running"
 }
 
 # Windows: Creates a startup script (run as admin for service)
