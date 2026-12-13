@@ -23,6 +23,8 @@ func commands() []command {
 		{"doctor", "Check the install and say how to fix what is wrong (--online: also check for updates)", runDoctor},
 		{"dashboard", "Open the dashboard in your browser", runDashboard},
 		{"logs", "Print the background service's log (-f to follow)", runLogs},
+		{"update", "Update ELIDA to the latest release", runUpdate},
+		{"uninstall", "Remove ELIDA (--purge: also delete config and history)", runUninstall},
 		{"service", "service install | uninstall: add or remove the background service", runService},
 	}
 }
