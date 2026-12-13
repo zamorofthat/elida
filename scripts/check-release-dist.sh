@@ -41,7 +41,7 @@ if [ -z "$cask" ]; then
   echo "no Homebrew cask (Casks/elida.rb) was generated" >&2
   fail=1
 else
-  for want in 'binary "elida"' 'com.apple.quarantine' 'elida init && elida start'; do
+  for want in 'binary "elida"' 'com.apple.quarantine' 'elida init && elida start' 'uninstall launchctl:' '"com.elida.proxy"' '/bin/elida", args: ["start"]'; do
     if grep -qF "$want" "$cask"; then
       echo "ok  cask has: $want"
     else

@@ -111,15 +111,30 @@ homebrew_casks:
       - elida
     hooks:
       post:
-        # The binary is not signed or notarized, and Homebrew marks cask
-        # downloads as quarantined, so macOS would refuse to run it.
         install: |
           if OS.mac?
+            # The binary is not signed or notarized, and Homebrew marks cask
+            # downloads as quarantined, so macOS would refuse to run it.
             system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/elida"]
+            # Homebrew removes the background service on upgrade as well as
+            # on uninstall (see uninstall below). Where ELIDA is already set
+            # up, put the service back so an upgrade does not leave it off.
+            if File.exist?(File.expand_path("~/.elida/config.yaml"))
+              system_command "#{HOMEBREW_PREFIX}/bin/elida", args: ["start"], must_succeed: false
+            end
           end
+    # brew uninstall must not leave a login service that restarts a binary
+    # that is no longer there.
+    uninstall:
+      launchctl:
+        - com.elida.proxy
+    # brew uninstall --zap also removes the config and history.
+    zap:
+      trash:
+        - "~/.elida"
     # One line, no double quotes: GoReleaser turns each caveat line into its
     # own Ruby string, and a cask's caveats block shows only the last one.
-    caveats: "To finish, run: elida init && elida start    (Before brew uninstall, run: elida uninstall)"
+    caveats: "To finish, run: elida init && elida start"
 
 release:
   github:
