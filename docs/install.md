@@ -17,7 +17,7 @@ brew install --cask zamorofthat/tap/elida
 elida init && elida start
 ```
 
-Either way you get the same `elida` command. The install script needs no administrator password and writes nothing outside your home folder. It:
+Either way you get the same `elida` command. The install script needs no administrator password and writes nothing outside your home folder; run it as yourself, not with `sudo` (it refuses to run as root). It:
 
 1. downloads the release for your computer and checks it against the release's published checksums, refusing a download that does not match;
 2. puts the `elida` command in `~/.local/bin` (and adds that folder to your `PATH` if it is not there already);
@@ -70,7 +70,7 @@ If something is not working, start with `elida doctor`.
 | Logs | `~/.elida/logs/` (capped at about 50 MB) |
 | Background service | macOS: `~/Library/LaunchAgents/com.elida.proxy.plist`. Linux: `~/.config/systemd/user/elida.service` |
 
-Set `ELIDA_HOME` to keep the home folder somewhere other than `~/.elida`.
+Set `ELIDA_HOME` to keep the home folder somewhere other than `~/.elida`. It names the ELIDA folder itself, not the folder `.elida` goes in, and it has to be set the same way for every `elida` command and for the installer.
 
 **Ports.** ELIDA listens on this computer only: `127.0.0.1:8421` for AI tools and `127.0.0.1:9421` for the dashboard. If either port is taken when ELIDA is first set up, it uses the next free one; `elida status` always shows the real addresses.
 
@@ -84,7 +84,7 @@ Set `ELIDA_HOME` to keep the home folder somewhere other than `~/.elida`.
 elida update
 ```
 
-This downloads the latest release, checks it against the release's checksums, replaces the command, and restarts ELIDA. A failed or incomplete download changes nothing. If you installed with Homebrew, use `brew upgrade --cask elida`; `elida update` tells you so.
+This downloads the latest release, checks it against the release's checksums, replaces the command, and restarts ELIDA. A failed or incomplete download changes nothing. If you installed with Homebrew, use `brew upgrade --cask elida`, which also restarts ELIDA; `elida update` tells you so. `elida update` only ever replaces the copy the installer placed: run from another copy, such as a build in a source checkout, it changes nothing and points you at the installed one.
 
 ## Uninstall
 
@@ -93,7 +93,9 @@ elida uninstall           # keeps ~/.elida (config and history)
 elida uninstall --purge   # removes that too
 ```
 
-It prints everything it removed and everything it kept. With Homebrew, run `elida uninstall` first and then `brew uninstall --cask elida`.
+It prints everything it removed and everything it kept. `--purge` deletes ELIDA's own files (`config.yaml`, `install.json`, `data/`, `logs/`) and then the folder if that left it empty; it refuses outright if `ELIDA_HOME` is your home folder or a folder above it.
+
+With Homebrew, `brew uninstall --cask elida` removes the command and the background service and keeps `~/.elida`; add `--zap` to remove that too.
 
 ## Running ELIDA another way
 
