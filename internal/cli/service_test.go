@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 var updateGolden = flag.Bool("update", false, "rewrite golden files")
@@ -19,6 +20,8 @@ var updateGolden = flag.Bool("update", false, "rewrite golden files")
 type fakeRunner struct {
 	calls   []string
 	replies map[string]fakeReply
+	// hook, when set, answers first; ok false falls through to replies.
+	hook func(line string) (reply fakeReply, ok bool)
 }
 
 type fakeReply struct {
@@ -29,6 +32,11 @@ type fakeReply struct {
 func (f *fakeRunner) Run(name string, args ...string) (string, error) {
 	line := strings.Join(append([]string{name}, args...), " ")
 	f.calls = append(f.calls, line)
+	if f.hook != nil {
+		if r, ok := f.hook(line); ok {
+			return r.out, r.err
+		}
+	}
 	for prefix, r := range f.replies {
 		if strings.HasPrefix(line, prefix) {
 			return r.out, r.err
@@ -50,6 +58,11 @@ func testService(t *testing.T, goos string) (*Service, *fakeRunner) {
 	t.Helper()
 	userHome := t.TempDir()
 	r := &fakeRunner{replies: map[string]fakeReply{}}
+	// The fake launchd never unloads anything on its own: do not wait the
+	// real 40 seconds for it.
+	prevPoll, prevWait := unloadPoll, unloadWait
+	unloadPoll, unloadWait = time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { unloadPoll, unloadWait = prevPoll, prevWait })
 	return &Service{
 		Home:     Home{Dir: filepath.Join(userHome, ".elida")},
 		BinPath:  filepath.Join(userHome, ".local", "bin", "elida"),
@@ -467,5 +480,112 @@ func TestUnsupportedOS(t *testing.T) {
 	s, _ := testService(t, "windows")
 	if _, err := s.Install(); err == nil {
 		t.Error("Install on an unsupported system must fail")
+	}
+}
+
+// staleFile puts a service file at the service path that is not the one
+// this ELIDA would write: an older install's, or the developer script's.
+func staleFile(t *testing.T, s *Service) []byte {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(s.UnitPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := []byte("points at a checkout on port 8080\n")
+	if err := os.WriteFile(s.UnitPath(), stale, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return stale
+}
+
+func TestStartAndRestartReplaceAStaleServiceFile(t *testing.T) {
+	for _, goos := range []string{"darwin", "linux"} {
+		for name, act := range map[string]func(*Service) error{"start": (*Service).Start, "restart": (*Service).Restart} {
+			t.Run(goos+"/"+name, func(t *testing.T) {
+				s, _ := testService(t, goos)
+				stale := staleFile(t, s)
+				if err := act(s); err != nil {
+					t.Fatal(err)
+				}
+				want, _ := s.Render()
+				if got, _ := os.ReadFile(s.UnitPath()); !bytes.Equal(got, want) {
+					t.Errorf("the stale service file is still in place: %q", got)
+				}
+				if got, _ := os.ReadFile(s.UnitPath() + ".bak"); !bytes.Equal(got, stale) {
+					t.Errorf("the stale file was not kept as .bak: %q", got)
+				}
+			})
+		}
+	}
+}
+
+// On Linux, enabling an already-running unit does not restart it, so a
+// changed unit file would keep the old process.
+func TestInstallRestartsARunningLinuxServiceWhenTheFileChanged(t *testing.T) {
+	s, r := testService(t, "linux")
+	staleFile(t, s)
+	if _, err := s.Install(); err != nil {
+		t.Fatal(err)
+	}
+	reload, restart := r.indexOf("systemctl --user daemon-reload"), r.indexOf("systemctl --user restart elida.service")
+	if reload < 0 || restart < 0 || reload > restart {
+		t.Errorf("want daemon-reload then restart; calls: %q", r.calls)
+	}
+}
+
+// launchdDraining makes the fake launchd keep the service loaded for n
+// `print` calls after a bootout, as it does while ELIDA drains requests.
+func launchdDraining(r *fakeRunner, n int) {
+	loaded, left := true, -1
+	r.hook = func(line string) (fakeReply, bool) {
+		switch {
+		case strings.HasPrefix(line, "launchctl bootout"):
+			left = n
+			return fakeReply{out: "Operation now in progress", err: errors.New("exit status 36")}, true
+		case strings.HasPrefix(line, "launchctl print"):
+			if left > 0 {
+				left--
+			} else if left == 0 {
+				loaded = false
+			}
+			if !loaded {
+				return fakeReply{err: errors.New("exit status 113")}, true
+			}
+			return fakeReply{out: "state = running"}, true
+		case strings.HasPrefix(line, "launchctl bootstrap"):
+			if loaded {
+				return fakeReply{out: "Bootstrap failed: 5: Input/output error", err: errors.New("exit status 5")}, true
+			}
+			loaded, left = true, -1
+		}
+		return fakeReply{}, false
+	}
+}
+
+// patientUnload gives the fake launchd time to finish draining. Call it
+// after testService, which sets a wait too short for that.
+func patientUnload() { unloadPoll, unloadWait = time.Millisecond, 5*time.Second }
+
+func TestInstallWaitsForTheOldInstanceToFinish(t *testing.T) {
+	s, r := testService(t, "darwin")
+	patientUnload()
+	staleFile(t, s)
+	launchdDraining(r, 20) // far more than bootstrap's own few retries
+	if _, err := s.Install(); err != nil {
+		t.Fatalf("Install failed while the old instance was still shutting down: %v", err)
+	}
+}
+
+func TestStopWaitsForTheServiceToUnload(t *testing.T) {
+	s, r := testService(t, "darwin")
+	patientUnload()
+	if _, err := s.Install(); err != nil {
+		t.Fatal(err)
+	}
+	launchdDraining(r, 20)
+	if err := s.Stop(); err != nil {
+		t.Fatalf("Stop reported a failure while ELIDA was shutting down: %v", err)
+	}
+	if _, isLoaded := s.loaded(); isLoaded {
+		t.Error("Stop returned before the service was unloaded")
 	}
 }

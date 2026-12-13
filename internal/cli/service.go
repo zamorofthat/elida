@@ -139,7 +139,7 @@ func (s *Service) Render() ([]byte, error) {
 		"ConfigPath": s.Home.ConfigPath(),
 		"HomeDir":    s.Home.Dir,
 		"LogPath":    s.Home.LogPath(),
-		"StderrPath": filepath.Join(s.Home.LogDir(), "elida.stderr.log"),
+		"StderrPath": s.Home.StderrLogPath(),
 	})
 	return buf.Bytes(), err
 }
@@ -162,6 +162,13 @@ func systemdExecArg(s string) string {
 
 // systemdEnvArg quotes one Environment= assignment, where "$" is literal.
 func systemdEnvArg(s string) string { return systemdQuote(systemdSpecifiers(s)) }
+
+// How long to wait for launchd to finish unloading the service. ELIDA takes
+// up to 30 seconds to drain requests in flight when it is asked to stop.
+var (
+	unloadPoll = 250 * time.Millisecond
+	unloadWait = 40 * time.Second
+)
 
 func (s *Service) domain() string { return "gui/" + strconv.Itoa(s.UID) }
 func (s *Service) target() string { return s.domain() + "/" + launchdLabel }
@@ -227,7 +234,10 @@ func (s *Service) Install() (backupPath string, err error) {
 			if !changed {
 				return backupPath, nil
 			}
+			// The old instance may take a while to drain its requests;
+			// launchd refuses to load the new file until it is gone.
 			_, _ = s.Run.Run("launchctl", "bootout", s.target())
+			s.waitUnloaded()
 		}
 		return backupPath, s.bootstrap()
 	}
@@ -237,7 +247,40 @@ func (s *Service) Install() (backupPath string, err error) {
 	if out, err := s.systemctl("enable", "--now", systemdUnit); err != nil {
 		return backupPath, fmt.Errorf("enabling the service: %w: %s", err, strings.TrimSpace(out))
 	}
+	if backupPath != "" {
+		// Enabling a unit that is already running leaves the old process
+		// in place, so a replaced file needs an explicit restart.
+		if out, err := s.systemctl("restart", systemdUnit); err != nil {
+			return backupPath, fmt.Errorf("restarting the service: %w: %s", err, strings.TrimSpace(out))
+		}
+	}
 	return backupPath, nil
+}
+
+// waitUnloaded waits for launchd to finish unloading the service and
+// reports whether it did.
+func (s *Service) waitUnloaded() bool {
+	for deadline := time.Now().Add(unloadWait); ; {
+		if _, isLoaded := s.loaded(); !isLoaded {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(unloadPoll)
+	}
+}
+
+// stale reports whether the service file is not the one this ELIDA writes:
+// left by the developer script or an older install, or pointing at a binary
+// or home folder that has since moved.
+func (s *Service) stale() bool {
+	want, err := s.Render()
+	if err != nil {
+		return false
+	}
+	have, err := os.ReadFile(s.UnitPath())
+	return err == nil && !bytes.Equal(have, want)
 }
 
 func (s *Service) fileExists() bool {
@@ -270,7 +313,7 @@ func (s *Service) Start() error {
 	if err := s.supported(); err != nil {
 		return err
 	}
-	if !s.fileExists() {
+	if !s.fileExists() || s.stale() {
 		_, err := s.Install()
 		return err
 	}
@@ -297,10 +340,9 @@ func (s *Service) Stop() error {
 	if s.GOOS == "darwin" {
 		// A KeepAlive agent restarts when killed, so stopping means
 		// unloading it; the file stays, and login loads it again.
-		if out, err := s.Run.Run("launchctl", "bootout", s.target()); err != nil {
-			if _, isLoaded := s.loaded(); isLoaded {
-				return fmt.Errorf("stopping the service: %w: %s", err, strings.TrimSpace(out))
-			}
+		// bootout can return "in progress" while ELIDA drains its requests.
+		if out, err := s.Run.Run("launchctl", "bootout", s.target()); err != nil && !s.waitUnloaded() {
+			return fmt.Errorf("stopping the service: %w: %s", err, strings.TrimSpace(out))
 		}
 		return nil
 	}
@@ -315,7 +357,8 @@ func (s *Service) Restart() error {
 	if err := s.supported(); err != nil {
 		return err
 	}
-	if !s.fileExists() {
+	if !s.fileExists() || s.stale() {
+		// Installing over a stale file reloads the service, which restarts it.
 		return s.Start()
 	}
 	if s.GOOS == "darwin" {

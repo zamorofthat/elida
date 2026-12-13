@@ -42,9 +42,12 @@ stop_manual() {
 
 cleanup() {
   stop_manual
-  if [ -x "$elida" ]; then
-    "$elida" service uninstall >/dev/null 2>&1 || true
-  fi
+  # Any copy this test installed removes the one per-user service.
+  for e in "$elida" "$work"/*/.local/bin/elida; do
+    if [ -x "$e" ]; then
+      "$e" service uninstall >/dev/null 2>&1 || true
+    fi
+  done
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -163,5 +166,36 @@ stop_manual
 if grep -q 'added by the ELIDA installer' "$HOME/.zshrc"; then fail "the PATH line is still in .zshrc"; fi
 [ -f "$ELIDA_HOME/config.yaml" ] || fail "uninstall removed the home folder without --purge"
 pass "uninstall removes everything but the home folder"
+
+# 8. bash on macOS reads only the first of .bash_profile, .bash_login and
+# .profile. Creating .bash_profile would silently switch off a .profile the
+# user already has, so the PATH line goes into the file bash already reads.
+if [ "$os" = darwin ]; then
+  bash_home="$work/bash-home"
+  mkdir -p "$bash_home"
+  echo 'export MY_SETTING=1' > "$bash_home/.profile"
+  export ELIDA_INSTALL_BASE_URL="file://$work/rel2" ELIDA_INSTALL_VERSION=0.0.2-ci
+  HOME="$bash_home" ELIDA_HOME="$bash_home/.elida" ELIDA_INSTALL_BIN_DIR="$bash_home/.local/bin" SHELL=/bin/bash \
+    run_install >/dev/null || fail "install.sh exited $? for a bash user"
+  HOME="$bash_home" ELIDA_HOME="$bash_home/.elida" "$bash_home/.local/bin/elida" uninstall >/dev/null ||
+    fail "elida uninstall exited $? for a bash user"
+  [ ! -e "$bash_home/.bash_profile" ] || fail "the installer created .bash_profile, which hides the user's .profile"
+  grep -q 'MY_SETTING' "$bash_home/.profile" || fail "the user's .profile lost its own line"
+  if grep -q 'added by the ELIDA installer' "$bash_home/.profile"; then fail "uninstall left the PATH line in .profile"; fi
+  pass "a bash user's .profile keeps working"
+fi
+
+# 9. Run as root (curl ... | sudo sh), everything would belong to root and
+# the user's own elida could not read its config. The installer refuses.
+mkdir -p "$work/fakebin" "$work/root-home"
+printf '#!/bin/sh\necho 0\n' > "$work/fakebin/id"
+chmod +x "$work/fakebin/id"
+if out=$(PATH="$work/fakebin:$PATH" HOME="$work/root-home" ELIDA_HOME="$work/root-home/.elida" \
+  ELIDA_INSTALL_BIN_DIR="$work/root-home/.local/bin" run_install 2>&1); then
+  fail "the installer ran as root"
+fi
+echo "$out" | grep -q 'sudo' || fail "the refusal does not mention sudo: $out"
+[ -z "$(ls -A "$work/root-home")" ] || fail "a refused root install left files behind: $(ls -A "$work/root-home")"
+pass "running as root is refused"
 
 echo "all installer checks passed"

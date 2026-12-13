@@ -372,7 +372,7 @@ func shellStartupFiles() []string {
 		return nil
 	}
 	var files []string
-	for _, name := range []string{".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".profile"} {
+	for _, name := range []string{".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".bash_login", ".profile"} {
 		files = append(files, filepath.Join(userHome, name))
 	}
 	return files

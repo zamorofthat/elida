@@ -29,6 +29,7 @@ type InitOptions struct {
 	ProxyPort, ControlPort int                 // 0 means the default
 	PortFree               func(port int) bool // nil means try to listen on 127.0.0.1
 	Method, Version        string              // recorded in install.json; empty Method means detect
+	BinPath                string              // the elida binary, recorded in install.json
 }
 
 // InitResult reports what Init found or made.
@@ -60,8 +61,9 @@ func Init(h Home, opts InitOptions) (InitResult, error) {
 		return InitResult{}, fmt.Errorf("checking %s: %w", h.ConfigPath(), err)
 	}
 
-	if created || opts.Method != "" {
-		info := InstallInfo{Method: opts.Method, Version: opts.Version}
+	_, infoErr := os.Stat(h.InstallInfoPath())
+	if created || opts.Method != "" || errors.Is(infoErr, os.ErrNotExist) {
+		info := InstallInfo{Method: opts.Method, Version: opts.Version, Bin: opts.BinPath}
 		if info.Method == "" {
 			info.Method = detectMethod()
 		}
@@ -237,7 +239,8 @@ func runInit(args []string, version string, stdout, stderr io.Writer) int {
 		outf(stderr, "elida init: %v\n", err)
 		return 1
 	}
-	res, err := Init(h, InitOptions{Method: *method, Version: *label})
+	bin, _ := stableBinPath() // an unknown path is recorded as none
+	res, err := Init(h, InitOptions{Method: *method, Version: *label, BinPath: bin})
 	if err != nil {
 		outf(stderr, "elida init: %v\n", err)
 		return 1

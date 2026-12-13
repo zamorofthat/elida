@@ -219,3 +219,24 @@ func downClient() *http.Client {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A service that dies at startup (a config that does not load) writes its
+// reason to elida.stderr.log, before the main log exists.
+func TestLogsShowsWhyTheServiceFailedToStart(t *testing.T) {
+	clearElidaEnv(t)
+	h := Home{Dir: t.TempDir()}
+	t.Setenv("ELIDA_HOME", h.Dir)
+	if err := os.MkdirAll(h.LogDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.StderrLogPath(), []byte("failed to load config: yaml: line 3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := runLogs(nil, "1.0.0", &out, &errOut); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "failed to load config: yaml: line 3") {
+		t.Errorf("elida logs did not show the startup error: %q", out.String())
+	}
+}

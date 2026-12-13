@@ -40,6 +40,11 @@ func (h Home) LogDir() string          { return filepath.Join(h.Dir, "logs") }
 func (h Home) LogPath() string         { return filepath.Join(h.LogDir(), "elida.log") }
 func (h Home) InstallInfoPath() string { return filepath.Join(h.Dir, "install.json") }
 
+// StderrLogPath is where the background service's own stderr goes: what
+// ELIDA prints before its log file is open, such as a config that fails to
+// load.
+func (h Home) StderrLogPath() string { return filepath.Join(h.LogDir(), "elida.stderr.log") }
+
 // Install methods recorded in install.json. They decide what `elida update`
 // and `elida uninstall` may touch.
 const (
@@ -53,6 +58,10 @@ const (
 type InstallInfo struct {
 	Method  string `json:"method"`
 	Version string `json:"version"`
+	// Bin is the elida binary this record is about. update and uninstall
+	// replace or remove that file only, never whichever binary happens to
+	// be running them.
+	Bin string `json:"bin,omitempty"`
 }
 
 // ReadInstallInfo reads install.json. A missing file is not an error: the

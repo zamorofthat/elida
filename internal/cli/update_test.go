@@ -94,11 +94,11 @@ func updateFixture(t *testing.T) (UpdateOptions, *fakeRunner) {
 	t.Helper()
 	clearElidaEnv(t)
 	h := Home{Dir: filepath.Join(t.TempDir(), ".elida")}
-	if _, err := Init(h, InitOptions{PortFree: allFree, Method: MethodScript, Version: "1.2.3"}); err != nil {
-		t.Fatal(err)
-	}
 	svc, r := testService(t, "linux")
 	svc.Home = h
+	if _, err := Init(h, InitOptions{PortFree: allFree, Method: MethodScript, Version: "1.2.3", BinPath: svc.BinPath}); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Dir(svc.BinPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +270,7 @@ func TestUpdateBrewAndPackage(t *testing.T) {
 		MethodManual:  "install.sh",
 	} {
 		o, r := updateFixture(t)
-		if err := WriteInstallInfo(o.Home, InstallInfo{Method: method, Version: "1.2.3"}); err != nil {
+		if err := WriteInstallInfo(o.Home, InstallInfo{Method: method, Version: "1.2.3", Bin: o.BinPath}); err != nil {
 			t.Fatal(err)
 		}
 		srv := serveRelease(t, map[string][]byte{})
@@ -321,14 +321,14 @@ const pathLine = `export PATH="$HOME/.local/bin:$PATH" # added by the ELIDA inst
 func uninstallFixture(t *testing.T, method string) (UninstallOptions, string) {
 	t.Helper()
 	o, _ := updateFixture(t)
-	if err := WriteInstallInfo(o.Home, InstallInfo{Method: method, Version: "1.2.3"}); err != nil {
+	if err := WriteInstallInfo(o.Home, InstallInfo{Method: method, Version: "1.2.3", Bin: o.BinPath}); err != nil {
 		t.Fatal(err)
 	}
 	rc := filepath.Join(t.TempDir(), ".zshrc")
 	if err := os.WriteFile(rc, []byte("alias ll='ls -l'\n"+pathLine+"\nexport EDITOR=vim\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return UninstallOptions{Home: o.Home, Service: o.Service, BinPath: o.BinPath, ShellFiles: []string{rc, filepath.Join(t.TempDir(), "absent")}}, rc
+	return UninstallOptions{Home: o.Home, Service: o.Service, BinPath: o.BinPath, UserHome: o.Service.UserHome, ShellFiles: []string{rc, filepath.Join(t.TempDir(), "absent")}}, rc
 }
 
 func contains(list []string, sub string) bool {
@@ -401,5 +401,148 @@ func TestUninstallBrewLeavesBinary(t *testing.T) {
 	}
 	if _, err := os.Stat(o.Service.UnitPath()); err == nil {
 		t.Error("the service file was left behind")
+	}
+}
+
+// A second elida binary (a checkout's build, Homebrew's copy) must never be
+// replaced or deleted on the strength of a script install's install.json.
+func TestUpdateRefusesBinaryTheInstallerDidNotPlace(t *testing.T) {
+	o, _ := updateFixture(t)
+	other := filepath.Join(t.TempDir(), "elida")
+	if err := os.WriteFile(other, []byte("a checkout's build"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installed := o.BinPath
+	o.BinPath = other
+	srv := serveRelease(t, map[string][]byte{})
+	o.BaseURL = srv.URL
+	res, err := Update(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Updated || !strings.Contains(res.Instruction, installed) {
+		t.Errorf("Update = %+v; want no update and an instruction naming %s", res, installed)
+	}
+	if got, _ := os.ReadFile(other); string(got) != "a checkout's build" {
+		t.Errorf("the other binary was replaced: %q", got)
+	}
+	if got, _ := os.ReadFile(installed); string(got) != "old binary" {
+		t.Errorf("the installed binary changed: %q", got)
+	}
+}
+
+func TestUninstallRemovesOnlyTheInstalledBinary(t *testing.T) {
+	o, _ := uninstallFixture(t, MethodScript)
+	installed := o.BinPath
+	other := filepath.Join(t.TempDir(), "elida")
+	if err := os.WriteFile(other, []byte("a checkout's build"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	o.BinPath = other
+	removed, kept, err := Uninstall(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(other); statErr != nil {
+		t.Errorf("the running binary, which the installer did not place, was removed: %v", statErr)
+	}
+	if _, statErr := os.Stat(installed); statErr == nil {
+		t.Error("the installed binary is still there")
+	}
+	if !contains(removed, installed) || !contains(kept, other) {
+		t.Errorf("removed %q, kept %q; want %s removed and %s kept", removed, kept, installed, other)
+	}
+}
+
+// After an uninstall the record of how ELIDA was installed must go too, or
+// the next install (say, Homebrew's) is treated as a script install.
+func TestUninstallForgetsTheInstallMethod(t *testing.T) {
+	o, _ := uninstallFixture(t, MethodScript)
+	if _, _, err := Uninstall(o); err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(o.Home.InstallInfoPath()); statErr == nil {
+		t.Error("install.json survived the uninstall")
+	}
+	if _, statErr := os.Stat(o.Home.ConfigPath()); statErr != nil {
+		t.Errorf("the config was removed without --purge: %v", statErr)
+	}
+}
+
+// The refusal is decided by a pure function, tested here on paths alone, so
+// that no test ever runs a purge against a folder that matters.
+func TestPurgeRefusal(t *testing.T) {
+	const userHome, bin = "/Users/u", "/Users/u/.local/bin/elida"
+	for _, tc := range []struct {
+		dir    string
+		refuse bool
+	}{
+		{"/", true},
+		{"/Users", true},
+		{"/Users/u", true},
+		{"/Users/u/", true},
+		{"/Users/u/.local", true},     // holds the binary
+		{"/Users/u/.local/bin", true}, // holds the binary
+		{"", true},
+		{"relative/home", true},
+		{"/Users/u/.elida", false},
+		{"/Users/u/work/elida-home", false},
+		{"/opt/elida-home", false},
+	} {
+		err := purgeRefusal(tc.dir, userHome, bin)
+		if tc.refuse && (err == nil || !strings.Contains(err.Error(), "ELIDA_HOME")) {
+			t.Errorf("purgeRefusal(%q) = %v; want a refusal that names ELIDA_HOME", tc.dir, err)
+		}
+		if !tc.refuse && err != nil {
+			t.Errorf("purgeRefusal(%q) = %v; want it allowed", tc.dir, err)
+		}
+	}
+}
+
+// Uninstall must consult the refusal before it removes anything. The home
+// here is a throwaway folder standing in for the user's home folder.
+func TestPurgeRefusedBeforeAnythingIsRemoved(t *testing.T) {
+	o, _ := uninstallFixture(t, MethodScript)
+	precious := filepath.Join(o.UserHome, "thesis.txt")
+	if err := os.WriteFile(precious, []byte("years of work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o.Home = Home{Dir: o.UserHome}
+	o.Purge = true
+	removed, _, err := Uninstall(o)
+	if err == nil || !strings.Contains(err.Error(), "ELIDA_HOME") {
+		t.Fatalf("err = %v; want a refusal that names ELIDA_HOME", err)
+	}
+	if len(removed) != 0 {
+		t.Errorf("removed %q before refusing; want nothing touched", removed)
+	}
+	for _, kept := range []string{precious, o.BinPath, o.Service.UnitPath()} {
+		if _, statErr := os.Stat(kept); statErr != nil {
+			t.Errorf("%s is gone after a refused purge: %v", kept, statErr)
+		}
+	}
+}
+
+func TestPurgeLeavesFilesElidaDidNotCreate(t *testing.T) {
+	o, _ := uninstallFixture(t, MethodScript)
+	mine := filepath.Join(o.Home.Dir, "notes.txt")
+	if err := os.WriteFile(mine, []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o.Purge = true
+	_, kept, err := Uninstall(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(mine); statErr != nil {
+		t.Errorf("--purge deleted a file ELIDA did not create: %v", statErr)
+	}
+	for _, gone := range []string{o.Home.ConfigPath(), o.Home.InstallInfoPath(), o.Home.DataDir(), o.Home.LogDir()} {
+		if _, statErr := os.Stat(gone); statErr == nil {
+			t.Errorf("--purge left %s", gone)
+		}
+	}
+	if !contains(kept, o.Home.Dir) {
+		t.Errorf("kept list %q does not say the folder was left", kept)
 	}
 }

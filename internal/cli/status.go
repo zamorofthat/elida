@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -162,7 +163,13 @@ func runLogs(args []string, _ string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	path := h.LogPath()
+	startup := startupErrors(h)
 	if _, statErr := os.Stat(path); statErr != nil {
+		if len(startup) > 0 {
+			// ELIDA never got as far as opening its log: show why.
+			outf(stdout, "ELIDA stopped while starting. It said (%s):\n%s", h.StderrLogPath(), startup)
+			return 0
+		}
 		outf(stderr, "elida logs: no log at %s yet.\n  The background service writes it; start it with: elida start\n", path)
 		return 1
 	}
@@ -173,6 +180,9 @@ func runLogs(args []string, _ string, stdout, stderr io.Writer) int {
 	if err != nil {
 		outf(stderr, "elida logs: %v\n", err)
 		return 1
+	}
+	if len(startup) > 0 && !*follow {
+		outf(stdout, "\nPrinted outside the log, at startup or in a crash (%s):\n%s", h.StderrLogPath(), startup)
 	}
 	for *follow {
 		time.Sleep(500 * time.Millisecond)
@@ -189,6 +199,27 @@ func runLogs(args []string, _ string, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+// startupErrors returns the end of the background service's stderr file:
+// what ELIDA printed before its log was open, such as a config that fails to
+// load, or a crash. Nothing else shows the user that text.
+func startupErrors(h Home) []byte {
+	const keep = 16 << 10
+	data, err := os.ReadFile(h.StderrLogPath())
+	if err != nil {
+		return nil
+	}
+	if len(data) > keep {
+		data = data[len(data)-keep:]
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			data = data[i+1:]
+		}
+	}
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		data = append(data, '\n')
+	}
+	return data
 }
 
 // copyFrom writes path's contents from offset on and returns the new offset.

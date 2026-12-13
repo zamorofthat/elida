@@ -36,6 +36,12 @@ main() {
   need tar
   need uname
 
+  # As root (curl ... | sudo sh) the command, the config and the background
+  # service would all belong to root, and your own account could not use them.
+  if [ "$(id -u)" = 0 ]; then
+    die "do not run this installer with sudo or as root. ELIDA installs into your own home folder and needs no administrator password: run the same command again without sudo."
+  fi
+
   case "$(uname -s)" in
     Darwin) os=darwin ;;
     Linux) os=linux ;;
@@ -146,7 +152,20 @@ add_to_path() {
   case "${SHELL:-}" in
     */zsh) rc="$HOME/.zshrc" ;;
     */bash)
-      if [ "$(uname -s)" = Darwin ]; then rc="$HOME/.bash_profile"; else rc="$HOME/.bashrc"; fi
+      if [ "$(uname -s)" = Darwin ]; then
+        # A macOS terminal runs bash as a login shell, which reads only the
+        # first of these that exists. Creating .bash_profile would switch
+        # off a .profile the user already has, so use the one in use.
+        rc="$HOME/.profile"
+        for f in .bash_profile .bash_login .profile; do
+          if [ -f "$HOME/$f" ]; then
+            rc="$HOME/$f"
+            break
+          fi
+        done
+      else
+        rc="$HOME/.bashrc"
+      fi
       ;;
     *) rc="$HOME/.profile" ;;
   esac

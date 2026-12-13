@@ -89,6 +89,16 @@ func Update(o UpdateOptions) (UpdateResult, error) {
 	}
 	switch info.Method {
 	case MethodScript:
+		// Only the binary the installer placed is ever replaced: not a
+		// checkout's build or Homebrew's copy that happens to be running.
+		if !samePath(info.Bin, o.BinPath) {
+			if info.Bin == "" {
+				res.Instruction = "run the installer again: curl -fsSL " + installScriptURL + " | sh"
+			} else {
+				res.Instruction = info.Bin + " update    (the installed ELIDA; this is another copy, at " + o.BinPath + ")"
+			}
+			return res, nil
+		}
 	case MethodManual:
 		res.Instruction = "run the installer again: curl -fsSL " + installScriptURL + " | sh"
 		return res, nil
@@ -242,6 +252,7 @@ type UninstallOptions struct {
 	BinPath    string
 	Purge      bool
 	ShellFiles []string
+	UserHome   string // the user's home folder, which --purge must never remove
 }
 
 // Uninstall removes the background service, and for a script install the
@@ -252,6 +263,14 @@ func Uninstall(o UninstallOptions) (removed, kept []string, err error) {
 	info, err := ReadInstallInfo(o.Home)
 	if err != nil {
 		return nil, nil, err
+	}
+	if o.Purge {
+		// Before anything is removed, so a refusal leaves the install whole.
+		for _, bin := range []string{o.BinPath, info.Bin} {
+			if err := purgeRefusal(o.Home.Dir, o.UserHome, bin); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 	if o.Service != nil {
 		existed := o.Service.fileExists()
@@ -265,10 +284,16 @@ func Uninstall(o UninstallOptions) (removed, kept []string, err error) {
 
 	switch info.Method {
 	case MethodScript:
-		if err := os.Remove(o.BinPath); err == nil {
-			removed = append(removed, o.BinPath)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return removed, kept, fmt.Errorf("removing %s: %w", o.BinPath, err)
+		// Remove the binary the installer placed, and only that one.
+		if info.Bin != "" {
+			if err := os.Remove(info.Bin); err == nil {
+				removed = append(removed, info.Bin)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return removed, kept, fmt.Errorf("removing %s: %w", info.Bin, err)
+			}
+		}
+		if !samePath(info.Bin, o.BinPath) {
+			kept = append(kept, o.BinPath+" (not the copy the installer placed; delete it yourself if you want it gone)")
 		}
 		for _, file := range o.ShellFiles {
 			changed, err := removeMarkedLines(file)
@@ -288,14 +313,69 @@ func Uninstall(o UninstallOptions) (removed, kept []string, err error) {
 	}
 
 	if o.Purge {
-		if err := os.RemoveAll(o.Home.Dir); err != nil {
-			return removed, kept, fmt.Errorf("removing %s: %w", o.Home.Dir, err)
+		left, err := purgeHome(o.Home)
+		if err != nil {
+			return removed, kept, err
 		}
-		removed = append(removed, o.Home.Dir+" (config and history)")
-	} else if _, statErr := os.Stat(o.Home.Dir); statErr == nil {
+		if left {
+			removed = append(removed, "ELIDA's config and history in "+o.Home.Dir)
+			kept = append(kept, o.Home.Dir+" (it holds files ELIDA did not create)")
+		} else {
+			removed = append(removed, o.Home.Dir+" (config and history)")
+		}
+		return removed, kept, nil
+	}
+	if info.Method == MethodScript {
+		// The record of this install goes with the binary, so a later
+		// install by another route is not mistaken for this one.
+		if err := os.Remove(o.Home.InstallInfoPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, kept, fmt.Errorf("removing %s: %w", o.Home.InstallInfoPath(), err)
+		}
+	}
+	if _, statErr := os.Stat(o.Home.Dir); statErr == nil {
 		kept = append(kept, o.Home.Dir+" (config and history; remove with: elida uninstall --purge)")
 	}
 	return removed, kept, nil
+}
+
+// purgeHome deletes what ELIDA keeps in its home folder, by name, and then
+// the folder itself if that left it empty. It never deletes the folder
+// recursively: a file ELIDA did not create stays, and left reports that.
+func purgeHome(h Home) (left bool, err error) {
+	for _, file := range []string{h.ConfigPath(), h.InstallInfoPath()} {
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("removing %s: %w", file, err)
+		}
+	}
+	for _, dir := range []string{h.DataDir(), h.LogDir()} {
+		if err := os.RemoveAll(dir); err != nil {
+			return false, fmt.Errorf("removing %s: %w", dir, err)
+		}
+	}
+	if err := os.Remove(h.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true, nil // not empty: something that is not ELIDA's is in it
+	}
+	return false, nil
+}
+
+// samePath reports whether two paths name the same file. An empty path
+// names nothing.
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
+}
+
+// within reports whether path is dir or lies inside it.
+func within(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // removeMarkedLines deletes the installer's line from a shell startup file.
@@ -392,7 +472,12 @@ func runUninstall(args []string, _ string, stdout, stderr io.Writer) int {
 		outf(stderr, "elida uninstall: %v\n", err)
 		return 1
 	}
-	removed, kept, err := Uninstall(UninstallOptions{Home: h, Service: svc, BinPath: bin, Purge: *purge, ShellFiles: shellStartupFiles()})
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		outf(stderr, "elida uninstall: %v\n", err)
+		return 1
+	}
+	removed, kept, err := Uninstall(UninstallOptions{Home: h, Service: svc, BinPath: bin, Purge: *purge, ShellFiles: shellStartupFiles(), UserHome: userHome})
 	if len(removed) > 0 {
 		outln(stdout, "Removed:")
 		for _, r := range removed {
@@ -410,4 +495,30 @@ func runUninstall(args []string, _ string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// purgeRefusal says why `uninstall --purge` must not empty dir, or nil.
+//
+// ELIDA_HOME is easily set to the folder .elida should go in rather than to
+// the ELIDA folder itself. A home that is the root folder, the user's home
+// folder or any folder above it, or a folder holding the elida binary, is
+// never ELIDA's alone.
+func purgeRefusal(dir, userHome, bin string) error {
+	refuse := func(why string) error {
+		return fmt.Errorf("refusing to purge %q: ELIDA_HOME %s, so it holds more than ELIDA.\n"+
+			"  Delete ELIDA's files there yourself: config.yaml, install.json, data, logs", dir, why)
+	}
+	if !filepath.IsAbs(dir) {
+		return refuse("is not a full path")
+	}
+	dir = filepath.Clean(dir)
+	switch {
+	case dir == filepath.Dir(dir):
+		return refuse("is the root folder")
+	case userHome != "" && within(filepath.Clean(userHome), dir):
+		return refuse("is your home folder or a folder above it")
+	case bin != "" && within(filepath.Clean(bin), dir):
+		return refuse("holds the elida command")
+	}
+	return nil
 }

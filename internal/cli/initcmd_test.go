@@ -148,3 +148,36 @@ func TestInitCommandPrintsAddressesAndNextStep(t *testing.T) {
 		}
 	}
 }
+
+func TestInitRecordsTheBinaryItWasRunFrom(t *testing.T) {
+	clearElidaEnv(t)
+	h := Home{Dir: filepath.Join(t.TempDir(), ".elida")}
+	if _, err := Init(h, InitOptions{PortFree: allFree, Method: MethodScript, Version: "1.2.3", BinPath: "/home/u/.local/bin/elida"}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := ReadInstallInfo(h)
+	if err != nil || info.Bin != "/home/u/.local/bin/elida" {
+		t.Fatalf("install.json = %+v, %v; want the binary path recorded", info, err)
+	}
+}
+
+// A kept config with no install.json (ELIDA was uninstalled, then installed
+// another way) gets a fresh record instead of none.
+func TestInitRewritesAMissingInstallRecord(t *testing.T) {
+	clearElidaEnv(t)
+	h := Home{Dir: filepath.Join(t.TempDir(), ".elida")}
+	if _, err := Init(h, InitOptions{PortFree: allFree, Method: MethodScript, BinPath: "/a/elida"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(h.InstallInfoPath()); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Init(h, InitOptions{PortFree: allFree, BinPath: "/b/elida"})
+	if err != nil || res.Created {
+		t.Fatalf("Init = %+v, %v; want the existing config kept", res, err)
+	}
+	info, err := ReadInstallInfo(h)
+	if err != nil || info.Bin != "/b/elida" || info.Method == MethodScript {
+		t.Fatalf("install.json = %+v, %v; want a new record for /b/elida that is not a script install", info, err)
+	}
+}
