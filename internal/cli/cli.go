@@ -1,0 +1,62 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"strings"
+)
+
+// command is one lifecycle subcommand.
+type command struct {
+	name, summary string
+	run           func(args []string, version string, stdout, stderr io.Writer) int
+}
+
+// commands lists every subcommand, in the order help prints them.
+func commands() []command {
+	return []command{
+		{"init", "Create the ELIDA home folder and its config", runInit},
+	}
+}
+
+// Main handles the lifecycle subcommands of an installed ELIDA.
+//
+// handled is false when there are no arguments, when the first argument is a
+// flag, or when it is "export-sessions": the caller then runs the server path
+// exactly as before these commands existed. Any other word is handled here;
+// an unknown one prints the command list and exits 2, so a typo never starts
+// a server by accident.
+func Main(args []string, version string, stdout, stderr io.Writer) (handled bool, exit int) {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") || args[0] == "export-sessions" {
+		return false, 0
+	}
+	switch args[0] {
+	case "help":
+		printHelp(stdout)
+		return true, 0
+	case "version":
+		fmt.Fprintf(stdout, "elida %s\n", version)
+		return true, 0
+	}
+	for _, c := range commands() {
+		if c.name == args[0] {
+			return true, c.run(args[1:], version, stdout, stderr)
+		}
+	}
+	fmt.Fprintf(stderr, "elida: unknown command %q\n\n", args[0])
+	printHelp(stderr)
+	return true, 2
+}
+
+func printHelp(w io.Writer) {
+	fmt.Fprintln(w, "Usage: elida <command>")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Commands:")
+	for _, c := range commands() {
+		fmt.Fprintf(w, "  %-18s %s\n", c.name, c.summary)
+	}
+	fmt.Fprintf(w, "  %-18s %s\n", "version", "Print the version")
+	fmt.Fprintf(w, "  %-18s %s\n", "help", "Show this list")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Run the server directly:  elida -config <file>")
+}

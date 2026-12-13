@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"elida/internal/cli"
 	"elida/internal/config"
 	"elida/internal/control"
 	"elida/internal/correlation"
@@ -102,6 +103,14 @@ type app struct {
 }
 
 func main() {
+	// The lifecycle commands of an installed ELIDA (init, start, status,
+	// ...) live in internal/cli. Main declines anything that is not one of
+	// them, so no arguments, flags and export-sessions reach the code below
+	// exactly as they always have.
+	if handled, code := cli.Main(os.Args[1:], Version, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
+
 	// Subcommands live before the top-level flag set: `elida export-sessions
 	// ...` dispatches to its own flag.FlagSet and exits, rather than going
 	// through the server startup path below.
