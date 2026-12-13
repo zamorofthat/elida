@@ -16,6 +16,10 @@ type command struct {
 func commands() []command {
 	return []command{
 		{"init", "Create the ELIDA home folder and its config", runInit},
+		{"start", "Start ELIDA in the background (and at every login)", runStart},
+		{"stop", "Stop the background ELIDA", runStop},
+		{"restart", "Restart the background ELIDA", runRestart},
+		{"service", "service install | uninstall: add or remove the background service", runService},
 	}
 }
 

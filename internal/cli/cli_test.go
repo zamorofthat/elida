@@ -8,7 +8,7 @@ import (
 
 // wantCommands is every subcommand help must list. Each task that adds a
 // command adds it here.
-var wantCommands = []string{"init"}
+var wantCommands = []string{"init", "start", "stop", "restart", "service"}
 
 func TestMainFallsThrough(t *testing.T) {
 	for _, args := range [][]string{
