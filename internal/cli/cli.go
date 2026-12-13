@@ -6,6 +6,13 @@ import (
 	"strings"
 )
 
+// CapabilityMarker is a string scripts/install.sh looks for inside a
+// downloaded binary before installing it. A release from before these
+// commands existed treats every word as a server start, so the installer
+// cannot safely run it to ask; it greps for this instead. Change it only
+// together with the installer.
+const CapabilityMarker = "elida-cli-capability:lifecycle-v1"
+
 // command is one lifecycle subcommand.
 type command struct {
 	name, summary string
@@ -46,6 +53,9 @@ func Main(args []string, version string, stdout, stderr io.Writer) (handled bool
 		return true, 0
 	case "version":
 		fmt.Fprintf(stdout, "elida %s\n", version)
+		return true, 0
+	case "__capabilities":
+		fmt.Fprintln(stdout, CapabilityMarker)
 		return true, 0
 	}
 	for _, c := range commands() {

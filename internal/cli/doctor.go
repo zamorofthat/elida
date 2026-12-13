@@ -243,13 +243,16 @@ func checkShellFiles(env DoctorEnv) Check {
 			continue
 		}
 		var stale []string
+		active := false // a live export, as opposed to a commented-out one
 		for _, line := range strings.Split(string(data), "\n") {
 			trimmed := strings.TrimSpace(line)
-			if trimmed == "# ELIDA proxy" || (strings.Contains(trimmed, "_BASE_URL=") && strings.Contains(trimmed, "localhost:8080")) {
+			points8080 := strings.Contains(trimmed, "_BASE_URL=") && strings.Contains(trimmed, "localhost:8080")
+			if strings.HasPrefix(trimmed, "# ELIDA proxy") || points8080 {
 				stale = append(stale, "    "+trimmed)
 			}
+			active = active || (points8080 && !strings.HasPrefix(trimmed, "#"))
 		}
-		if len(stale) > 0 {
+		if active {
 			fixes = append(fixes, fmt.Sprintf("delete these lines from %s:\n%s", file, strings.Join(stale, "\n")))
 		}
 	}

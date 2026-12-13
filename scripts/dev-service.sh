@@ -105,7 +105,7 @@ EOF
     systemctl --user enable elida-dev
     systemctl --user start elida-dev
     echo "ELIDA installed as systemd user service"
-    echo "  Status: systemctl --user status elida"
+    echo "  Status: systemctl --user status elida-dev"
     echo "  Logs: journalctl --user -u elida -f"
     echo "  Dashboard: http://localhost:9090"
 }

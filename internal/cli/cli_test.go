@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 )
@@ -62,5 +63,21 @@ func TestMainHelpAndVersion(t *testing.T) {
 	handled, code = Main([]string{"version"}, "1.2.3", &out, &errOut)
 	if !handled || code != 0 || out.String() != "elida 1.2.3\n" {
 		t.Fatalf("version: handled=%v code=%d out=%q", handled, code, out.String())
+	}
+}
+
+// The install script greps a downloaded binary for this exact string, so the
+// two must change together.
+func TestCapabilityMarkerMatchesInstaller(t *testing.T) {
+	script, err := os.ReadFile("../../scripts/install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(script), CapabilityMarker) {
+		t.Errorf("scripts/install.sh does not look for %q", CapabilityMarker)
+	}
+	var out, errOut bytes.Buffer
+	if handled, code := Main([]string{"__capabilities"}, "1", &out, &errOut); !handled || code != 0 || strings.TrimSpace(out.String()) != CapabilityMarker {
+		t.Errorf("__capabilities printed %q", out.String())
 	}
 }

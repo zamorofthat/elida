@@ -223,7 +223,8 @@ func TestDoctorBackendUnreachable(t *testing.T) {
 func TestDoctorOldShellExport(t *testing.T) {
 	env, _ := healthyEnv(t)
 	rc := filepath.Join(t.TempDir(), ".zshrc")
-	content := "alias ll='ls -l'\n\n# ELIDA proxy\nexport ANTHROPIC_BASE_URL=http://localhost:8080\nexport OPENAI_BASE_URL=http://localhost:8080\n"
+	// Exactly what the old developer script appended.
+	content := "alias ll='ls -l'\n\n# ELIDA proxy - Route AI tools through ELIDA\nexport ANTHROPIC_BASE_URL=http://localhost:8080\n# export OPENAI_BASE_URL=http://localhost:8080\n"
 	if err := os.WriteFile(rc, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -235,6 +236,19 @@ func TestDoctorOldShellExport(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(rc); string(got) != content {
 		t.Error("doctor edited the shell startup file; it must only report")
+	}
+}
+
+// A commented-out export does nothing, so it is not worth a warning.
+func TestDoctorCommentedShellExportIsFine(t *testing.T) {
+	env, _ := healthyEnv(t)
+	rc := filepath.Join(t.TempDir(), ".zshrc")
+	if err := os.WriteFile(rc, []byte("# export ANTHROPIC_BASE_URL=http://localhost:8080\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.ShellFiles = []string{rc}
+	if c := findCheck(t, RunDoctor(env), "shell startup files"); !c.OK {
+		t.Errorf("check failed on a commented-out line: %+v", c)
 	}
 }
 

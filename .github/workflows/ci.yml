@@ -553,6 +553,32 @@ jobs:
       - name: Check the release would carry every archive
         run: scripts/check-release-dist.sh dist
 
+  # scripts/install.sh end to end, against a release packed from this
+  # checkout: fresh install, upgrade, refused downloads, uninstall. Runners
+  # may have no per-user service manager; the test then starts ELIDA by hand
+  # and says so, which also covers that path of the installer.
+  install-script:
+    name: Install Script (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Lint the scripts
+        if: runner.os == 'Linux'
+        run: shellcheck -s sh scripts/install.sh scripts/test-install.sh scripts/check-release-dist.sh
+
+      - name: Install, upgrade and uninstall
+        run: sh scripts/test-install.sh
+
   build:
     name: Build
     runs-on: ubuntu-latest

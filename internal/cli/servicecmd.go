@@ -79,8 +79,10 @@ func runService(args []string, _ string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	reportBackup(stdout, svc, backup)
-	fmt.Fprintf(stdout, "ELIDA now runs in the background and starts when you log in.\nCheck it with: elida status\n")
-	return 0
+	fmt.Fprintln(stdout, "ELIDA now runs in the background and starts when you log in.")
+	// Installing the service also starts it; wait so that "installed" means
+	// it is answering, and the next command the user runs sees it up.
+	return reportStarted(h, stdout)
 }
 
 func runStart(_ []string, _ string, stdout, stderr io.Writer) int {
