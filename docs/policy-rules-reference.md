@@ -89,6 +89,17 @@ whose tool loops look like high-rate bursts to anomaly detectors:
   `pii_credit_card`), `rate_anomaly`, `compound_anomaly`.
 - Nothing in the preset terminates a session.
 
+The dangerous-argument rule blocks a recursive delete (`rm -r` in any flag
+spelling, or `find ... -delete`) only when its target is a place that is
+never right to delete: the root folder (`/`, `/*`), a home folder (`~`,
+`$HOME`, `/Users/<name>`, `/home/<name>`), or a top-level system folder
+such as `/etc`, `/usr`, `/var`, `/Library` or `/Applications`. A deeper
+path such as `rm -rf /tmp/build` or `rm -rf ~/project/dist` passes, since
+coding agents clean build folders that way constantly; the observe-only
+`destructive_file_ops` rule still flags those. The rule reads the command
+an agent sends. It cannot see what a program the agent runs then does, so
+a script or test that deletes those folders itself is outside its reach.
+
 Recommended companion settings:
 
 ```yaml
