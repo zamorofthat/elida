@@ -74,7 +74,7 @@ ARG TARGETARCH
 RUN GOEXPERIMENT=$([ "$TARGETARCH" = "amd64" ] && echo simd || true) CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -ldflags="-w -s -X main.Version=${VERSION}" -o elida ./cmd/elida
 
 # Runtime stage
-FROM alpine:3.24
+FROM alpine:3.25
 
 # Create non-root user
 RUN addgroup -g 1000 elida && \
@@ -82,8 +82,12 @@ RUN addgroup -g 1000 elida && \
 
 WORKDIR /app
 
-# Install ca-certificates for HTTPS backends
-RUN apk --no-cache add ca-certificates tzdata
+# Install ca-certificates for HTTPS backends. Upgrade first: the base
+# image is a snapshot, and its own packages (OpenSSL, busybox, zlib) can
+# lag fixes the Alpine branch has already published; Trivy fails the
+# build on those.
+RUN apk --no-cache upgrade && \
+    apk --no-cache add ca-certificates tzdata
 
 # Create data directory
 RUN mkdir -p /data && chown elida:elida /data
