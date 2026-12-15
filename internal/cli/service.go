@@ -212,11 +212,11 @@ func (s *Service) Install() (backupPath string, err error) {
 	}
 
 	path := s.UnitPath()
-	existing, readErr := os.ReadFile(path)
+	existing, readErr := os.ReadFile(path) // #nosec G304 -- the fixed service file path in the user's own home
 	changed := readErr != nil || !bytes.Equal(existing, want)
 	if readErr == nil && changed {
 		backupPath = path + ".bak"
-		if err := os.WriteFile(backupPath, existing, 0o644); err != nil { // #nosec G306 -- service files are world-readable by convention
+		if err := os.WriteFile(backupPath, existing, 0o644); err != nil { // #nosec G306 G703 -- the fixed service file path; world-readable by convention
 			return "", fmt.Errorf("saving the existing service file: %w", err)
 		}
 	}
@@ -224,7 +224,7 @@ func (s *Service) Install() (backupPath string, err error) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil { // #nosec G301 -- standard per-user service folder
 			return "", err
 		}
-		if err := os.WriteFile(path, want, 0o644); err != nil { // #nosec G306 -- service files are world-readable by convention
+		if err := os.WriteFile(path, want, 0o644); err != nil { // #nosec G306 G703 -- the fixed service file path; world-readable by convention
 			return "", fmt.Errorf("writing %s: %w", path, err)
 		}
 	}

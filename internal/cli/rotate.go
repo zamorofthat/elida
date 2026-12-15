@@ -32,7 +32,7 @@ func NewRotatingWriter(path string, maxBytes int64) (io.WriteCloser, error) {
 }
 
 func (w *rotatingWriter) open() error {
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304 G703 -- the log file inside ELIDA's own home folder
 	if err != nil {
 		return err
 	}
@@ -62,7 +62,7 @@ func (w *rotatingWriter) rotate() error {
 	if err := w.file.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(w.path, w.path+".1"); err != nil {
+	if err := os.Rename(w.path, w.path+".1"); err != nil { // #nosec G703 -- the log file inside ELIDA's own home folder
 		return err
 	}
 	return w.open()

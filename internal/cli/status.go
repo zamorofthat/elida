@@ -173,7 +173,7 @@ func runLogs(args []string, _ string, stdout, stderr io.Writer) int {
 		outf(stderr, "elida logs: no log at %s yet.\n  The background service writes it; start it with: elida start\n", path)
 		return 1
 	}
-	if prev, readErr := os.ReadFile(path + ".1"); readErr == nil {
+	if prev, readErr := os.ReadFile(path + ".1"); readErr == nil { // #nosec G304 -- the log file inside ELIDA's own home folder
 		_, _ = stdout.Write(prev)
 	}
 	offset, err := copyFrom(stdout, path, 0)

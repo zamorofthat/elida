@@ -222,7 +222,7 @@ func installBinary(archive []byte, target string) (err error) {
 	}
 	// Reading to the end of the gzip stream verifies its checksum, which a
 	// cut-off download fails even when the binary's bytes came out whole.
-	if _, err = io.Copy(io.Discard, tr); err != nil {
+	if _, err = io.Copy(io.Discard, tr); err != nil { // #nosec G110 -- the archive passed its checksum and the bytes are discarded
 		return fmt.Errorf("cannot unpack the download: %w", err)
 	}
 	for {
@@ -404,14 +404,14 @@ func removeMarkedLines(file string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return true, os.WriteFile(file, []byte(strings.Join(out, "")), st.Mode().Perm())
+	return true, os.WriteFile(file, []byte(strings.Join(out, "")), st.Mode().Perm()) // #nosec G703 -- the user's own shell startup files
 }
 
 // downloadClient fetches releases. It also understands file:// so the
 // installer's tests can serve a locally built release from disk.
 func downloadClient() *http.Client {
 	t := &http.Transport{Proxy: http.ProxyFromEnvironment}
-	t.RegisterProtocol("file", http.NewFileTransport(http.Dir("/")))
+	t.RegisterProtocol("file", http.NewFileTransport(http.Dir("/"))) // #nosec G111 -- a client the user runs against their own disk, not a server
 	return &http.Client{Transport: t, Timeout: 5 * time.Minute}
 }
 
