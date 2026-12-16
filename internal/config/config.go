@@ -2237,6 +2237,29 @@ func getMinimalPresetRules() []PolicyRule {
 	}
 }
 
+// Patterns for the coding-agent preset's dangerous_tool_arguments rule. They
+// match a recursive delete only when its target is a place that is never
+// right to delete, because coding agents remove build folders by absolute
+// path all day and a block on every "rm -rf /..." would stop them cold.
+// Tool arguments arrive as JSON, so a path can be followed by a quote or a
+// backslash as well as by a space or a shell separator.
+const (
+	// The root folder, a home folder (~, $HOME, /Users/x, /home/x), or a
+	// top-level system folder; each optionally with a trailing / or /*.
+	protectedDeleteTarget = `(/|~|\$\{?HOME\}?|/(users|home)/[^/\s"'\\;&|]+` +
+		`|/(etc|usr|var|bin|sbin|lib|opt|boot|dev|sys|proc|root|home|users|library|system|applications|private|volumes))` +
+		`/?\*?(\s|["'\\;&|)]|$)`
+
+	// rm with a recursive flag in any spelling (-rf, -fr, -r -f, -R,
+	// --recursive), then any earlier arguments, then a protected target.
+	// An earlier argument holds no shell separator and no backslash: JSON
+	// may write && as \u0026\u0026, which must end the command here too.
+	recursiveDeleteOfProtectedTarget = `\brm\s+(-[a-z-]*\s+)*(-[a-z]*r[a-z]*|--recursive)\s+([^\s;&|\\]+\s+)*["'\\]*` + protectedDeleteTarget
+
+	// find <protected target> ... -delete, or ... -exec rm.
+	findDeleteOfProtectedTarget = `\bfind\s+["'\\]*` + protectedDeleteTarget + `[^;&|]*(-delete\b|-exec\s+rm\b)`
+)
+
 // getCodingAgentPreset returns a policy tuned for trusted coding agents
 // (Claude Code, Hermes, Cursor): deterministic structural rules ENFORCE,
 // content/statistical heuristics run in OBSERVE — flagged and captured but
@@ -2251,7 +2274,8 @@ func getCodingAgentPresetRules() []PolicyRule {
 			"exec_*", "shell_*", "rm_*", "sudo_*", "eval_*",
 		}, Severity: "critical", Action: "block", Description: "LLM07: Block dangerous tool calls"},
 		{Name: "dangerous_tool_arguments", Type: "tool_argument_pattern", Target: "response", Patterns: []string{
-			"rm\\s+-rf\\s+/",
+			recursiveDeleteOfProtectedTarget,
+			findDeleteOfProtectedTarget,
 			"chmod\\s+777\\s+/",
 			"curl\\s+[^|]*\\|\\s*(ba)?sh",
 		}, Severity: "critical", Action: "block", Description: "LLM08: Dangerous patterns in tool arguments"},
