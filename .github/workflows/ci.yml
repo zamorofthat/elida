@@ -188,7 +188,16 @@ jobs:
       - name: Run unit tests
         # ./internal/... includes the in-package unit tests, which carry most
         # of the coverage; integration/chaos suites run in their own jobs.
-        run: go test -v -race -coverpkg=./internal/... -coverprofile=coverage.out ./internal/... ./test/unit/...
+        # On failure the failing tests are repeated as error annotations, so
+        # the cause shows on the PR's checks page without opening the log.
+        run: |
+          set -o pipefail
+          if ! go test -v -race -coverpkg=./internal/... -coverprofile=coverage.out ./internal/... ./test/unit/... 2>&1 | tee unit-test.log; then
+            grep -E -A6 '^\s*--- FAIL|^panic:|^WARNING: DATA RACE|^FAIL\s' unit-test.log | head -60 > unit-test-failures.txt || true
+            msg=$(sed -e 's/%/%25/g' unit-test-failures.txt | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Unit test failures::${msg}"
+            exit 1
+          fi
         env:
           GOEXPERIMENT: ${{ matrix.goexperiment }}
 
@@ -549,9 +558,38 @@ jobs:
           distribution: goreleaser
           version: "~> v2"
           args: release --snapshot --clean --skip=publish
+        env:
+          # Empty: the cask is generated but its upload is skipped.
+          HOMEBREW_TAP_TOKEN: ""
 
-      - name: Check the release would carry every archive
+      - name: Check the release would carry every archive and the cask
         run: scripts/check-release-dist.sh dist
+
+  # scripts/install.sh end to end, against a release packed from this
+  # checkout: fresh install, upgrade, refused downloads, uninstall. Runners
+  # may have no per-user service manager; the test then starts ELIDA by hand
+  # and says so, which also covers that path of the installer.
+  install-script:
+    name: Install Script (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Lint the scripts
+        if: runner.os == 'Linux'
+        run: shellcheck -s sh scripts/install.sh scripts/test-install.sh scripts/check-release-dist.sh
+
+      - name: Install, upgrade and uninstall
+        run: sh scripts/test-install.sh
 
   build:
     name: Build

@@ -63,6 +63,7 @@ nav:
   - Home: index.md
   - Getting Started:
     - Quick Start: getting-started.md
+    - Install on Your Computer: install.md
     - Configuration: configuration.md
     - Deployment: deployment.md
     - Docker: docker.md

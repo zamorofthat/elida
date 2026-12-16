@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/big"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"elida/internal/cli"
 	"elida/internal/config"
 	"elida/internal/control"
 	"elida/internal/correlation"
@@ -102,6 +104,14 @@ type app struct {
 }
 
 func main() {
+	// The lifecycle commands of an installed ELIDA (init, start, status,
+	// ...) live in internal/cli. Main declines anything that is not one of
+	// them, so no arguments, flags and export-sessions reach the code below
+	// exactly as they always have.
+	if handled, code := cli.Main(os.Args[1:], Version, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
+
 	// Subcommands live before the top-level flag set: `elida export-sessions
 	// ...` dispatches to its own flag.FlagSet and exits, rather than going
 	// through the server startup path below.
@@ -227,8 +237,28 @@ func initLogging(cfg *config.Config) {
 	if cfg.Logging.Level == "debug" {
 		logLevel = slog.LevelDebug
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
-	slog.SetDefault(logger)
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logOutput(), &slog.HandlerOptions{Level: logLevel})))
+}
+
+// serviceLogMaxBytes caps each of the two log files the background service
+// keeps (the current one and the previous one).
+const serviceLogMaxBytes = 25 << 20
+
+// logOutput is where log records go: stdout, unless ELIDA_LOG_FILE names a
+// file. The background service sets it, because a service's stdout would
+// otherwise be a file that grows until the disk is full. An empty value
+// counts as unset, like every ELIDA_* variable.
+func logOutput() io.Writer {
+	path := os.Getenv("ELIDA_LOG_FILE")
+	if path == "" {
+		return os.Stdout
+	}
+	w, err := cli.NewRotatingWriter(path, serviceLogMaxBytes)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot write the log to %s (%v); logging to stdout\n", path, err)
+		return os.Stdout
+	}
+	return w
 }
 
 func (a *app) initSessionStore() {

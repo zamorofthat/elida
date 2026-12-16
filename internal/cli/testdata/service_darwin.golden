@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Written by "elida service install". Remove it with "elida service uninstall". -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.elida.proxy</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/x/bin/elida</string>
+		<string>-config</string>
+		<string>/h/.elida/config.yaml</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>WorkingDirectory</key>
+	<string>/h/.elida</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>ELIDA_LOG_FILE</key>
+		<string>/h/.elida/logs/elida.log</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>/h/.elida/logs/elida.stderr.log</string>
+	<key>StandardErrorPath</key>
+	<string>/h/.elida/logs/elida.stderr.log</string>
+</dict>
+</plist>

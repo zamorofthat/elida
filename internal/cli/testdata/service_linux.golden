@@ -1,0 +1,16 @@
+# Written by "elida service install". Remove it with "elida service uninstall".
+[Unit]
+Description=ELIDA proxy
+After=network-online.target
+
+[Service]
+ExecStart="/opt/x/bin/elida" "-config" "/h/.elida/config.yaml"
+WorkingDirectory=/h/.elida
+Environment="ELIDA_LOG_FILE=/h/.elida/logs/elida.log"
+Restart=on-failure
+RestartSec=2
+StandardOutput=append:/h/.elida/logs/elida.stderr.log
+StandardError=append:/h/.elida/logs/elida.stderr.log
+
+[Install]
+WantedBy=default.target

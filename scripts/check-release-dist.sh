@@ -1,7 +1,7 @@
 #!/bin/sh
 # Check that a GoReleaser dist directory holds what an install needs: one
 # archive per supported platform, each listed in checksums.txt with a sha256
-# that matches the file. Usage: scripts/check-release-dist.sh [dist]
+# that matches the file, and that the Homebrew cask was generated. Usage: scripts/check-release-dist.sh [dist]
 set -eu
 
 dist="${1:-dist}"
@@ -34,4 +34,20 @@ for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
     echo "ok  $file"
   fi
 done
+
+# The Homebrew cask GoReleaser generates for the tap.
+cask=$(find "$dist" -name elida.rb -path '*Casks*' | head -n 1)
+if [ -z "$cask" ]; then
+  echo "no Homebrew cask (Casks/elida.rb) was generated" >&2
+  fail=1
+else
+  for want in 'binary "elida"' 'com.apple.quarantine' 'elida init && elida start' 'uninstall launchctl:' '"com.elida.proxy"' '/bin/elida", args: ["start"]'; do
+    if grep -qF "$want" "$cask"; then
+      echo "ok  cask has: $want"
+    else
+      echo "the Homebrew cask lacks: $want" >&2
+      fail=1
+    fi
+  done
+fi
 exit "$fail"
