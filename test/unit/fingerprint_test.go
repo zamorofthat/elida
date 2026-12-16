@@ -1343,6 +1343,14 @@ func makeNormalSession(seed int) *session.Session {
 	sess.RecordMessage("assistant", "hi", "backend-a")
 	sess.RecordMessage("user", "do thing", "backend-a")
 	sess.RecordMessage("assistant", "done", "backend-a")
+	// Message gaps feed the cadence features. Left on the wall clock they
+	// are scheduler noise of a few hundred nanoseconds, and one slow
+	// goroutine switch puts a "normal" session many deviations from the
+	// baseline. Fixed one-second gaps make every normal session identical.
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range sess.Messages {
+		sess.Messages[i].Timestamp = base.Add(time.Duration(i) * time.Second)
+	}
 	_ = seed
 	return sess
 }
