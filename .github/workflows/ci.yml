@@ -188,12 +188,13 @@ jobs:
       - name: Run unit tests
         # ./internal/... includes the in-package unit tests, which carry most
         # of the coverage; integration/chaos suites run in their own jobs.
-        # On failure the failing tests are repeated as error annotations, so
+        # On failure the failing tests are repeated as error annotations (with
+        # the lines before each, where `go test -v` prints the message), so
         # the cause shows on the PR's checks page without opening the log.
         run: |
           set -o pipefail
           if ! go test -v -race -coverpkg=./internal/... -coverprofile=coverage.out ./internal/... ./test/unit/... 2>&1 | tee unit-test.log; then
-            grep -E -A6 '^\s*--- FAIL|^panic:|^WARNING: DATA RACE|^FAIL\s' unit-test.log | head -60 > unit-test-failures.txt || true
+            grep -E -B8 -A2 '^\s*--- FAIL|^panic:|^WARNING: DATA RACE|^FAIL\s' unit-test.log | head -80 > unit-test-failures.txt || true
             msg=$(sed -e 's/%/%25/g' unit-test-failures.txt | awk '{printf "%s%%0A", $0}')
             echo "::error title=Unit test failures::${msg}"
             exit 1
