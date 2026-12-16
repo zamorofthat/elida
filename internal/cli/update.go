@@ -33,7 +33,7 @@ const pathMarker = "# added by the ELIDA installer"
 
 // maxBinaryBytes bounds what update will unpack, so a malformed archive
 // cannot fill the disk.
-const maxBinaryBytes = 1 << 30
+var maxBinaryBytes int64 = 1 << 30
 
 // LatestVersion returns the tag of the latest release, such as "v1.2.3". It
 // follows the redirect GitHub serves at /releases/latest, which needs no API
@@ -217,14 +217,17 @@ func installBinary(archive []byte, target string) (err error) {
 			_ = os.Remove(tmp.Name())
 		}
 	}()
-	if _, err = io.Copy(tmp, io.LimitReader(tr, maxBinaryBytes)); err != nil {
+	// One byte past the cap is enough to tell an oversized binary from one
+	// that fits; it is refused rather than installed cut short.
+	n, err := io.CopyN(tmp, tr, maxBinaryBytes+1)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("cannot unpack the download: %w", err)
+	}
+	if n > maxBinaryBytes {
+		return fmt.Errorf("the elida binary in the download is larger than %d bytes", maxBinaryBytes)
 	}
 	// Reading to the end of the gzip stream verifies its checksum, which a
 	// cut-off download fails even when the binary's bytes came out whole.
-	if _, err = io.Copy(io.Discard, tr); err != nil { // #nosec G110 -- the archive passed its checksum and the bytes are discarded
-		return fmt.Errorf("cannot unpack the download: %w", err)
-	}
 	for {
 		if _, err = tr.Next(); err != nil {
 			break

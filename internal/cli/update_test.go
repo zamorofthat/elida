@@ -546,3 +546,34 @@ func TestPurgeLeavesFilesElidaDidNotCreate(t *testing.T) {
 		t.Errorf("kept list %q does not say the folder was left", kept)
 	}
 }
+
+func TestInstallBinaryRefusesABinaryOverTheSizeCap(t *testing.T) {
+	prev := maxBinaryBytes
+	maxBinaryBytes = 8
+	t.Cleanup(func() { maxBinaryBytes = prev })
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "elida")
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := installBinary(releaseArchive(t, []byte("nine byte")), target)
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("err = %v, want a refusal that names the size cap", err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "old" {
+		t.Errorf("target = %q, want the old binary left in place", got)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Errorf("a temp file was left behind: %v", entries)
+	}
+
+	// Exactly at the cap is still installed whole.
+	if err := installBinary(releaseArchive(t, []byte("8 bytes!")), target); err != nil {
+		t.Fatalf("a binary at the cap was refused: %v", err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "8 bytes!" {
+		t.Errorf("target = %q", got)
+	}
+}
