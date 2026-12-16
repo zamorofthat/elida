@@ -8,7 +8,7 @@ on:
 permissions: {}
 
 env:
-  GO_VERSION: "1.27.4"
+  GO_VERSION: "1.27.5"
   # The injection model pins live only in scripts/models/pins.env; jobs
   # that need them load it into $GITHUB_ENV. Bumping a pin is a model
   # change requiring security review.
@@ -146,6 +146,13 @@ jobs:
           cd web
           bun install --frozen-lockfile
           bun run build
+
+      # .goreleaser.yaml's `sboms` stanza shells out to syft, which the
+      # runner does not ship. Without this step the release fails at
+      # "cataloging artifacts" after every archive is built, and nothing is
+      # attached (which is how v0.35.0 shipped with no files).
+      - name: Install syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
       - name: Run GoReleaser
         id: goreleaser

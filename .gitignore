@@ -93,3 +93,6 @@ docs/superpowers/
 # generated scenarios, analysis cache, job logs)
 .kerno/
 web/.kerno/
+
+# GoReleaser output (local snapshot runs)
+/dist/
