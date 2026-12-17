@@ -63,7 +63,6 @@ func NewRedisStore(cfg RedisConfig, sessionTTL time.Duration) (*RedisStore, erro
 		killTopic: "elida:kill",
 	}
 
-	// Subscribe to kill signals
 	store.pubsub = client.Subscribe(ctx, store.killTopic)
 
 	// Start listening for kill signals in background

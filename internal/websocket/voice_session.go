@@ -475,7 +475,6 @@ func (m *VoiceSessionManager) scanTranscript(vs *VoiceSession, engine *policy.En
 	result := engine.EvaluateContent(parentSessionID, transcript)
 
 	if result != nil && len(result.Violations) > 0 {
-		// Compute max severity from violations
 		maxSeverity := computeMaxSeverity(result.Violations)
 
 		slog.Warn("voice session transcript violations detected",

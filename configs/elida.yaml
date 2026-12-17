@@ -250,12 +250,12 @@ policy:
     overlap_size: 1024
 
     # Max buffer size for buffered mode (bytes)
-    # If response exceeds this, sends unbuffered with warning
+    # Oversize buffered replies fail with 502. Blocking tool and response entropy rules require buffering.
     # Default: 10485760 (10MB)
     max_buffer_size: 10485760
 
     # Buffer timeout for buffered mode (seconds)
-    # Max time to wait for full response before giving up
+    # Buffered replies that exceed this deadline fail with 504
     # Default: 60
     buffer_timeout: 60
 

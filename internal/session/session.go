@@ -1032,7 +1032,6 @@ func (s *Session) Serialize() *SessionState {
 	messages := make([]Message, len(s.Messages))
 	copy(messages, s.Messages)
 
-	// Copy tool calls
 	toolCalls := make([]ToolCallRecord, len(s.ToolCallHistory))
 	copy(toolCalls, s.ToolCallHistory)
 
@@ -1042,7 +1041,6 @@ func (s *Session) Serialize() *SessionState {
 		metadata[k] = v
 	}
 
-	// Copy failed backends
 	failedBackends := make([]string, len(s.FailedBackends))
 	copy(failedBackends, s.FailedBackends)
 

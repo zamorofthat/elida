@@ -674,9 +674,13 @@ export function SessionDetailModal({ session, onClose, onKill }) {
                     {v.matched_text && (
                       <ExpandableMatch text={v.matched_text} />
                     )}
-                    {v.framework_ref && (
-                      <span class="detail-violation-ref">{v.framework_ref}</span>
-                    )}
+                    {v.frameworks && v.frameworks.length > 0
+                      ? v.frameworks.map(tag => (
+                        <span key={tag} class="detail-violation-ref">{tag}</span>
+                      ))
+                      : v.framework_ref && (
+                        <span class="detail-violation-ref">{v.framework_ref}</span>
+                      )}
                   </div>
                 ))}
               </div>

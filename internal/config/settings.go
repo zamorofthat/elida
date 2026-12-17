@@ -61,6 +61,7 @@ type CustomRule struct {
 	Severity       string   `json:"severity" yaml:"severity"`       // info, warning, critical
 	Action         string   `json:"action,omitempty" yaml:"action"` // flag, block, terminate
 	Description    string   `json:"description,omitempty" yaml:"description,omitempty"`
+	Frameworks     []string `json:"frameworks,omitempty" yaml:"frameworks,omitempty"` // framework tags; see internal/framework
 }
 
 // RiskLadderSettings holds risk ladder thresholds

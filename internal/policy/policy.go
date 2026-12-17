@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -84,6 +85,10 @@ type Rule struct {
 	Severity       Severity   `yaml:"severity" json:"severity"`
 	Description    string     `yaml:"description" json:"description"`
 	Action         string     `yaml:"action" json:"action,omitempty"` // "flag", "block", "terminate"
+	// Frameworks are the rule's framework tags ("owasp-llm-2026:LLM01",
+	// "mitre-atlas:AML.T0051"; see internal/framework). They describe the
+	// rule and never change its severity, action or risk.
+	Frameworks []string `yaml:"frameworks" json:"frameworks,omitempty"`
 	// Observe marks a rule observe-only: flag + capture, excluded from risk
 	// scoring. The engine normalizes Action to "flag" for observe rules at
 	// ingest (NewEngine/ReloadConfig), so this is safe even for Rule values
@@ -205,6 +210,10 @@ type Violation struct {
 	// Framework/SIEM classification
 	EventCategory string `json:"event_category,omitempty"` // "prompt_injection", "data_exfil", "rate_limit", etc.
 	FrameworkRef  string `json:"framework_ref,omitempty"`  // "OWASP-LLM01", "NIST-AI-600-1", etc.
+	// Frameworks are the framework tags of the rule that recorded the
+	// violation. The engine copies the rule's tags when the violation has
+	// none of its own.
+	Frameworks []string `json:"frameworks,omitempty"`
 
 	// EvidenceOnly marks a violation whose event contributes no risk. Used
 	// by feature-level audit mode and by sub-threshold semantic evidence.
@@ -581,9 +590,10 @@ type Engine struct {
 	compiledToolRules []CompiledToolRule // Tool call rules with compiled patterns
 	flaggedSessions   map[string]*FlaggedSession
 	captureContent    bool
-	maxCaptureSize    int             // Max bytes to capture per request
-	auditMode         bool            // If true, log but don't enforce (dry-run)
-	observeRules      map[string]bool // rule name -> observe-only (excluded from risk scoring)
+	maxCaptureSize    int                 // Max bytes to capture per request
+	auditMode         bool                // If true, log but don't enforce (dry-run)
+	observeRules      map[string]bool     // rule name -> observe-only (excluded from risk scoring)
+	ruleFrameworks    map[string][]string // rule name -> framework tags
 
 	// seenSemanticEvents makes RecordSemanticViolation idempotent per
 	// DecisionID: session ID -> the event IDs (derived from semantic
@@ -786,6 +796,24 @@ type RiskLadderConfig struct {
 	Thresholds []RiskThreshold `yaml:"thresholds" json:"thresholds"`
 }
 
+// ruleFrameworksFrom indexes each tagged rule's framework tags by name.
+func ruleFrameworksFrom(rules []Rule) map[string][]string {
+	m := make(map[string][]string)
+	for _, r := range rules {
+		if len(r.Frameworks) > 0 {
+			m[r.Name] = slices.Clone(r.Frameworks)
+		}
+	}
+	return m
+}
+
+// RuleFrameworks returns a copy of the named rule's framework tags, or nil.
+func (e *Engine) RuleFrameworks(name string) []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return slices.Clone(e.ruleFrameworks[name])
+}
+
 // observeRulesFrom indexes which rule names are observe-only.
 func observeRulesFrom(rules []Rule) map[string]bool {
 	m := make(map[string]bool)
@@ -855,6 +883,7 @@ func NewEngine(cfg Config) *Engine {
 		riskThresholds:    thresholds,
 		detectors:         make(map[string]*SessionDetector),
 		observeRules:      observeRulesFrom(cfg.Rules),
+		ruleFrameworks:    ruleFrameworksFrom(cfg.Rules),
 
 		seenSemanticEvents: make(map[string]*seenDecisionIDs),
 		seenMatchEvents:    make(map[string]*seenDecisionIDs),
@@ -886,7 +915,6 @@ func NewEngine(cfg Config) *Engine {
 		}
 	}
 
-	// Compile tool call rules
 	e.compiledToolRules = compileToolRules(cfg.Rules)
 
 	mode := "enforce"
@@ -960,6 +988,7 @@ func (e *Engine) ReloadConfig(cfg Config) {
 
 	e.auditMode = cfg.Mode == "audit"
 	e.observeRules = observeRulesFrom(cfg.Rules)
+	e.ruleFrameworks = ruleFrameworksFrom(cfg.Rules)
 
 	e.captureContent = cfg.CaptureContent
 	if cfg.MaxCaptureSize > 0 {
@@ -1499,7 +1528,6 @@ func (e *Engine) evaluateContentWithTarget(sessionID, content string, target Rul
 
 				slog.Warn("content policy violation detected", logAttrs...)
 
-				// Record the violation
 				e.recordViolations(sessionID, []Violation{violation})
 				break // One match per rule is enough
 			}
@@ -1544,11 +1572,18 @@ func (e *Engine) evaluateContentWithTarget(sessionID, content string, target Rul
 // evaluateContentEntropy checks if content has anomalously high Shannon entropy,
 // which indicates obfuscated/encoded content (base64, hex) evading regex patterns.
 func (e *Engine) evaluateContentEntropy(content string, rule Rule, source *ContentSource, redactSource bool) *Violation {
+	e.mu.RLock()
+	maxCaptureSize := e.maxCaptureSize
+	e.mu.RUnlock()
+	return entropyViolation(ShannonEntropy([]byte(content)), int64(len(content)), rule, source, redactSource, maxCaptureSize)
+}
+
+func entropyViolation(entropy float64, size int64, rule Rule, source *ContentSource, redactSource bool, maxCaptureSize int) *Violation {
 	minSamples := rule.MinSamples
 	if minSamples <= 0 {
 		minSamples = 50
 	}
-	if len(content) < minSamples {
+	if size < int64(minSamples) {
 		return nil
 	}
 
@@ -1557,7 +1592,6 @@ func (e *Engine) evaluateContentEntropy(content string, rule Rule, source *Conte
 		threshold = 5.5
 	}
 
-	entropy := ShannonEntropy([]byte(content))
 	if entropy <= threshold {
 		return nil
 	}
@@ -1574,7 +1608,7 @@ func (e *Engine) evaluateContentEntropy(content string, rule Rule, source *Conte
 	if source != nil {
 		v.SourceRole = source.Role
 		v.MessageIndex = source.MessageIndex
-		v.SourceContent = recordedSourceContent(redactSource, source.Content, e.maxCaptureSize)
+		v.SourceContent = recordedSourceContent(redactSource, source.Content, maxCaptureSize)
 		v.EffectiveSeverity = effectiveSeverity(rule.Severity, source.Role)
 	} else {
 		v.EffectiveSeverity = rule.Severity
@@ -1591,26 +1625,34 @@ func ruleAppliesToTarget(ruleTarget RuleTarget, evaluationTarget RuleTarget) boo
 	return ruleTarget == evaluationTarget
 }
 
-// HasBlockingResponseRules returns true if any response rules have block/terminate action
+// HasBlockingResponseRules reports whether any response rule can block or terminate.
 func (e *Engine) HasBlockingResponseRules() bool {
-	e.mu.RLock()
-	compiledRules := e.compiledRules
-	toolRules := e.compiledToolRules
-	e.mu.RUnlock()
+	blocking, _ := e.ResponseScanRequirements()
+	return blocking
+}
 
-	for _, cr := range compiledRules {
-		if ruleAppliesToTarget(cr.Target, RuleTargetResponse) {
-			if cr.Action == "block" || cr.Action == "terminate" {
-				return true
-			}
+// ResponseScanRequirements reads one configuration snapshot. Entropy depends
+// on the whole reply and tool calls can span events, so enforcement of either
+// needs the complete response before headers are committed.
+func (e *Engine) ResponseScanRequirements() (blocking, buffer bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, rule := range e.rules {
+		if rule.Type == RuleTypeContentEntropy && ruleAppliesToTarget(rule.Target, RuleTargetResponse) && (rule.Action == "block" || rule.Action == "terminate") {
+			return true, !e.auditMode
 		}
 	}
-	for _, cr := range toolRules {
-		if cr.Action == "block" || cr.Action == "terminate" {
-			return true
+	for _, rule := range e.compiledToolRules {
+		if rule.Action == "block" || rule.Action == "terminate" {
+			return true, !e.auditMode
 		}
 	}
-	return false
+	for _, rule := range e.compiledRules {
+		if ruleAppliesToTarget(rule.Target, RuleTargetResponse) && (rule.Action == "block" || rule.Action == "terminate") {
+			return true, false
+		}
+	}
+	return false, false
 }
 
 // IsAuditMode returns true if the engine is in audit (dry-run) mode
@@ -1881,6 +1923,11 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 	contributed := false
 
 	for _, v := range violations {
+		if len(v.Frameworks) == 0 {
+			v.Frameworks = slices.Clone(e.ruleFrameworks[v.RuleName])
+		} else {
+			v.Frameworks = slices.Clone(v.Frameworks)
+		}
 		if v.EventID == "" {
 			v.EventID = eventIDFor(sessionID, flagged.ViolationCounts[v.RuleName], v)
 		}
@@ -1990,6 +2037,9 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 					}
 					existing.ActualValue = v.ActualValue
 					existing.Timestamp = v.Timestamp
+					// The tags in force when the rule last fired, like its
+					// EventID: a reload may have changed them.
+					existing.Frameworks = v.Frameworks
 					// Once a rule has contributed, a later evidence-only
 					// firing must not relabel the entry as evidence-only.
 					if !v.EvidenceOnly || existing.EvidenceOnly {
@@ -3006,7 +3056,7 @@ type StreamingScanner struct {
 	overlapBuf   []byte
 	overlapSize  int
 	totalScanned int64
-	fullContent  []byte // Accumulated content for entropy evaluation on Finalize
+	frequency    [256]int // Exact byte counts for full-stream entropy.
 }
 
 // NewStreamingScanner creates a scanner for chunked response scanning
@@ -3056,8 +3106,9 @@ func (s *StreamingScanner) ScanChunk(chunk []byte) *ContentCheckResult {
 		}
 	}
 
-	// Accumulate full content for entropy evaluation on Finalize
-	s.fullContent = append(s.fullContent, chunk...)
+	for _, b := range chunk {
+		s.frequency[b]++
+	}
 
 	s.totalScanned += int64(len(chunk))
 	return result
@@ -3068,7 +3119,7 @@ func (s *StreamingScanner) ScanChunk(chunk []byte) *ContentCheckResult {
 func (s *StreamingScanner) Finalize() *ContentCheckResult {
 	// Run entropy evaluation on the full accumulated content
 	var entropyResult *ContentCheckResult
-	if len(s.fullContent) > 0 {
+	if s.totalScanned > 0 {
 		entropyResult = s.evaluateEntropy()
 	}
 
@@ -3089,7 +3140,7 @@ func (s *StreamingScanner) evaluateEntropy() *ContentCheckResult {
 	s.engine.mu.RUnlock()
 
 	var result *ContentCheckResult
-	content := string(s.fullContent)
+	entropy := frequencyEntropy(&s.frequency, s.totalScanned)
 	for _, rule := range rules {
 		if rule.Type != RuleTypeContentEntropy {
 			continue
@@ -3097,7 +3148,7 @@ func (s *StreamingScanner) evaluateEntropy() *ContentCheckResult {
 		if !ruleAppliesToTarget(rule.Target, RuleTargetResponse) {
 			continue
 		}
-		if v := s.engine.evaluateContentEntropy(content, rule, nil, false); v != nil {
+		if v := entropyViolation(entropy, s.totalScanned, rule, nil, false, 0); v != nil {
 			if result == nil {
 				result = &ContentCheckResult{}
 			}
@@ -3141,7 +3192,7 @@ func (s *StreamingScanner) TotalScanned() int64 {
 // Reset clears the scanner state for reuse
 func (s *StreamingScanner) Reset() {
 	s.overlapBuf = s.overlapBuf[:0]
-	s.fullContent = s.fullContent[:0]
+	s.frequency = [256]int{}
 	s.totalScanned = 0
 }
 

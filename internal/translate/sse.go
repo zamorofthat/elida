@@ -93,3 +93,18 @@ func writeEvent(buf *bytes.Buffer, name string, data []byte) {
 	buf.Write(data)
 	buf.WriteString("\n\n")
 }
+
+// VisitSSEData passes complete event payloads to visit in wire order.
+func VisitSSEData(body []byte, visit func([]byte)) {
+	var reader sseReader
+	for len(body) > 0 {
+		n := min(len(body), 32768)
+		for _, event := range reader.feed(body[:n]) {
+			visit(event.data)
+		}
+		body = body[n:]
+	}
+	for _, event := range reader.flush() {
+		visit(event.data)
+	}
+}

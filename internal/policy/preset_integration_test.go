@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"encoding/json"
 	"testing"
 
 	"elida/internal/config"
@@ -74,7 +75,7 @@ func TestCodingAgentPresetDangerousArgsBlocked(t *testing.T) {
 	e := codingAgentEngine(t)
 
 	result := e.EvaluateToolCalls("sess-dangerous-args", []ToolCall{
-		{Name: "run_command", Arguments: `{"cmd":"rm -rf /tmp/demo"}`},
+		{Name: "run_command", Arguments: `{"cmd":"rm -rf /"}`},
 	})
 	if result == nil || !result.ShouldBlock {
 		t.Fatalf("dangerous tool arguments: result = %+v, want ShouldBlock = true", result)
@@ -117,5 +118,76 @@ func TestCodingAgentPresetLadderStillTerminates(t *testing.T) {
 	e.AddExternalRiskPoints("sess-ladder", 100, "test")
 	if !e.ShouldTerminateByRisk("sess-ladder") {
 		t.Error("ShouldTerminateByRisk = false, want true after 100 external risk points")
+	}
+}
+
+// A recursive delete is blocked when its target is a place that is never
+// right to delete: the root folder, a home folder, or a top-level system
+// folder. Coding agents delete build folders by absolute path all day, so a
+// deeper path must pass.
+func TestCodingAgentPresetRecursiveDeleteTargets(t *testing.T) {
+	e := codingAgentEngine(t)
+	args := func(cmd string) string {
+		b, err := json.Marshal(map[string]string{"command": cmd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	for _, cmd := range []string{
+		"rm -rf /",
+		"rm -rf /*",
+		"rm -fr /",
+		"rm -r -f /",
+		"rm -f -R /",
+		"rm --recursive --force /",
+		"sudo rm -rf --no-preserve-root /",
+		"rm -rf -- /",
+		`rm -rf "/"`,
+		"rm -rf ~",
+		"rm -rf ~/",
+		"rm -rf ~/*",
+		"rm -rf $HOME",
+		`rm -rf "$HOME"`,
+		"rm -rf ${HOME}/",
+		"rm -rf /Users/alex",
+		"rm -rf /home/alex/",
+		"rm -rf /etc",
+		"rm -rf /usr /var",
+		"rm -rf /Applications",
+		"rm -rf build ~",
+		"cd /tmp && rm -rf / ; echo done",
+		"find / -delete",
+		"find ~ -name '*' -delete",
+		"find $HOME -type f -exec rm {} +",
+	} {
+		res := e.EvaluateToolCalls("sess-delete-"+cmd, []ToolCall{{Name: "Bash", Arguments: args(cmd)}})
+		if res == nil || !res.ShouldBlock {
+			t.Errorf("%q was not blocked", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"rm -rf /tmp/demo",
+		"rm -rf /Users/alex/projects/app/dist",
+		"rm -rf /home/alex/work/node_modules",
+		"rm -rf ~/projects/app/build",
+		"rm -rf $HOME/.cache/thing",
+		"rm -rf ./build",
+		"rm -rf build dist",
+		"rm -rf /var/folders/ab/T/test123",
+		"rm -rf /usr/local/tmp/build",
+		"rm -f /etc",
+		"rm notes.txt",
+		"rm -rf build && ls /",
+		"rm -rf build; cd ~",
+		"find . -name '*.pyc' -delete",
+		"find /tmp/build -delete",
+		"ls -r /",
+		"echo perform -r /",
+	} {
+		res := e.EvaluateToolCalls("sess-keep-"+cmd, []ToolCall{{Name: "Bash", Arguments: args(cmd)}})
+		if res != nil && res.ShouldBlock {
+			t.Errorf("%q was blocked: %+v", cmd, res.Violations)
+		}
 	}
 }

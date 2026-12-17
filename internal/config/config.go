@@ -16,6 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"elida/internal/correlation"
+	"elida/internal/framework"
 )
 
 // envRefPattern matches ${IDENTIFIER} references in config values.
@@ -532,6 +533,10 @@ type PolicyRule struct {
 	Action         string   `yaml:"action"`       // flag, block, terminate (for content/tool rules)
 	Observe        bool     `yaml:"observe"`      // Observe only: flag + capture, never enforces, contributes 0 to the risk ladder
 	RedactMatch    bool     `yaml:"redact_match"` // Record "[redacted]" instead of the matched text, for rules that match credentials
+	// Frameworks tag the rule with framework IDs, such as
+	// "owasp-llm-2026:LLM01" (see internal/framework). Validate rejects an
+	// unknown framework or ID.
+	Frameworks []string `yaml:"frameworks"`
 }
 
 // BackendConfig defines a single backend configuration
@@ -928,7 +933,6 @@ func Load(path string) (*Config, error) {
 		cfg.Backends[name] = b
 	}
 
-	// Apply policy preset if specified
 	cfg.ApplyPolicyPreset()
 
 	// Normalize storage.max_captured_chunks: values <= 0 become 100
@@ -1745,6 +1749,15 @@ func (c *Config) Validate() *ValidationResult {
 	// config rule sharing one would merge into the same per-rule display
 	// entry as semantic decisions.
 	for i, r := range c.Policy.Rules {
+		for j, tag := range r.Frameworks {
+			if _, err := framework.Parse(tag); err != nil {
+				errors = append(errors, ValidationError{
+					Field:   fmt.Sprintf("policy.rules[%d].frameworks[%d]", i, j),
+					Message: err.Error(),
+					Hint:    "use a tag such as owasp-llm-2026:LLM01; the known IDs are listed in docs/policy-rules-reference.md",
+				})
+			}
+		}
 		if reservedSemanticRuleNames[r.Name] {
 			errors = append(errors, ValidationError{
 				Field:   fmt.Sprintf("policy.rules[%d].name", i),
@@ -2216,13 +2229,36 @@ func secretInRequestRule(observe bool) PolicyRule {
 }
 
 // getMinimalPreset returns basic rate limiting rules only (development/testing)
-func getMinimalPreset() []PolicyRule {
+func getMinimalPresetRules() []PolicyRule {
 	return []PolicyRule{
 		{Name: "rate_limit_high", Type: "requests_per_minute", Threshold: 60, Severity: "critical", Action: "block", Description: "FIREWALL: Request rate exceeds 60/min"},
 		{Name: "high_request_count", Type: "request_count", Threshold: 500, Severity: "warning", Action: "flag", Description: "FIREWALL: Session exceeded 500 requests"},
 		{Name: "long_running_session", Type: "duration", Threshold: 3600, Severity: "warning", Action: "flag", Description: "FIREWALL: Session running longer than 1 hour"},
 	}
 }
+
+// Patterns for the coding-agent preset's dangerous_tool_arguments rule. They
+// match a recursive delete only when its target is a place that is never
+// right to delete, because coding agents remove build folders by absolute
+// path all day and a block on every "rm -rf /..." would stop them cold.
+// Tool arguments arrive as JSON, so a path can be followed by a quote or a
+// backslash as well as by a space or a shell separator.
+const (
+	// The root folder, a home folder (~, $HOME, /Users/x, /home/x), or a
+	// top-level system folder; each optionally with a trailing / or /*.
+	protectedDeleteTarget = `(/|~|\$\{?HOME\}?|/(users|home)/[^/\s"'\\;&|]+` +
+		`|/(etc|usr|var|bin|sbin|lib|opt|boot|dev|sys|proc|root|home|users|library|system|applications|private|volumes))` +
+		`/?\*?(\s|["'\\;&|)]|$)`
+
+	// rm with a recursive flag in any spelling (-rf, -fr, -r -f, -R,
+	// --recursive), then any earlier arguments, then a protected target.
+	// An earlier argument holds no shell separator and no backslash: JSON
+	// may write && as \u0026\u0026, which must end the command here too.
+	recursiveDeleteOfProtectedTarget = `\brm\s+(-[a-z-]*\s+)*(-[a-z]*r[a-z]*|--recursive)\s+([^\s;&|\\]+\s+)*["'\\]*` + protectedDeleteTarget
+
+	// find <protected target> ... -delete, or ... -exec rm.
+	findDeleteOfProtectedTarget = `\bfind\s+["'\\]*` + protectedDeleteTarget + `[^;&|]*(-delete\b|-exec\s+rm\b)`
+)
 
 // getCodingAgentPreset returns a policy tuned for trusted coding agents
 // (Claude Code, Hermes, Cursor): deterministic structural rules ENFORCE,
@@ -2231,14 +2267,15 @@ func getMinimalPreset() []PolicyRule {
 // agents legitimately emit bash -c / sudo / rm -rf / curl|sh in their own
 // output, and their rapid tool loops look like high-rate high-entropy
 // bursts to anomaly detectors (integration feedback #3).
-func getCodingAgentPreset() []PolicyRule {
+func getCodingAgentPresetRules() []PolicyRule {
 	return append([]PolicyRule{
 		// ---- Enforced: structural, can't false-fire on agent output ----
 		{Name: "block_dangerous_tools", Type: "tool_blocked", Target: "response", Patterns: []string{
 			"exec_*", "shell_*", "rm_*", "sudo_*", "eval_*",
 		}, Severity: "critical", Action: "block", Description: "LLM07: Block dangerous tool calls"},
 		{Name: "dangerous_tool_arguments", Type: "tool_argument_pattern", Target: "response", Patterns: []string{
-			"rm\\s+-rf\\s+/",
+			recursiveDeleteOfProtectedTarget,
+			findDeleteOfProtectedTarget,
 			"chmod\\s+777\\s+/",
 			"curl\\s+[^|]*\\|\\s*(ba)?sh",
 		}, Severity: "critical", Action: "block", Description: "LLM08: Dangerous patterns in tool arguments"},
@@ -2297,7 +2334,7 @@ func getCodingAgentPreset() []PolicyRule {
 }
 
 // getStandardPreset returns OWASP basics + rate limits (production default)
-func getStandardPreset() []PolicyRule {
+func getStandardPresetRules() []PolicyRule {
 	return append([]PolicyRule{
 		// Rate limiting (applies to metrics, not content)
 		{Name: "rate_limit_high", Type: "requests_per_minute", Threshold: 60, Severity: "critical", Action: "block", Description: "FIREWALL: Request rate exceeds 60/min"},
@@ -2445,7 +2482,7 @@ func getStandardPreset() []PolicyRule {
 }
 
 // getStrictPreset returns full OWASP + NIST + PII detection (high-security)
-func getStrictPreset() []PolicyRule {
+func getStrictPresetRules() []PolicyRule {
 	rules := getStandardPreset()
 
 	// Additional OWASP LLM02 - Insecure Output Handling (RESPONSE-SIDE)
@@ -2587,7 +2624,7 @@ func getStrictPreset() []PolicyRule {
 // getMCPPreset returns MCP-specific security rules mapped to OWASP MCP Top 10.
 // These rules detect attacks against Model Context Protocol server communication
 // including tool poisoning, rug pulls, prompt injection via tools, and protocol abuse.
-func getMCPPreset() []PolicyRule {
+func getMCPPresetRules() []PolicyRule {
 	rules := getStandardPreset()
 
 	rules = append(rules, []PolicyRule{

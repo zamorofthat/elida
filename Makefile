@@ -270,19 +270,19 @@ history-timeseries:
 
 # Install ELIDA as system service (auto-start on boot)
 install: build
-	./scripts/install.sh install
+	./scripts/dev-service.sh install
 
 # Uninstall ELIDA service
 uninstall:
-	./scripts/install.sh uninstall
+	./scripts/dev-service.sh uninstall
 
 # Check service status
 service-status:
-	./scripts/install.sh status
+	./scripts/dev-service.sh status
 
 # Setup environment variables for AI tools
 setup-env:
-	./scripts/install.sh env
+	./scripts/dev-service.sh env
 
 # Web Dashboard (using bun for faster builds)
 web-install:

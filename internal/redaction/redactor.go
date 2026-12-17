@@ -450,7 +450,6 @@ func NewFromConfig(cfg Config) (*PatternRedactor, error) {
 	r := NewPatternRedactorWithOptions(Options{RedactPrivateIPs: cfg.RedactPrivateIPs})
 	r.enabled = cfg.Enabled
 
-	// Add custom patterns
 	for _, pc := range cfg.CustomPatterns {
 		if err := r.AddPattern(pc.Name, pc.Pattern, pc.Replacement); err != nil {
 			return nil, err

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
 import { apiFetch } from '../apiFetch'
 import { killSessionRequest } from '../killSession'
-import { fetchFlaggedSessions } from '../flaggedSessions'
+import { fetchFlaggedSessions, frameworkFamilies } from '../flaggedSessions'
 import { SearchInput } from './shared/SearchInput'
 import { IconEmpty } from './shared/Icons'
 import { SessionRow } from './SessionRow'
@@ -13,6 +13,9 @@ export function SessionsPage() {
   const [flagSeverity, setFlagSeverity] = useState({})
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all') // all | live | flagged
+  // session id -> framework families its violations are tagged with
+  const [flagFrameworks, setFlagFrameworks] = useState({})
+  const [framework, setFramework] = useState('') // '' = any framework
   const [detailSession, setDetailSession] = useState(null)
   const timerRef = useRef(null)
 
@@ -28,6 +31,7 @@ export function SessionsPage() {
       setSessions(data.sessions || [])
       if (flagged) {
         setFlagSeverity(Object.fromEntries(flagged.map(f => [f.session_id, f.max_severity])))
+        setFlagFrameworks(Object.fromEntries(flagged.map(f => [f.session_id, frameworkFamilies(f.violations)])))
       }
     } catch (err) {
       console.error('Failed to fetch sessions:', err)
@@ -54,6 +58,9 @@ export function SessionsPage() {
     filtered = filtered.filter(s => s.state === 'active')
   } else if (filter === 'flagged') {
     filtered = filtered.filter(s => (s.risk_score || 0) > 0 || s.id in flagSeverity)
+    if (framework) {
+      filtered = filtered.filter(s => (flagFrameworks[s.id] || []).includes(framework))
+    }
   }
 
   if (search) {
@@ -82,6 +89,16 @@ export function SessionsPage() {
     { id: 'flagged', label: 'Flagged' },
   ]
 
+  // Framework families a flagged session can be filtered by; the keys are
+  // the tag prefixes in internal/framework.
+  const frameworkFilters = [
+    { id: '', label: 'Any' },
+    { id: 'owasp-llm-2026', label: 'OWASP LLM' },
+    { id: 'owasp-agentic-2026', label: 'OWASP Agentic' },
+    { id: 'owasp-mcp-2025', label: 'OWASP MCP' },
+    { id: 'mitre-atlas', label: 'MITRE ATLAS' },
+  ]
+
   return (
     <div>
       <div class="sessions-toolbar">
@@ -98,6 +115,19 @@ export function SessionsPage() {
         </div>
         <SearchInput value={search} onChange={setSearch} placeholder="Search sessions..." />
       </div>
+      {filter === 'flagged' && (
+        <div class="sessions-filters sessions-framework-filters" aria-label="Framework">
+          {frameworkFilters.map(f => (
+            <button
+              key={f.id || 'any'}
+              class={'filter-chip' + (framework === f.id ? ' active' : '')}
+              onClick={() => setFramework(f.id)}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div class="sessions-list">
         {sorted.length === 0 ? (

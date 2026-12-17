@@ -286,7 +286,6 @@ func buildRequest(originalReq *http.Request, body map[string]any) (*http.Request
 		req.Header[k] = v
 	}
 
-	// Update content-length
 	req.Header.Set("Content-Length", fmt.Sprintf("%d", len(bodyBytes)))
 	req.ContentLength = int64(len(bodyBytes))
 
@@ -349,7 +348,6 @@ func SelectCompatibleModel(originalModel, targetProvider string) string {
 		}
 	}
 
-	// Return default for target provider
 	if defaultModel, ok := defaultModels[targetProvider]; ok {
 		return defaultModel
 	}

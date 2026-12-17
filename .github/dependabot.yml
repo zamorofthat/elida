@@ -1,13 +1,26 @@
 version: 2
+
+# Every update goes to staging, like every other change, and is promoted to
+# main with the rest of staging. Titles follow the repo's
+# `type(scope): subject` rule so semantic-release reads them: what ships in
+# the binary or the image is a `fix` (a patch release), what only CI or
+# tooling uses is `ci` or `build` (no release).
+#
+# Dependabot *security* updates (raised from a security alert rather than
+# this schedule) always target the default branch, whatever target-branch
+# says. Retarget such a PR to staging before merging it.
+
 updates:
-  # Go modules
+  # Go modules — compiled into the binary.
   - package-ecosystem: gomod
     directory: /
+    target-branch: staging
     schedule:
       interval: weekly
       day: monday
     commit-message:
-      prefix: "deps"
+      prefix: "fix"
+      include: "scope"
     labels:
       - dependencies
       - go
@@ -16,14 +29,16 @@ updates:
         patterns:
           - "*"
 
-  # GitHub Actions
+  # GitHub Actions — CI only.
   - package-ecosystem: github-actions
     directory: /
+    target-branch: staging
     schedule:
       interval: weekly
       day: monday
     commit-message:
       prefix: "ci"
+      include: "scope"
     labels:
       - dependencies
       - ci
@@ -32,30 +47,52 @@ updates:
         patterns:
           - "*"
 
-  # Docker base images
+  # Docker base images — the released image is built from them.
   - package-ecosystem: docker
     directory: /
+    target-branch: staging
     schedule:
       interval: weekly
       day: monday
     commit-message:
-      prefix: "docker"
+      prefix: "fix"
+      include: "scope"
     labels:
       - dependencies
       - docker
 
-  # npm (dashboard)
+  # npm (dashboard) — bundled into the binary.
   - package-ecosystem: npm
     directory: /web
+    target-branch: staging
     schedule:
       interval: weekly
       day: monday
     commit-message:
-      prefix: "deps(web)"
+      prefix: "fix"
+      include: "scope"
     labels:
       - dependencies
       - frontend
     groups:
       npm-dependencies:
+        patterns:
+          - "*"
+
+  # npm (repo root) — semantic-release for the release job and ws for
+  # scripts/mock_voice_server.js. Neither ships.
+  - package-ecosystem: npm
+    directory: /
+    target-branch: staging
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    labels:
+      - dependencies
+    groups:
+      tooling:
         patterns:
           - "*"

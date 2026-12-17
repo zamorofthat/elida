@@ -1688,6 +1688,7 @@ func (r *Runner) recordViolation(sessionID string, in decision.Input, v Verdict,
 		MessageIndex:  in.MessageIndex,
 		EventCategory: category,
 		FrameworkRef:  "OWASP-LLM01",
+		Frameworks:    []string{"owasp-llm-2026:LLM01", "owasp-agentic-2026:ASI01", "mitre-atlas:AML.T0051"},
 		EvidenceOnly:  evidenceOnly,
 		Semantic: &policy.SemanticEvidence{
 			Signal:           string(v.Signal),

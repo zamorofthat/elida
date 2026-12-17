@@ -395,7 +395,6 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 		m.reportEnd(sess)
 	}
 
-	// Create new session
 	sess := NewSession(id, backend, clientAddr)
 	m.store.Put(sess)
 
@@ -462,7 +461,6 @@ func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string
 		m.reportEnd(replaced)
 	}
 
-	// Create new session
 	sess := NewSession(sessionID, backendURL, clientAddr)
 	m.store.Put(sess)
 
