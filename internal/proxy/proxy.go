@@ -1115,7 +1115,10 @@ func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *se
 	isSSE := strings.Contains(contentType, "text/event-stream")
 
 	// Check if we have any response rules to evaluate
-	hasBlockingRules := p.policy != nil && p.policy.HasBlockingResponseRules()
+	var hasBlockingRules, requireBuffer bool
+	if p.policy != nil {
+		hasBlockingRules, requireBuffer = p.policy.ResponseScanRequirements()
+	}
 
 	if !hasBlockingRules {
 		// No blocking rules - stream directly with async scan for flag-only rules
@@ -1124,9 +1127,7 @@ func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *se
 
 	// Determine streaming scan mode from config
 	streamingMode := p.config.Policy.Streaming.Mode
-	// Tool names and arguments can span multiple events. Decide on the
-	// complete call before releasing any part of it to the client.
-	if p.policy.HasBlockingToolRules() && !p.policy.IsAuditMode() {
+	if requireBuffer {
 		streamingMode = "buffered"
 	}
 	if streamingMode == "" {

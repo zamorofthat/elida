@@ -250,7 +250,7 @@ policy:
     overlap_size: 1024
 
     # Max buffer size for buffered mode (bytes)
-    # Oversize buffered replies fail with 502. Blocking tool rules require buffering.
+    # Oversize buffered replies fail with 502. Blocking tool and response entropy rules require buffering.
     # Default: 10485760 (10MB)
     max_buffer_size: 10485760
 

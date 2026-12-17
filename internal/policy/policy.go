@@ -1625,26 +1625,34 @@ func ruleAppliesToTarget(ruleTarget RuleTarget, evaluationTarget RuleTarget) boo
 	return ruleTarget == evaluationTarget
 }
 
-// HasBlockingResponseRules returns true if any response rules have block/terminate action
+// HasBlockingResponseRules reports whether any response rule can block or terminate.
 func (e *Engine) HasBlockingResponseRules() bool {
-	e.mu.RLock()
-	compiledRules := e.compiledRules
-	toolRules := e.compiledToolRules
-	e.mu.RUnlock()
+	blocking, _ := e.ResponseScanRequirements()
+	return blocking
+}
 
-	for _, cr := range compiledRules {
-		if ruleAppliesToTarget(cr.Target, RuleTargetResponse) {
-			if cr.Action == "block" || cr.Action == "terminate" {
-				return true
-			}
+// ResponseScanRequirements reads one configuration snapshot. Entropy depends
+// on the whole reply and tool calls can span events, so enforcement of either
+// needs the complete response before headers are committed.
+func (e *Engine) ResponseScanRequirements() (blocking, buffer bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, rule := range e.rules {
+		if rule.Type == RuleTypeContentEntropy && ruleAppliesToTarget(rule.Target, RuleTargetResponse) && (rule.Action == "block" || rule.Action == "terminate") {
+			return true, !e.auditMode
 		}
 	}
-	for _, cr := range toolRules {
-		if cr.Action == "block" || cr.Action == "terminate" {
-			return true
+	for _, rule := range e.compiledToolRules {
+		if rule.Action == "block" || rule.Action == "terminate" {
+			return true, !e.auditMode
 		}
 	}
-	return false
+	for _, rule := range e.compiledRules {
+		if ruleAppliesToTarget(rule.Target, RuleTargetResponse) && (rule.Action == "block" || rule.Action == "terminate") {
+			return true, false
+		}
+	}
+	return false, false
 }
 
 // IsAuditMode returns true if the engine is in audit (dry-run) mode
