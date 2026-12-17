@@ -1,11 +1,11 @@
 {
   "dependencies": {
-    "ws": "^8.21.1"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
-    "semantic-release": "^25.0.0",
-    "@semantic-release/commit-analyzer": "^13.0.0",
-    "@semantic-release/release-notes-generator": "^14.0.0",
-    "@semantic-release/github": "^11.0.0"
+    "semantic-release": "^26.0.2",
+    "@semantic-release/commit-analyzer": "^14.0.0",
+    "@semantic-release/release-notes-generator": "^15.0.1",
+    "@semantic-release/github": "^13.0.0"
   }
 }
