@@ -51,7 +51,11 @@ func ShannonEntropy(data []byte) float64 {
 		freq[b]++
 	}
 
-	n := float64(len(data))
+	return frequencyEntropy(&freq, int64(len(data)))
+}
+
+func frequencyEntropy(freq *[256]int, size int64) float64 {
+	n := float64(size)
 	var entropy float64
 	for _, count := range freq {
 		if count == 0 {

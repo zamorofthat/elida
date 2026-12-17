@@ -659,6 +659,15 @@ func (p *Provider) RecordTokenUsage(ctx context.Context, inputTokens, outputToke
 
 // RecordOperationDuration records gen_ai.client.operation.duration histogram
 func (p *Provider) RecordOperationDuration(ctx context.Context, durationSec float64, model, providerName string, hasError bool) {
+	errorType := ""
+	if hasError {
+		errorType = "error"
+	}
+	p.RecordOperationDurationWithError(ctx, durationSec, model, providerName, errorType)
+}
+
+// RecordOperationDurationWithError accepts a bounded error category or HTTP status.
+func (p *Provider) RecordOperationDurationWithError(ctx context.Context, durationSec float64, model, providerName, errorType string) {
 	if p.operationDuration == nil {
 		return
 	}
@@ -668,8 +677,8 @@ func (p *Provider) RecordOperationDuration(ctx context.Context, durationSec floa
 		attribute.String("gen_ai.provider.name", providerName),
 		attribute.String("gen_ai.operation.name", "chat"),
 	}
-	if hasError {
-		attrs = append(attrs, attribute.String("error.type", "policy_violation"))
+	if errorType != "" {
+		attrs = append(attrs, attribute.String("error.type", errorType))
 	}
 
 	p.operationDuration.Record(ctx, durationSec, metric.WithAttributes(attrs...))

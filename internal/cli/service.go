@@ -294,16 +294,39 @@ func (s *Service) Uninstall() error {
 	if err := s.supported(); err != nil {
 		return err
 	}
+	installed := s.fileExists()
 	if s.GOOS == "darwin" {
-		_, _ = s.Run.Run("launchctl", "bootout", s.target())
-	} else if s.fileExists() {
-		_, _ = s.systemctl("disable", "--now", systemdUnit)
+		// A bootout can be in progress or the service can already be gone.
+		// Only a confirmed missing job makes it safe to remove the plist.
+		out, stopErr := s.Run.Run("launchctl", "bootout", s.target())
+		for deadline := time.Now().Add(unloadWait); ; {
+			status, err := s.Run.Run("launchctl", "print", s.target())
+			if err != nil {
+				if strings.Contains(status, "Could not find service") {
+					break
+				}
+				return fmt.Errorf("checking service shutdown: %w: %s", err, strings.TrimSpace(status))
+			}
+			if time.Now().After(deadline) {
+				if stopErr != nil {
+					return fmt.Errorf("stopping the service: %w: %s", stopErr, strings.TrimSpace(out))
+				}
+				return fmt.Errorf("service is still loaded after bootout")
+			}
+			time.Sleep(unloadPoll)
+		}
+	} else if installed {
+		if out, err := s.systemctl("disable", "--now", systemdUnit); err != nil {
+			return fmt.Errorf("disabling the service: %w: %s", err, strings.TrimSpace(out))
+		}
 	}
 	if err := os.Remove(s.UnitPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", s.UnitPath(), err)
 	}
-	if s.GOOS == "linux" {
-		_, _ = s.systemctl("daemon-reload")
+	if s.GOOS == "linux" && installed {
+		if out, err := s.systemctl("daemon-reload"); err != nil {
+			return fmt.Errorf("reloading service manager: %w: %s", err, strings.TrimSpace(out))
+		}
 	}
 	return nil
 }

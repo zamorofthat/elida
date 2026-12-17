@@ -577,3 +577,54 @@ func TestInstallBinaryRefusesABinaryOverTheSizeCap(t *testing.T) {
 		t.Errorf("target = %q", got)
 	}
 }
+
+func TestPurgePreservesNestedFiles(t *testing.T) {
+	o, _ := uninstallFixture(t, MethodScript)
+	o.Purge = true
+	mine := filepath.Join(o.Home.DataDir(), "other.db")
+	for _, name := range []string{mine, o.Home.DBPath(), o.Home.DBPath() + "-wal", o.Home.LogPath() + ".1"} {
+		if err := os.WriteFile(name, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, kept, err := Uninstall(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(mine); err != nil || !contains(kept, o.Home.Dir) {
+		t.Errorf("unrelated file lost: %v, kept %v", err, kept)
+	}
+	for _, name := range []string{o.Home.DBPath(), o.Home.DBPath() + "-wal", o.Home.LogPath() + ".1"} {
+		if _, err := os.Stat(name); !os.IsNotExist(err) {
+			t.Errorf("did not remove %s", name)
+		}
+	}
+}
+
+func TestPurgeRejectsAliasedHome(t *testing.T) {
+	o, _ := uninstallFixture(t, MethodScript)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(o.Home.Dir, alias); err != nil {
+		t.Skip(err)
+	}
+	o.Home.Dir = alias
+	o.Purge = true
+	if _, _, err := Uninstall(o); err == nil {
+		t.Fatal("accepted symlink home")
+	}
+}
+
+func TestPurgeRefusesUnknownConfig(t *testing.T) {
+	o, _ := uninstallFixture(t, MethodScript)
+	o.Purge = true
+	o.Home.Dir = t.TempDir()
+	if err := os.WriteFile(o.Home.ConfigPath(), []byte("other: true"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Uninstall(o); err == nil {
+		t.Fatal("unrecognized home accepted")
+	}
+	if _, err := os.Stat(o.Home.ConfigPath()); err != nil {
+		t.Error(err)
+	}
+}

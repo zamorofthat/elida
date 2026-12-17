@@ -420,6 +420,7 @@ func TestUninstallRemovesFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.calls = nil
+		r.replies["launchctl print"] = fakeReply{out: "Could not find service", err: errors.New("exit status 113")}
 		if err := s.Uninstall(); err != nil {
 			t.Fatalf("%s: %v", goos, err)
 		}
@@ -587,5 +588,35 @@ func TestStopWaitsForTheServiceToUnload(t *testing.T) {
 	}
 	if _, isLoaded := s.loaded(); isLoaded {
 		t.Error("Stop returned before the service was unloaded")
+	}
+}
+
+func TestUninstallKeepsUnitOnStopFailure(t *testing.T) {
+	for _, osName := range []string{"linux", "darwin"} {
+		s, r := testService(t, osName)
+		if _, err := s.Install(); err != nil {
+			t.Fatal(err)
+		}
+		for _, cmd := range []string{"launchctl bootout", "systemctl --user disable"} {
+			r.replies[cmd] = fakeReply{err: errors.New("denied")}
+		}
+		if err := s.Uninstall(); err == nil {
+			t.Errorf("%s ignored stop failure", osName)
+		}
+		if _, err := os.Stat(s.UnitPath()); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestUninstallRequiresConfirmedShutdown(t *testing.T) {
+	s, r := testService(t, "darwin")
+	if _, err := s.Install(); err != nil {
+		t.Fatal(err)
+	}
+	r.replies["launchctl bootout"] = fakeReply{err: errors.New("denied")}
+	r.replies["launchctl print"] = fakeReply{err: errors.New("denied")}
+	if err := s.Uninstall(); err == nil {
+		t.Fatal("treated an inaccessible service as unloaded")
 	}
 }

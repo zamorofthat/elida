@@ -428,6 +428,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// capture and the transcript keep reading the client's requestBody.
 	// The client speaks the format of the backend its request was routed
 	// to, whichever backend ends up serving it.
+	routedBackend := backend
 	clientFormat := apiFormat(backend.Type)
 	r = withClientFormat(r, clientFormat)
 	forwardBody := requestBody
@@ -706,17 +707,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"streaming", isStreaming,
 	)
 
-	var statusCode int
-	var bytesOut int64
-
 	// Snapshot token counts before request for per-request delta
 	tokInBefore, tokOutBefore := sess.GetTokens()
 
-	if isStreaming {
-		statusCode, bytesOut = p.handleStreaming(w, backendReq, r, sess, backend)
-	} else {
-		statusCode, bytesOut = p.handleStandard(w, backendReq, r, sess, backend)
-	}
+	target := requestTarget{backend: backend, routed: routedBackend, model: extractModelFromBody(requestBody)}
+	statusCode, bytesOut := p.handleBackend(w, backendReq, r, sess, &target, isStreaming)
+	backend = target.backend
 
 	p.telemetry.EndRequestSpan(span, statusCode, int64(len(requestBody)), bytesOut, nil)
 
@@ -724,11 +720,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.telemetry != nil {
 		durationSec := time.Since(startTime).Seconds()
 		tokInAfter, tokOutAfter := sess.GetTokens()
-		reqModel := extractModelFromBody(requestBody)
-		hasError := statusCode >= 400
+		reqModel := target.servingModel()
+		errorType := ""
+		if statusCode >= 400 {
+			errorType = fmt.Sprint(statusCode)
+			if statusCode == http.StatusForbidden && w.Header().Get("X-Elida-Blocked") == "true" {
+				errorType = "policy_violation"
+			}
+		}
 
 		p.telemetry.RecordTokenUsage(ctx, tokInAfter-tokInBefore, tokOutAfter-tokOutBefore, reqModel, backend.Name)
-		p.telemetry.RecordOperationDuration(ctx, durationSec, reqModel, backend.Name, hasError)
+		p.telemetry.RecordOperationDurationWithError(ctx, durationSec, reqModel, backend.Name, errorType)
 	}
 
 	// Evaluate policy rules
@@ -948,47 +950,59 @@ func (p *Proxy) forwardWithoutSession(w http.ResponseWriter, r *http.Request, ba
 	}
 }
 
-// handleStandard handles non-streaming requests. req is the request built for
-// backend; clientReq is the request as the client sent it, which failover
-// re-addresses to another backend.
-func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Request, sess *session.Session, backend *router.Backend) (int, int64) {
-	resp, err := backend.Transport.RoundTrip(req)
+// Keep the serving backend local to this request. Concurrent requests in
+// the same session can change its pin before metrics are emitted.
+type requestTarget struct {
+	backend, routed *router.Backend
+	model           string
+}
 
-	// Check for failover conditions
-	clientFormat := clientFormatOf(clientReq, backend)
+func (t requestTarget) servingModel() string {
+	if t.backend != t.routed {
+		if model, ok := ResolveFailoverModel(t.model, t.backend); ok {
+			return model
+		}
+	}
+	return t.model
+}
+
+func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Request, sess *session.Session, target *requestTarget, streaming bool) (int, int64) {
+	backend := target.backend
+	// A stream's headers arrive as soon as the backend starts answering, so
+	// a backend that has sent none within first_byte_timeout is hung. The
+	// limit travels with the request to every fallback tried for it.
+	if streaming && p.failover != nil && p.failover.IsEnabled() {
+		req = withFirstByteLimit(req, p.failover.FirstByteTimeout())
+	}
+	resp, err := roundTripWithin(backend.Transport, req)
+
+	// Nothing has reached the client yet, so a failed backend can still be
+	// swapped for a fallback before policy evaluation.
 	failureType := p.detectFailure(resp, err)
 	if failureType == FailureNone && unusableCrossFormatReply(resp) {
 		failureType = FailureServerError
 	}
 	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
-		statusCode, bytesOut, retried := p.attemptFailover(w, failoverRequest(req, clientReq), sess, backend, clientFormat, failureType)
-		if retried {
-			// The failed backend's reply was replaced; give its
-			// connection back.
+		clientFormat := clientFormatOf(clientReq, backend)
+		fallbackResp, fallbackBackend, ok := p.nextFailoverResponse(failoverRequest(req, clientReq), sess, backend, clientFormat, failureType, nil)
+		switch {
+		case ok:
 			closeResponse(resp)
-			return statusCode, bytesOut
+			resp, err, backend = fallbackResp, nil, fallbackBackend
+			target.backend = backend
+		case rateLimitedWithRetryAfter(resp):
+			// Nothing else could take it: relay the provider's own 429,
+			// Retry-After included, so the client waits as long as asked.
+		default:
+			closeResponse(resp)
+			slog.Warn("failover exhausted: no backend could serve the request",
+				"session_id", sess.ID,
+				"original_backend", backend.Name,
+				"failed_backends", sess.GetFailedBackends(),
+			)
+			return p.writeFailoverExhaustedResponse(w, clientFormat)
 		}
 	}
-	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() && !rateLimitedWithRetryAfter(resp) {
-		// Failover was attempted but never produced a usable response: every
-		// candidate was exhausted, skipped as model-incompatible (see
-		// ResolveFailoverModel), or an internal failover step failed. Do NOT
-		// fall through to forward the original failed backend's raw
-		// response - that would be byte-for-byte indistinguishable from
-		// failover being disabled and would silently hide that failover was
-		// attempted and gave up. Tell the client plainly instead.
-		if resp != nil {
-			_ = resp.Body.Close()
-		}
-		slog.Warn("failover exhausted: no backend could serve the request",
-			"session_id", sess.ID,
-			"original_backend", backend.Name,
-			"failed_backends", sess.GetFailedBackends(),
-		)
-		return p.writeFailoverExhaustedResponse(w, clientFormat)
-	}
-	// A rate limit nothing else could take is relayed below as the provider
-	// sent it, Retry-After included, so the client waits as long as asked.
 	translateReply(resp)
 
 	if err != nil {
@@ -1001,13 +1015,13 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// Copy response headers
-	for key, values := range resp.Header {
-		for _, value := range values {
-			w.Header().Add(key, value)
-		}
+	if streaming {
+		return p.writeStream(w, resp, sess, backend)
 	}
+	return p.writeStandard(w, resp, sess, backend)
+}
 
+func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend) (int, int64) {
 	// Read response body for logging/metrics
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -1079,6 +1093,13 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 	// Log response (truncated for large responses)
 	p.logResponse(sess.ID, responseBody)
 
+	// Copy response headers
+	for key, values := range resp.Header {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
+	}
+
 	// Write response
 	w.WriteHeader(resp.StatusCode)
 	if _, err := w.Write(responseBody); err != nil {
@@ -1088,56 +1109,7 @@ func (p *Proxy) handleStandard(w http.ResponseWriter, req, clientReq *http.Reque
 	return resp.StatusCode, int64(len(responseBody))
 }
 
-// handleStreaming handles streaming responses (SSE and NDJSON). req is the
-// request built for backend; clientReq is the request as the client sent it,
-// which failover re-addresses to another backend.
-func (p *Proxy) handleStreaming(w http.ResponseWriter, req, clientReq *http.Request, sess *session.Session, backend *router.Backend) (int, int64) {
-	// A stream's headers arrive as soon as the backend starts answering, so
-	// a backend that has sent none within first_byte_timeout is hung. The
-	// limit travels with the request to every fallback tried for it.
-	if p.failover != nil && p.failover.IsEnabled() {
-		req = withFirstByteLimit(req, p.failover.FirstByteTimeout())
-	}
-	resp, err := roundTripWithin(backend.Transport, req)
-
-	// Nothing has reached the client yet, so a failed backend can still be
-	// swapped for a fallback whose stream is relayed in its place.
-	failureType := p.detectFailure(resp, err)
-	if failureType == FailureNone && unusableCrossFormatReply(resp) {
-		failureType = FailureServerError
-	}
-	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
-		clientFormat := clientFormatOf(clientReq, backend)
-		fallbackResp, fallbackBackend, ok := p.nextFailoverResponse(failoverRequest(req, clientReq), sess, backend, clientFormat, failureType, nil)
-		switch {
-		case ok:
-			closeResponse(resp)
-			resp, err, backend = fallbackResp, nil, fallbackBackend
-		case rateLimitedWithRetryAfter(resp):
-			// Nothing else could take it: relay the provider's own 429,
-			// Retry-After included, so the client waits as long as asked.
-		default:
-			closeResponse(resp)
-			slog.Warn("failover exhausted: no backend could serve the stream",
-				"session_id", sess.ID,
-				"original_backend", backend.Name,
-				"failed_backends", sess.GetFailedBackends(),
-			)
-			return p.writeFailoverExhaustedResponse(w, clientFormat)
-		}
-	}
-	translateReply(resp)
-
-	if err != nil {
-		slog.Error("backend request failed",
-			"session_id", sess.ID,
-			"error", err,
-		)
-		http.Error(w, "Backend unavailable", http.StatusBadGateway)
-		return http.StatusBadGateway, 0
-	}
-	defer func() { _ = resp.Body.Close() }()
-
+func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend) (int, int64) {
 	// Determine streaming format from content type
 	contentType := resp.Header.Get("Content-Type")
 	isSSE := strings.Contains(contentType, "text/event-stream")
@@ -1152,6 +1124,11 @@ func (p *Proxy) handleStreaming(w http.ResponseWriter, req, clientReq *http.Requ
 
 	// Determine streaming scan mode from config
 	streamingMode := p.config.Policy.Streaming.Mode
+	// Tool names and arguments can span multiple events. Decide on the
+	// complete call before releasing any part of it to the client.
+	if p.policy.HasBlockingToolRules() && !p.policy.IsAuditMode() {
+		streamingMode = "buffered"
+	}
 	if streamingMode == "" {
 		streamingMode = "chunked" // Default to low-latency chunked mode
 	}
@@ -1170,37 +1147,39 @@ func (p *Proxy) handleStreaming(w http.ResponseWriter, req, clientReq *http.Requ
 	}
 }
 
+func (p *Proxy) streamBufferLimit() int {
+	if n := p.config.Policy.Streaming.MaxBufferSize; n > 0 {
+		return n
+	}
+	return 10 << 20
+}
+
 // handleStreamingWithBuffer accumulates the full response before sending
 // Used when block/terminate response rules are configured (adds latency)
 func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool) (int, int64) {
-	// Accumulate entire response before sending
-	var buffer bytes.Buffer
-	buf := make([]byte, streamReadBufSize)
-
-	for {
-		// Check if session was killed during buffering
-		select {
-		case <-sess.KillChan():
-			slog.Warn("streaming aborted during buffering: session killed", "session_id", sess.ID)
-			return resp.StatusCode, int64(buffer.Len())
-		default:
-		}
-
-		n, err := resp.Body.Read(buf)
-		if n > 0 {
-			buffer.Write(buf[:n])
-		}
-		if err != nil {
-			if err != io.EOF {
-				slog.Error("error reading stream for buffering",
-					"session_id", sess.ID,
-					"error", err,
-				)
-			}
-			break
-		}
+	limit := p.streamBufferLimit()
+	timeout := p.config.Policy.Streaming.BufferTimeout
+	if timeout <= 0 {
+		timeout = 60
 	}
-
+	// Closing the upstream body interrupts a stalled Read, including a
+	// translated stream. Never release partially scanned content on failure.
+	timer := time.AfterFunc(time.Duration(timeout)*time.Second, func() { _ = resp.Body.Close() })
+	var buffer bytes.Buffer
+	n, err := io.Copy(&buffer, io.LimitReader(resp.Body, int64(limit)+1))
+	if !timer.Stop() {
+		http.Error(w, "Backend stream timed out", http.StatusGatewayTimeout)
+		return http.StatusGatewayTimeout, 0
+	}
+	select {
+	case <-sess.KillChan():
+		return resp.StatusCode, 0
+	default:
+	}
+	if err != nil || n > int64(limit) {
+		http.Error(w, "Unable to buffer backend stream", http.StatusBadGateway)
+		return http.StatusBadGateway, 0
+	}
 	responseBody := buffer.String()
 
 	// A streaming request can be answered with one JSON body.
@@ -1239,7 +1218,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 
 	// Evaluate tool calls in buffered streaming response
 	if p.policy != nil && len(responseBody) > 0 {
-		if toolCalls := ExtractToolCallsFromResponse([]byte(responseBody)); len(toolCalls) > 0 {
+		if toolCalls := streamedToolCalls(buffer.Bytes(), isSSE); len(toolCalls) > 0 {
 			for _, tc := range toolCalls {
 				sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 			}
@@ -1313,7 +1292,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	if overlapSize <= 0 {
 		overlapSize = 1024
 	}
-	scanner := p.policy.NewStreamingScanner(sess.ID, overlapSize)
+	scanner := p.policy.NewStreamingScanner(sess.ID, min(overlapSize, p.streamBufferLimit()))
 
 	var totalBytes int64
 	var chunks []string // For logging and capture
@@ -1428,6 +1407,14 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 
 	// Reconstruct response once for capture and flagging
 	reconstructed := joinChunks(chunks)
+	// Blocking tool rules use the buffered path. Flag-only rules can be
+	// evaluated after delivery, once the call fragments are available.
+	if calls := streamedToolCalls([]byte(reconstructed), isSSE); len(calls) > 0 {
+		for _, tc := range calls {
+			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+		}
+		p.policy.EvaluateToolCalls(sess.ID, proxyToolCallsToPolicyToolCalls(calls))
+	}
 
 	// Capture response for capture-all mode
 	if p.captureAll && p.captureBuffer != nil {
@@ -1488,7 +1475,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 			slog.Warn("streaming aborted: session killed", "session_id", sess.ID)
 			// Record tool calls on live session before async goroutine
 			abortContent := joinChunks(chunks)
-			if toolCalls := ExtractToolCallsFromResponse([]byte(abortContent)); len(toolCalls) > 0 {
+			if toolCalls := streamedToolCalls([]byte(abortContent), isSSE); len(toolCalls) > 0 {
 				for _, tc := range toolCalls {
 					sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 				}
@@ -1558,7 +1545,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 
 	// Record tool calls on the live session before launching the async goroutine
 	// to avoid mutating session state from a detached goroutine
-	if toolCalls := ExtractToolCallsFromResponse([]byte(responseContent)); len(toolCalls) > 0 {
+	if toolCalls := streamedToolCalls([]byte(responseContent), isSSE); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
 			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 		}
@@ -1603,7 +1590,7 @@ func (p *Proxy) asyncScanResponse(sessionID string, sessSnap *session.Session, b
 	// below, like EvaluateResponseContent above, but the calls skip
 	// temporal correlation: a late batch must not re-create the ended
 	// session's tool correlation state.
-	if toolCalls := ExtractToolCallsFromResponse([]byte(content)); len(toolCalls) > 0 {
+	if toolCalls := streamedToolCalls([]byte(content), false); len(toolCalls) > 0 {
 		policyToolCalls := proxyToolCallsToPolicyToolCalls(toolCalls)
 		evaluate := p.policy.EvaluateToolCalls
 		if !p.sessionActive(sessionID, sessSnap) {
@@ -1946,55 +1933,6 @@ func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *
 	}
 	slog.Debug("request sent to the session's pinned backend", "session_id", sess.ID, "routed", routed.Name, "pinned", name)
 	return pinned, pinnedBody, true
-}
-
-// attemptFailover tries to failover to another backend after a failure and
-// writes the first successful fallback's response, buffered, to w.
-// Returns (statusCode, bytesOut, retried); retried is false when no fallback
-// could serve the request and nothing was written.
-func (p *Proxy) attemptFailover(w http.ResponseWriter, originalReq *http.Request, sess *session.Session, failedBackend *router.Backend, clientFormat string, failureType FailureType) (int, int64, bool) {
-	resp, fallbackBackend, ok := p.nextFailoverResponse(originalReq, sess, failedBackend, clientFormat, failureType, nil)
-	if !ok {
-		return 0, 0, false
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	// Copy response headers
-	for key, values := range resp.Header {
-		for _, value := range values {
-			w.Header().Add(key, value)
-		}
-	}
-
-	// Read and process response
-	responseBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		slog.Error("failed to read failover response",
-			"session_id", sess.ID,
-			"error", err,
-		)
-		http.Error(w, "Failed to read backend response", http.StatusBadGateway)
-		return http.StatusBadGateway, 0, true
-	}
-
-	sess.AddBytes(0, int64(len(responseBody)))
-
-	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp)
-
-	// Write response
-	w.WriteHeader(resp.StatusCode)
-	if _, err := w.Write(responseBody); err != nil {
-		slog.Warn("write failed", "session_id", sess.ID, "error", err)
-	}
-
-	slog.Info("failover request completed",
-		"session_id", sess.ID,
-		"backend", fallbackBackend.Name,
-		"status", resp.StatusCode,
-		"bytes", len(responseBody),
-	)
-
-	return resp.StatusCode, int64(len(responseBody)), true
 }
 
 // apiFormat names the wire API a backend type speaks. A backend serves
