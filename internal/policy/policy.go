@@ -1572,11 +1572,18 @@ func (e *Engine) evaluateContentWithTarget(sessionID, content string, target Rul
 // evaluateContentEntropy checks if content has anomalously high Shannon entropy,
 // which indicates obfuscated/encoded content (base64, hex) evading regex patterns.
 func (e *Engine) evaluateContentEntropy(content string, rule Rule, source *ContentSource, redactSource bool) *Violation {
+	e.mu.RLock()
+	maxCaptureSize := e.maxCaptureSize
+	e.mu.RUnlock()
+	return entropyViolation(ShannonEntropy([]byte(content)), int64(len(content)), rule, source, redactSource, maxCaptureSize)
+}
+
+func entropyViolation(entropy float64, size int64, rule Rule, source *ContentSource, redactSource bool, maxCaptureSize int) *Violation {
 	minSamples := rule.MinSamples
 	if minSamples <= 0 {
 		minSamples = 50
 	}
-	if len(content) < minSamples {
+	if size < int64(minSamples) {
 		return nil
 	}
 
@@ -1585,7 +1592,6 @@ func (e *Engine) evaluateContentEntropy(content string, rule Rule, source *Conte
 		threshold = 5.5
 	}
 
-	entropy := ShannonEntropy([]byte(content))
 	if entropy <= threshold {
 		return nil
 	}
@@ -1602,7 +1608,7 @@ func (e *Engine) evaluateContentEntropy(content string, rule Rule, source *Conte
 	if source != nil {
 		v.SourceRole = source.Role
 		v.MessageIndex = source.MessageIndex
-		v.SourceContent = recordedSourceContent(redactSource, source.Content, e.maxCaptureSize)
+		v.SourceContent = recordedSourceContent(redactSource, source.Content, maxCaptureSize)
 		v.EffectiveSeverity = effectiveSeverity(rule.Severity, source.Role)
 	} else {
 		v.EffectiveSeverity = rule.Severity
@@ -1619,26 +1625,34 @@ func ruleAppliesToTarget(ruleTarget RuleTarget, evaluationTarget RuleTarget) boo
 	return ruleTarget == evaluationTarget
 }
 
-// HasBlockingResponseRules returns true if any response rules have block/terminate action
+// HasBlockingResponseRules reports whether any response rule can block or terminate.
 func (e *Engine) HasBlockingResponseRules() bool {
-	e.mu.RLock()
-	compiledRules := e.compiledRules
-	toolRules := e.compiledToolRules
-	e.mu.RUnlock()
+	blocking, _ := e.ResponseScanRequirements()
+	return blocking
+}
 
-	for _, cr := range compiledRules {
-		if ruleAppliesToTarget(cr.Target, RuleTargetResponse) {
-			if cr.Action == "block" || cr.Action == "terminate" {
-				return true
-			}
+// ResponseScanRequirements reads one configuration snapshot. Entropy depends
+// on the whole reply and tool calls can span events, so enforcement of either
+// needs the complete response before headers are committed.
+func (e *Engine) ResponseScanRequirements() (blocking, buffer bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, rule := range e.rules {
+		if rule.Type == RuleTypeContentEntropy && ruleAppliesToTarget(rule.Target, RuleTargetResponse) && (rule.Action == "block" || rule.Action == "terminate") {
+			return true, !e.auditMode
 		}
 	}
-	for _, cr := range toolRules {
-		if cr.Action == "block" || cr.Action == "terminate" {
-			return true
+	for _, rule := range e.compiledToolRules {
+		if rule.Action == "block" || rule.Action == "terminate" {
+			return true, !e.auditMode
 		}
 	}
-	return false
+	for _, rule := range e.compiledRules {
+		if ruleAppliesToTarget(rule.Target, RuleTargetResponse) && (rule.Action == "block" || rule.Action == "terminate") {
+			return true, false
+		}
+	}
+	return false, false
 }
 
 // IsAuditMode returns true if the engine is in audit (dry-run) mode
@@ -3042,7 +3056,7 @@ type StreamingScanner struct {
 	overlapBuf   []byte
 	overlapSize  int
 	totalScanned int64
-	fullContent  []byte // Accumulated content for entropy evaluation on Finalize
+	frequency    [256]int // Exact byte counts for full-stream entropy.
 }
 
 // NewStreamingScanner creates a scanner for chunked response scanning
@@ -3092,8 +3106,9 @@ func (s *StreamingScanner) ScanChunk(chunk []byte) *ContentCheckResult {
 		}
 	}
 
-	// Accumulate full content for entropy evaluation on Finalize
-	s.fullContent = append(s.fullContent, chunk...)
+	for _, b := range chunk {
+		s.frequency[b]++
+	}
 
 	s.totalScanned += int64(len(chunk))
 	return result
@@ -3104,7 +3119,7 @@ func (s *StreamingScanner) ScanChunk(chunk []byte) *ContentCheckResult {
 func (s *StreamingScanner) Finalize() *ContentCheckResult {
 	// Run entropy evaluation on the full accumulated content
 	var entropyResult *ContentCheckResult
-	if len(s.fullContent) > 0 {
+	if s.totalScanned > 0 {
 		entropyResult = s.evaluateEntropy()
 	}
 
@@ -3125,7 +3140,7 @@ func (s *StreamingScanner) evaluateEntropy() *ContentCheckResult {
 	s.engine.mu.RUnlock()
 
 	var result *ContentCheckResult
-	content := string(s.fullContent)
+	entropy := frequencyEntropy(&s.frequency, s.totalScanned)
 	for _, rule := range rules {
 		if rule.Type != RuleTypeContentEntropy {
 			continue
@@ -3133,7 +3148,7 @@ func (s *StreamingScanner) evaluateEntropy() *ContentCheckResult {
 		if !ruleAppliesToTarget(rule.Target, RuleTargetResponse) {
 			continue
 		}
-		if v := s.engine.evaluateContentEntropy(content, rule, nil, false); v != nil {
+		if v := entropyViolation(entropy, s.totalScanned, rule, nil, false, 0); v != nil {
 			if result == nil {
 				result = &ContentCheckResult{}
 			}
@@ -3177,7 +3192,7 @@ func (s *StreamingScanner) TotalScanned() int64 {
 // Reset clears the scanner state for reuse
 func (s *StreamingScanner) Reset() {
 	s.overlapBuf = s.overlapBuf[:0]
-	s.fullContent = s.fullContent[:0]
+	s.frequency = [256]int{}
 	s.totalScanned = 0
 }
 

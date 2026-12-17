@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -274,6 +275,9 @@ func Uninstall(o UninstallOptions) (removed, kept []string, err error) {
 				return nil, nil, err
 			}
 		}
+		if err := checkPurgeHome(o.Home); err != nil {
+			return nil, nil, err
+		}
 	}
 	if o.Service != nil {
 		existed := o.Service.fileExists()
@@ -341,24 +345,58 @@ func Uninstall(o UninstallOptions) (removed, kept []string, err error) {
 	return removed, kept, nil
 }
 
-// purgeHome deletes what ELIDA keeps in its home folder, by name, and then
-// the folder itself if that left it empty. It never deletes the folder
-// recursively: a file ELIDA did not create stays, and left reports that.
+// Check the home before stopping the service or removing the installed binary.
+// The generated config survives a previous uninstall that removed install.json.
+func checkPurgeHome(h Home) error {
+	for _, dir := range []string{h.Dir, h.DataDir(), h.LogDir()} {
+		st, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("refusing to purge ELIDA_HOME: %s is not a real directory", dir)
+		}
+	}
+	if _, err := os.Lstat(h.Dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if st, err := os.Lstat(h.ConfigPath()); err != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("refusing to purge ELIDA_HOME: expected a regular file at %s", h.ConfigPath())
+	}
+	file, err := os.Open(h.ConfigPath()) // #nosec G304 G703 -- the selected ELIDA home
+	if err != nil {
+		return fmt.Errorf("cannot verify ELIDA_HOME: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	const marker = "# ELIDA configuration for this computer."
+	header := make([]byte, len(marker))
+	if _, err := io.ReadFull(file, header); err != nil || string(header) != marker {
+		return fmt.Errorf("refusing to purge ELIDA_HOME: %s lacks the elida init header", h.ConfigPath())
+	}
+	return nil
+}
+
+// Never recursively delete a shared data or logs directory.
 func purgeHome(h Home) (left bool, err error) {
-	for _, file := range []string{h.ConfigPath(), h.InstallInfoPath()} {
+	db := h.DBPath()
+	for _, file := range []string{db, db + "-wal", db + "-shm", db + "-journal", h.LogPath(), h.LogPath() + ".1", h.StderrLogPath(), h.InstallInfoPath(), h.ConfigPath()} {
 		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return false, fmt.Errorf("removing %s: %w", file, err)
 		}
 	}
-	for _, dir := range []string{h.DataDir(), h.LogDir()} {
-		if err := os.RemoveAll(dir); err != nil {
-			return false, fmt.Errorf("removing %s: %w", dir, err)
+	for _, dir := range []string{h.DataDir(), h.LogDir(), h.Dir} {
+		if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+				left = true
+				continue
+			}
+			return left, fmt.Errorf("removing %s: %w", dir, err)
 		}
 	}
-	if err := os.Remove(h.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return true, nil // not empty: something that is not ELIDA's is in it
-	}
-	return false, nil
+	return left, nil
 }
 
 // samePath reports whether two paths name the same file. An empty path
@@ -509,7 +547,7 @@ func runUninstall(args []string, _ string, stdout, stderr io.Writer) int {
 func purgeRefusal(dir, userHome, bin string) error {
 	refuse := func(why string) error {
 		return fmt.Errorf("refusing to purge %q: ELIDA_HOME %s, so it holds more than ELIDA.\n"+
-			"  Delete ELIDA's files there yourself: config.yaml, install.json, data, logs", dir, why)
+			"  Delete ELIDA's files there yourself: config.yaml, install.json, and ELIDA's database and log files", dir, why)
 	}
 	if !filepath.IsAbs(dir) {
 		return refuse("is not a full path")

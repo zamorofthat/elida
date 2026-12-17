@@ -420,6 +420,7 @@ func TestUninstallRemovesFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.calls = nil
+		r.replies["launchctl print"] = fakeReply{out: "Could not find service", err: errors.New("exit status 113")}
 		if err := s.Uninstall(); err != nil {
 			t.Fatalf("%s: %v", goos, err)
 		}
@@ -587,5 +588,64 @@ func TestStopWaitsForTheServiceToUnload(t *testing.T) {
 	}
 	if _, isLoaded := s.loaded(); isLoaded {
 		t.Error("Stop returned before the service was unloaded")
+	}
+}
+
+func TestUninstallKeepsUnitOnStopFailure(t *testing.T) {
+	for _, osName := range []string{"linux", "darwin"} {
+		s, r := testService(t, osName)
+		if _, err := s.Install(); err != nil {
+			t.Fatal(err)
+		}
+		for _, cmd := range []string{"launchctl bootout", "systemctl --user disable"} {
+			r.replies[cmd] = fakeReply{err: errors.New("denied")}
+		}
+		if err := s.Uninstall(); err == nil {
+			t.Errorf("%s ignored stop failure", osName)
+		}
+		if _, err := os.Stat(s.UnitPath()); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestUninstallRequiresConfirmedShutdown(t *testing.T) {
+	s, r := testService(t, "darwin")
+	if _, err := s.Install(); err != nil {
+		t.Fatal(err)
+	}
+	r.replies["launchctl bootout"] = fakeReply{err: errors.New("denied")}
+	r.replies["launchctl print"] = fakeReply{err: errors.New("denied")}
+	if err := s.Uninstall(); err == nil {
+		t.Fatal("treated an inaccessible service as unloaded")
+	}
+}
+
+// The installer smoke test uses a temporary HOME. The systemd user manager
+// still searches the login home, so the file can exist without a loaded unit.
+func TestUninstallAfterSystemdCouldNotEnableUnit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		state       fakeReply
+		wantRemoved bool
+	}{
+		{"missing and inactive", fakeReply{out: "LoadState=not-found\nActiveState=inactive\n"}, true},
+		{"still active", fakeReply{out: "ActiveState=active\nLoadState=not-found\n"}, false},
+		{"loaded", fakeReply{out: "LoadState=loaded\nActiveState=inactive\n"}, false},
+		{"manager unavailable", fakeReply{err: errors.New("no bus")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, r := testService(t, "linux")
+			r.replies["systemctl --user enable --now elida.service"] = fakeReply{out: "Failed to enable unit: Unit elida.service does not exist", err: errors.New("exit status 1")}
+			if _, err := svc.Install(); err == nil || !svc.fileExists() {
+				t.Fatalf("expected a failed install with a unit file, got %v", err)
+			}
+			r.replies["systemctl --user disable --now elida.service"] = fakeReply{out: "Failed to disable unit: Unit elida.service does not exist", err: errors.New("exit status 1")}
+			r.replies["systemctl --user show --property=LoadState,ActiveState elida.service"] = tc.state
+			err := svc.Uninstall()
+			if (err == nil) != tc.wantRemoved || svc.fileExists() == tc.wantRemoved {
+				t.Fatalf("uninstall error = %v, unit remains = %v", err, svc.fileExists())
+			}
+		})
 	}
 }
