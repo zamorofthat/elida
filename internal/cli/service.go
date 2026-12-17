@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -288,6 +289,15 @@ func (s *Service) fileExists() bool {
 	return err == nil
 }
 
+func (s *Service) systemdUnitAbsent() bool {
+	out, err := s.systemctl("show", "--property=LoadState,ActiveState", systemdUnit)
+	if err != nil {
+		return false
+	}
+	properties := strings.Split(out, "\n")
+	return slices.Contains(properties, "LoadState=not-found") && slices.Contains(properties, "ActiveState=inactive")
+}
+
 // Uninstall stops the service and removes its file. It is not an error if
 // the service was never installed.
 func (s *Service) Uninstall() error {
@@ -316,7 +326,9 @@ func (s *Service) Uninstall() error {
 			time.Sleep(unloadPoll)
 		}
 	} else if installed {
-		if out, err := s.systemctl("disable", "--now", systemdUnit); err != nil {
+		// A failed enable can leave a file outside the user manager's
+		// search path. Only a confirmed absent, inactive unit is safe to ignore.
+		if out, err := s.systemctl("disable", "--now", systemdUnit); err != nil && !s.systemdUnitAbsent() {
 			return fmt.Errorf("disabling the service: %w: %s", err, strings.TrimSpace(out))
 		}
 	}
