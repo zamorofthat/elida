@@ -17,6 +17,10 @@ builds:
       - GOEXPERIMENT={{ if and (eq .Os "linux") (eq .Arch "amd64") }}simd{{ end }}
     flags:
       - -trimpath
+    # The binary, and everything packed around it below, carries the commit's
+    # time and not the build's, so two builds of one commit give the same
+    # archives and packages.
+    mod_timestamp: "{{ .CommitTimestamp }}"
     ldflags:
       - -s -w -X main.Version={{.Version}}
     goos:
@@ -37,10 +41,18 @@ archives:
       - goos: windows
         formats:
           - zip
+    builds_info:
+      mtime: "{{ .CommitDate }}"
     files:
-      - README.md
-      - LICENSE
-      - configs/elida.yaml
+      - src: README.md
+        info:
+          mtime: "{{ .CommitDate }}"
+      - src: LICENSE
+        info:
+          mtime: "{{ .CommitDate }}"
+      - src: configs/elida.yaml
+        info:
+          mtime: "{{ .CommitDate }}"
       # Model assets ship beside the binary under models/injection/. The
       # operator points decision.model_path at them, or uses the Docker
       # image where they are already at /etc/elida/models/injection. The
@@ -49,6 +61,8 @@ archives:
       - src: models/injection/*
         dst: models/injection
         strip_parent: true
+        info:
+          mtime: "{{ .CommitDate }}"
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
 
 sboms:
@@ -84,10 +98,13 @@ nfpms:
     formats:
       - deb
       - rpm
+    mtime: "{{ .CommitDate }}"
     contents:
       - src: configs/elida.yaml
         dst: /etc/elida/elida.yaml
         type: config
+        file_info:
+          mtime: "{{ .CommitDate }}"
 
 # Homebrew cask for macOS, published to the zamorofthat/homebrew-tap
 # repository: brew install --cask zamorofthat/tap/elida
