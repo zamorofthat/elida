@@ -1200,15 +1200,16 @@ func (h *Handler) getSessionTurns(w http.ResponseWriter, r *http.Request, id str
 		}
 	}
 
-	// Add tool calls
+	// Add tool calls. Their arguments and results are content the model or a
+	// tool produced, so they are redacted here like the messages above.
 	for _, tc := range snap.ToolCallHistory {
 		turns = append(turns, TurnEntry{
 			Timestamp: tc.Timestamp,
 			Type:      "tool_call",
 			ToolName:  tc.ToolName,
 			ToolType:  tc.ToolType,
-			Arguments: tc.Arguments,
-			Result:    tc.Result,
+			Arguments: h.redactArguments(tc.Arguments),
+			Result:    h.redactText(tc.Result),
 		})
 	}
 
@@ -1252,6 +1253,32 @@ func (h *Handler) getSessionTurns(w http.ResponseWriter, r *http.Request, id str
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// redactText applies the handler's redactor to served text, if there is one.
+func (h *Handler) redactText(text string) string {
+	if h.redactor == nil || text == "" {
+		return text
+	}
+	return h.redactor.RedactBody(text)
+}
+
+// redactArguments returns a tool call's arguments with every string value
+// redacted. The recorded arguments are not changed. If they cannot be
+// rebuilt after redaction they are withheld rather than served raw.
+func (h *Handler) redactArguments(args map[string]any) map[string]any {
+	if h.redactor == nil || len(args) == 0 {
+		return args
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return map[string]any{"redaction_error": "arguments withheld"}
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(h.redactor.RedactBody(string(raw))), &out); err != nil {
+		return map[string]any{"redaction_error": "arguments withheld"}
+	}
+	return out
 }
 
 // sortTurns sorts turn entries by timestamp (ascending).
