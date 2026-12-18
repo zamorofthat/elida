@@ -71,7 +71,7 @@ version_of() { "$@" 2>/dev/null | head -n 1 || true; }
   echo "# tools"
   echo "go=$(version_of go version)"
   echo "goreleaser=$(goreleaser --version 2>/dev/null | grep -E '^GitVersion' | tr -s ' ' | cut -d' ' -f2 || true)"
-  echo "syft=$(version_of syft version -o text | tr -s ' ')"
+  echo "syft=$(syft version 2>/dev/null | grep -E '^Version' | tr -s ' ' | cut -d' ' -f2 || true)"
   echo "bun=$(version_of bun --version)"
   echo
   echo "# sha256 of every packaged file"
