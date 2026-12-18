@@ -43,6 +43,8 @@ wired() { # <file> <text> <what>
 }
 
 release=.github/workflows/release.yml
+# The workflow's own text is searched for, so the variable must not expand here.
+# shellcheck disable=SC2016
 wired "$release" 'scripts/release-channels.sh "$GITHUB_REF_NAME"' "the release workflow asks the rule about its tag"
 wired "$release" "type=raw,value=latest,enable=\${{ steps.channels.outputs.stable == 'true' }}" "Docker latest is written for a stable tag only"
 wired .goreleaser.yaml '(not .Prerelease)' "the Homebrew cask is not uploaded for a prerelease"

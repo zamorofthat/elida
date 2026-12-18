@@ -59,7 +59,20 @@ stop_elida() {
     elida_pid=""
   fi
 }
+show_logs() {
+  for log in "$work"/*.log; do
+    [ -f "$log" ] && { echo "--- $(basename "$log") (last lines)" >&2; tail -n 40 "$log" >&2; }
+  done
+}
+reported=""
 cleanup() {
+  status=$?
+  # A command that fails under `set -e` stops the script without a word.
+  # Say so, and show what ELIDA logged, so the run can be diagnosed.
+  if [ "$status" -ne 0 ] && [ -z "$reported" ]; then
+    echo "FAIL  the script stopped with exit $status after: ${last_step:-start}" >&2
+    show_logs
+  fi
   stop_elida
   if [ -n "$mock_pid" ]; then
     kill "$mock_pid" 2>/dev/null || true
@@ -69,12 +82,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-pass() { echo "ok    $1"; }
+last_step=""
+pass() { last_step=$1; echo "ok    $1"; }
 fail() {
+  reported=yes
   echo "FAIL  $1" >&2
-  for log in "$work"/*.log; do
-    [ -f "$log" ] && { echo "--- $(basename "$log") (last lines)" >&2; tail -n 15 "$log" >&2; }
-  done
+  show_logs
   exit 1
 }
 
@@ -111,6 +124,8 @@ socks = [socket.socket() for _ in range(5)]
 for s in socks: s.bind(("127.0.0.1", 0))
 print(" ".join(str(s.getsockname()[1]) for s in socks))
 for s in socks: s.close()')
+# The ports are space separated on purpose: one argument each.
+# shellcheck disable=SC2086
 set -- $ports
 mock_port=$1 proxy_port=$2 control_port=$3 restored_proxy_port=$4 restored_control_port=$5
 
@@ -142,8 +157,15 @@ class Handler(BaseHTTPRequestHandler):
 
 ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
 PY
-python3 -I "$work/mock.py" "$mock_port" &
+python3 -I "$work/mock.py" "$mock_port" > "$work/mock.log" 2>&1 &
 mock_pid=$!
+# Wait for it to listen: a request sent first would be answered by nobody.
+i=0
+until python3 -I -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1).close()' "$mock_port" 2>/dev/null; do
+  i=$((i + 1))
+  [ "$i" -lt 100 ] || fail "the stand-in model API did not start"
+  sleep 0.1
+done
 
 # write_config <home> <proxy port>: the control port in the file is wrong on
 # purpose. ELIDA_CONTROL_LISTEN corrects it, so the control API is reachable
@@ -198,8 +220,8 @@ send() {
   code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$1/v1/messages" \
     -H "X-Session-ID: $2" -H 'content-type: application/json' \
     -H 'x-api-key: synthetic-not-a-key' -H 'anthropic-version: 2023-06-01' \
-    -d "{\"model\":\"claude-synthetic\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"$3\"}]}")
-  [ "$code" = 200 ] || fail "request for session $2 returned $code"
+    -d "{\"model\":\"claude-synthetic\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"$3\"}]}") || true
+  [ "$code" = 200 ] || fail "request for session $2 returned ${code:-nothing} (000 means no reply within 20s)"
 }
 
 get() { curl -fsS -m 20 "http://127.0.0.1:$1$2"; }
