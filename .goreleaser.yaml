@@ -94,14 +94,15 @@ nfpms:
 #
 # The upload is skipped while HOMEBREW_TAP_TOKEN is empty, so a release never
 # fails for lack of a tap; the cask file is still generated (and checked by
-# the release-dry-run CI job).
+# the release-dry-run CI job). It is also skipped for a prerelease tag, so
+# `brew upgrade` never moves a stable install onto a candidate.
 homebrew_casks:
   - name: elida
     repository:
       owner: zamorofthat
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
-    skip_upload: '{{ if .Env.HOMEBREW_TAP_TOKEN }}false{{ else }}true{{ end }}'
+    skip_upload: '{{ if and .Env.HOMEBREW_TAP_TOKEN (not .Prerelease) }}false{{ else }}true{{ end }}'
     homepage: https://github.com/zamorofthat/elida
     description: AI proxy with session tracking, policy engine, and observability
     license: Apache-2.0
