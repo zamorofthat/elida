@@ -93,7 +93,7 @@ elida uninstall           # keeps ~/.elida (config and history)
 elida uninstall --purge   # removes that too
 ```
 
-It prints everything it removed and everything it kept. `--purge` deletes ELIDA's own files (`config.yaml`, `install.json`, `data/`, `logs/`) and then the folder if that left it empty; it refuses outright if `ELIDA_HOME` is your home folder or a folder above it.
+It prints everything it removed and everything it kept. `--purge` deletes ELIDA's own files (`config.yaml`, `settings.yaml`, `install.json`, `data/`, `logs/`) and then the folder if that left it empty; it refuses outright if `ELIDA_HOME` is your home folder or a folder above it.
 
 With Homebrew, `brew uninstall --cask elida` removes the command and the background service and keeps `~/.elida`; add `--zap` to remove that too.
 

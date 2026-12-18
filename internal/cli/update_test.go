@@ -628,3 +628,28 @@ func TestPurgeRefusesUnknownConfig(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// settings.yaml is ELIDA's own file: it holds what was saved from the
+// dashboard, beside config.yaml. A purge that leaves it leaves the whole home
+// folder behind and reports it as holding something that is not ELIDA's.
+func TestPurgeRemovesTheSavedSettings(t *testing.T) {
+	o, _ := uninstallFixture(t, MethodScript)
+	settings := o.Home.SettingsPath()
+	if filepath.Dir(settings) != o.Home.Dir {
+		t.Fatalf("settings path %s is not in the home folder %s", settings, o.Home.Dir)
+	}
+	if err := os.WriteFile(settings, []byte("policy:\n  disabled_rules: [recursive_prompt]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o.Purge = true
+	_, kept, err := Uninstall(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(settings); statErr == nil {
+		t.Error("--purge left settings.yaml")
+	}
+	if _, statErr := os.Stat(o.Home.Dir); statErr == nil {
+		t.Errorf("--purge left the home folder although only ELIDA's files were in it (kept: %q)", kept)
+	}
+}
