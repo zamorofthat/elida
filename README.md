@@ -13,8 +13,8 @@ Think Session Border Controller (SBC) from telecom — but instead of managing V
 ---
 
 - **Kill runaway agents mid-session** — one API call terminates a session instantly
-- **40+ OWASP LLM Top 10 rules** — prompt injection, PII leaks, tool abuse, all caught in-line
-- **Session-aware failover** — carry a session over to another backend when its own fails, across providers too: Claude Code can keep working on an OpenAI-compatible or local model, with its requests and replies translated
+- **OWASP LLM Top 10 rules** — prompt injection, PII leaks and tool abuse checked in-line; the standard preset flags most request-side matches and blocks credential leaks and dangerous tool calls
+- **Session-aware failover (opt-in)** — carry a session over to another backend when its own fails, across providers too: Claude Code can keep working on an OpenAI-compatible or local model, with its requests and replies translated
 - **AI Session Detail Records** — reconstruct full human/agent session timelines, not just isolated tool calls
 - **Real-time dashboard** — watch every request, token burn, and policy violation as it happens
 
@@ -76,12 +76,12 @@ Every request flows through session tracking and policy evaluation before reachi
 - **Session-aware routing** — sticky sessions across multi-backend configurations
 
 ### Security
-- **40+ policy rules** mapped to OWASP LLM Top 10 categories
-- **Prompt injection detection** (LLM01) — pattern-based request scanning
+- **Policy rules** mapped to OWASP LLM Top 10 categories; each rule flags, blocks or terminates
+- **Prompt injection detection** (LLM01) — pattern-based request scanning; flagged, not blocked, in the standard preset
 - **PII and credential detection** (LLM06) — block sensitive data in responses
 - **Tool abuse prevention** (LLM07/08) — block dangerous tool calls
 - **Risk ladder** — progressive escalation: log → flag → throttle → block → kill
-- **Policy presets** — `minimal` (8 rules), `standard` (38), `strict` (46)
+- **Policy presets** — `minimal` (7 rules), `standard` (37), `strict` (55), plus `mcp` and `coding-agent`
 
 ### Observability
 - **OpenTelemetry** — traces, metrics, and logs via OTLP
@@ -137,7 +137,7 @@ backends:
     models: ["gpt-*", "o*"]
 ```
 
-See the [Configuration Guide](docs/CONFIGURATION.md) for full options.
+See the [Configuration Guide](docs/configuration.md) for full options.
 
 ## Client Examples
 
@@ -172,24 +172,24 @@ curl http://localhost:9090/control/flagged
 curl http://localhost:9090/control/events
 ```
 
-See the [API Reference](docs/API.md) for all endpoints.
+See the [API Reference](docs/api.md) for all endpoints.
 
 ## Documentation
 
 | Guide | Description |
 |-------|-------------|
-| [Getting Started](docs/GETTING_STARTED.md) | Step-by-step tutorial |
-| [Configuration](docs/CONFIGURATION.md) | YAML and environment variable options |
-| [API Reference](docs/API.md) | Control API endpoints |
-| [Policy Rules](docs/POLICY_RULES_REFERENCE.md) | All 40+ built-in security rules |
-| [Architecture](docs/ARCHITECTURE.md) | Technical deep-dive and SBC analogy |
-| [Telco Controls](docs/TELCO_CONTROLS.md) | Risk ladder, token tracking, events |
-| [Session Records](docs/SESSION_RECORDS.md) | Session tracking and SDR format |
-| [Voice Sessions](docs/VOICE.md) | WebSocket and voice session support |
-| [Deployment](docs/DEPLOYMENT.md) | Deployment strategies |
-| [Enterprise Deployment](docs/ENTERPRISE_DEPLOYMENT.md) | Kubernetes, Helm, fleet management |
-| [Security Controls](docs/SECURITY_CONTROLS.md) | OWASP/NIST mappings for auditors |
-| [Docker](docs/DOCKER_README.md) | Docker-specific documentation |
+| [Getting Started](docs/getting-started.md) | Step-by-step tutorial |
+| [Configuration](docs/configuration.md) | YAML and environment variable options |
+| [API Reference](docs/api.md) | Control API endpoints |
+| [Policy Rules](docs/policy-rules-reference.md) | All built-in security rules |
+| [Architecture](docs/architecture.md) | Technical deep-dive and SBC analogy |
+| [Telco Controls](docs/telco-controls.md) | Risk ladder, token tracking, events |
+| [Session Records](docs/session-records.md) | Session tracking and SDR format |
+| [Voice Sessions](docs/voice.md) | WebSocket and voice session support |
+| [Deployment](docs/deployment.md) | Deployment strategies |
+| [Enterprise Deployment](docs/enterprise-deployment.md) | Kubernetes, Helm, fleet management |
+| [Security Controls](docs/security-controls.md) | OWASP/NIST mappings for auditors |
+| [Docker](docs/docker.md) | Docker-specific documentation |
 
 ## Development
 
