@@ -66,6 +66,7 @@ If something is not working, start with `elida doctor`.
 |---|---|
 | The `elida` command | `~/.local/bin/elida` (install script) or Homebrew's `bin` folder |
 | Config | `~/.elida/config.yaml` |
+| Settings saved from the dashboard | `~/.elida/settings.yaml` |
 | Session history | `~/.elida/data/elida.db` |
 | Logs | `~/.elida/logs/` (capped at about 50 MB) |
 | Background service | macOS: `~/Library/LaunchAgents/com.elida.proxy.plist`. Linux: `~/.config/systemd/user/elida.service` |
@@ -86,6 +87,37 @@ elida update
 
 This downloads the latest release, checks it against the release's checksums, replaces the command, and restarts ELIDA. A failed or incomplete download changes nothing. If you installed with Homebrew, use `brew upgrade --cask elida`, which also restarts ELIDA; `elida update` tells you so. `elida update` only ever replaces the copy the installer placed: run from another copy, such as a build in a source checkout, it changes nothing and points you at the installed one.
 
+## Back up before an update, and go back
+
+An update can change how the session history is stored. The change only ever goes forward: a newer ELIDA reads what an older one wrote, and an older ELIDA must not be started on a database a newer one has opened. So going back means restoring a backup, not just installing the older command.
+
+**Back up** before you update. Stop ELIDA first, so the database is complete on disk:
+
+```bash
+elida stop
+cp -Rp ~/.elida ~/.elida-backup
+elida update
+```
+
+The backup holds everything an install keeps: `config.yaml`, `settings.yaml` (changes saved from the dashboard), and `data/elida.db` with your history.
+
+**Go back** to the version you had, with the data you had:
+
+```bash
+elida stop
+mv ~/.elida ~/.elida-newer            # keep the upgraded copy, do not delete it
+cp -Rp ~/.elida-backup ~/.elida
+curl -fsSL https://raw.githubusercontent.com/zamorofthat/elida/main/scripts/install.sh | ELIDA_INSTALL_VERSION=0.36.0 sh
+```
+
+Put the version you are going back to in place of `0.36.0`. The installer keeps the config it finds and starts ELIDA.
+
+- **How long it takes:** copying the folder and one install; under a minute for a typical history. ELIDA is down for that time.
+- **What is lost:** sessions recorded after the backup. They are still in `~/.elida-newer`, and the newer version can read them there, but the older version cannot, and nothing merges the two.
+- **In a container or on Kubernetes** the same rule holds: snapshot the volume that holds the database before changing the image tag, and roll back the image and the volume together.
+
+The upgrade and the way back are tested on every change, from each released version listed in `scripts/upgrade-baselines` (`scripts/test-upgrade.sh`).
+
 ## Uninstall
 
 ```bash
@@ -93,7 +125,7 @@ elida uninstall           # keeps ~/.elida (config and history)
 elida uninstall --purge   # removes that too
 ```
 
-It prints everything it removed and everything it kept. `--purge` deletes ELIDA's own files (`config.yaml`, `install.json`, `data/`, `logs/`) and then the folder if that left it empty; it refuses outright if `ELIDA_HOME` is your home folder or a folder above it.
+It prints everything it removed and everything it kept. `--purge` deletes ELIDA's own files (`config.yaml`, `install.json`, the database and the log files) and then each folder that this left empty. A file ELIDA did not create stays where it is, and the folder with it. It refuses outright if `ELIDA_HOME` is your home folder or a folder above it, or if `config.yaml` there was not written by `elida init`.
 
 With Homebrew, `brew uninstall --cask elida` removes the command and the background service and keeps `~/.elida`; add `--zap` to remove that too.
 
