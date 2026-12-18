@@ -382,7 +382,7 @@ func checkPurgeHome(h Home) error {
 // Never recursively delete a shared data or logs directory.
 func purgeHome(h Home) (left bool, err error) {
 	db := h.DBPath()
-	for _, file := range []string{db, db + "-wal", db + "-shm", db + "-journal", h.LogPath(), h.LogPath() + ".1", h.StderrLogPath(), h.InstallInfoPath(), h.ConfigPath()} {
+	for _, file := range []string{db, db + "-wal", db + "-shm", db + "-journal", h.LogPath(), h.LogPath() + ".1", h.StderrLogPath(), h.InstallInfoPath(), h.SettingsPath(), h.ConfigPath()} {
 		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return false, fmt.Errorf("removing %s: %w", file, err)
 		}
