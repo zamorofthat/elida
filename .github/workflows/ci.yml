@@ -601,7 +601,11 @@ jobs:
 
       - name: Lint the scripts
         if: runner.os == 'Linux'
-        run: shellcheck -s sh scripts/install.sh scripts/test-install.sh scripts/check-release-dist.sh scripts/test-upgrade.sh scripts/test-upgrade-baselines.sh
+        run: shellcheck -s sh scripts/install.sh scripts/test-install.sh scripts/check-release-dist.sh
+
+      - name: Lint the upgrade scripts
+        if: runner.os == 'Linux'
+        run: shellcheck -s sh scripts/test-upgrade.sh scripts/test-upgrade-baselines.sh
 
       - name: Install, upgrade and uninstall
         run: sh scripts/test-install.sh
