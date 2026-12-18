@@ -80,6 +80,20 @@ jobs:
       - name: Check rendered manifests
         run: scripts/helm-render-check.sh deploy/helm/elida
 
+      # A values file written for a released chart must still render with
+      # this one. The released values come from each tag named in
+      # scripts/upgrade-baselines.
+      - name: Render with the values of the released charts
+        run: |
+          set -euo pipefail
+          for tag in $(grep -Ev '^[[:space:]]*(#|$)' scripts/upgrade-baselines); do
+            git fetch -q --depth 1 origin "refs/tags/$tag:refs/tags/$tag"
+            git show "$tag:deploy/helm/elida/values.yaml" > "prior-values-$tag.yaml"
+            helm template r deploy/helm/elida -f "prior-values-$tag.yaml" --set redis.enabled=false > "rendered-$tag.yaml"
+            grep -q '^kind: Deployment' "rendered-$tag.yaml"
+            echo "ok  the chart renders with the values of $tag"
+          done
+
   security:
     name: Security Scan
     runs-on: ubuntu-latest
@@ -589,8 +603,19 @@ jobs:
         if: runner.os == 'Linux'
         run: shellcheck -s sh scripts/install.sh scripts/test-install.sh scripts/check-release-dist.sh
 
+      - name: Lint the upgrade scripts
+        if: runner.os == 'Linux'
+        run: shellcheck -s sh scripts/test-upgrade.sh scripts/test-upgrade-baselines.sh
+
       - name: Install, upgrade and uninstall
         run: sh scripts/test-install.sh
+
+      # test-install.sh upgrades between two builds of this checkout. This
+      # builds each release named in scripts/upgrade-baselines from its own
+      # tag, upgrades it to this checkout with its data and config in place,
+      # and then restores the pre-upgrade backup under the old release.
+      - name: Upgrade from the released versions and restore the backup
+        run: sh scripts/test-upgrade-baselines.sh
 
   build:
     name: Build

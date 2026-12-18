@@ -167,6 +167,25 @@ if grep -q 'added by the ELIDA installer' "$HOME/.zshrc"; then fail "the PATH li
 [ -f "$ELIDA_HOME/config.yaml" ] || fail "uninstall removed the home folder without --purge"
 pass "uninstall removes everything but the home folder"
 
+# 7b. --purge removes ELIDA's own files and nothing else: a file the user put
+# in the home folder, or beside the database, is still there afterwards.
+purge_home="$work/purge-home"
+mkdir -p "$purge_home"
+export ELIDA_INSTALL_BASE_URL="file://$work/rel2" ELIDA_INSTALL_VERSION=0.0.2-ci
+HOME="$purge_home" ELIDA_HOME="$purge_home/.elida" ELIDA_INSTALL_BIN_DIR="$purge_home/.local/bin" \
+  run_install >/dev/null || fail "install.sh exited $? before the purge check"
+case "$purge_home" in "$work"/*) ;; *) fail "the purge check is not inside the test folder" ;; esac
+mkdir -p "$purge_home/.elida/data"
+echo "mine" > "$purge_home/.elida/notes.txt"
+echo "mine" > "$purge_home/.elida/data/export.csv"
+HOME="$purge_home" ELIDA_HOME="$purge_home/.elida" "$purge_home/.local/bin/elida" uninstall --purge >/dev/null ||
+  fail "elida uninstall --purge exited $?"
+[ ! -e "$purge_home/.elida/config.yaml" ] || fail "--purge left config.yaml"
+[ ! -e "$purge_home/.elida/install.json" ] || fail "--purge left install.json"
+[ "$(cat "$purge_home/.elida/notes.txt" 2>/dev/null)" = mine ] || fail "--purge removed a file ELIDA did not create"
+[ "$(cat "$purge_home/.elida/data/export.csv" 2>/dev/null)" = mine ] || fail "--purge removed a file beside the database"
+pass "uninstall --purge keeps files ELIDA did not create"
+
 # 8. bash on macOS reads only the first of .bash_profile, .bash_login and
 # .profile. Creating .bash_profile would silently switch off a .profile the
 # user already has, so the PATH line goes into the file bash already reads.

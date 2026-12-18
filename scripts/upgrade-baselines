@@ -1,0 +1,5 @@
+# Released versions that scripts/test-upgrade-baselines.sh upgrades from, one
+# tag per line. Each is built from its own tag and upgraded to this checkout.
+# When a release ships, add its tag; drop the oldest once it is out of support.
+v0.35.0
+v0.36.0
