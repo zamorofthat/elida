@@ -96,3 +96,6 @@ web/.kerno/
 
 # GoReleaser output (local snapshot runs)
 /dist/
+
+# Results of scripts/soak.sh
+/soak-results/

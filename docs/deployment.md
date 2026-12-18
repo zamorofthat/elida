@@ -173,6 +173,26 @@ to match.
 
 ---
 
+## Measuring what ELIDA costs and how it holds up
+
+`scripts/soak.sh` is the workload used to measure ELIDA. It runs on one machine, on loopback, against a deterministic stand-in for a model API, with synthetic prompts.
+
+```bash
+sh scripts/soak.sh trials   # three matched trials: direct, then through ELIDA in audit and enforce
+sh scripts/soak.sh soak     # an endurance run in enforce mode (24h unless SOAK_DURATION says otherwise)
+```
+
+`trials` reports throughput, errors, the p50, p95 and p99 latency, the time to the first byte, and ELIDA's memory, and the difference between going through ELIDA and going direct. `soak` stalls the backend a quarter of the way through and restarts ELIDA half way, then checks the error rate outside those windows, memory early against late in each half, that a killed session stays refused, and that idle sessions are gone once the traffic stops. The rate, the concurrency, the number of sessions and the length are set by `SOAK_*` variables listed at the top of the script.
+
+Read the numbers for what they are:
+
+- They describe one machine and one workload. Measure on the hardware and at the rate you will run.
+- 200 sessions with 50 requests a second is a different load from 200 requests in flight at once. `SOAK_SESSIONS` and `SOAK_CONCURRENCY` set them separately.
+- Memory is the process's resident size as `ps` reports it. ELIDA does not expose its heap or goroutine count.
+- An interrupted Redis and a full storage volume are not in the script. Test those by hand on disposable infrastructure before relying on either.
+
+**Streaming and time to first byte.** Whether a streamed reply reaches the client as it is produced depends on the rules that are on. A rule that blocks or terminates on a tool call, or on response entropy, needs the whole reply before it can decide, so in `enforce` mode the reply is held until it is complete and then sent at once: the client's first byte arrives when the reply ends. The `standard` preset has such a rule, so this is what the shipped enforcing config does. With only text rules that block, a stream is scanned as it is forwarded (`policy.streaming.mode: chunked`, the default); with none that block, or in `audit` mode, it is forwarded untouched and scanned afterwards. A held reply is bounded by `policy.streaming.max_buffer_size` (a larger reply is refused with a 502) and `policy.streaming.buffer_timeout` (a stalled one with a 504).
+
 ## Configuration
 
 ### Environment Variables
