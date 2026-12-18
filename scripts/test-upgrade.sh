@@ -111,6 +111,8 @@ socks = [socket.socket() for _ in range(5)]
 for s in socks: s.bind(("127.0.0.1", 0))
 print(" ".join(str(s.getsockname()[1]) for s in socks))
 for s in socks: s.close()')
+# The ports are space separated on purpose: one argument each.
+# shellcheck disable=SC2086
 set -- $ports
 mock_port=$1 proxy_port=$2 control_port=$3 restored_proxy_port=$4 restored_control_port=$5
 

@@ -9,6 +9,8 @@ set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
+# Called by the EXIT trap below.
+# shellcheck disable=SC2329
 cleanup() {
   for tree in "$work"/src-*; do
     [ -d "$tree" ] && git -C "$root" worktree remove --force "$tree" >/dev/null 2>&1 || true
@@ -21,6 +23,9 @@ echo "building the candidate from this checkout..."
 (cd "$root" && go build -ldflags "-X main.Version=candidate-$(git -C "$root" rev-parse --short HEAD)" -o "$work/elida-candidate" ./cmd/elida)
 
 status=0
+# One tag per line and a tag holds no spaces, so words are lines here; a
+# while-read loop would hand the file to the commands inside as their input.
+# shellcheck disable=SC2013
 for tag in $(grep -Ev '^[[:space:]]*(#|$)' "$root/scripts/upgrade-baselines"); do
   echo
   echo "=== upgrade from $tag ==="
