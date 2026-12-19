@@ -114,6 +114,7 @@ Put the version you are going back to in place of `0.36.0`. The installer keeps 
 
 - **How long it takes:** copying the folder and one install; under a minute for a typical history. ELIDA is down for that time.
 - **What is lost:** sessions recorded after the backup. They are still in `~/.elida-newer`, and the newer version can read them there, but the older version cannot, and nothing merges the two.
+- **What stops a mistake:** the database records the version of its layout. A release that meets a database from a newer one refuses to start and says so in the log, leaving the file untouched. Releases up to 0.36.0 do not make this check and start without complaint, so when going back to one of those the backup is the only protection.
 - **In a container or on Kubernetes** the same rule holds: snapshot the volume that holds the database before changing the image tag, and roll back the image and the volume together.
 
 The upgrade and the way back are tested on every change, from each released version listed in `scripts/upgrade-baselines` (`scripts/test-upgrade.sh`).
