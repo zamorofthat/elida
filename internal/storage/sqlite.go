@@ -406,6 +406,16 @@ type SQLiteStore struct {
 	db *sql.DB
 }
 
+// SchemaVersion is the version of the database layout this release reads and
+// writes, kept in the file as SQLite's user_version. Raise it in the same
+// change as any migration an older release could not read correctly. A
+// database with a higher number was opened by a newer release and is
+// refused: this binary cannot know what that release changed.
+//
+// Releases up to v0.36.0 neither wrote nor checked it, so their databases
+// carry 0 and they start on any database without complaint.
+const SchemaVersion = 1
+
 // NewSQLiteStore creates a new SQLite-backed storage
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	db, err := sql.Open("sqlite", dbPath)
@@ -419,6 +429,18 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0) // connections don't expire
 
+	// Check the schema version before anything is written, WAL mode included.
+	var found int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&found); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("failed to read the database schema version: %w", err)
+	}
+	if found > SchemaVersion {
+		_ = db.Close()
+		return nil, fmt.Errorf("the database at %s was written by a newer ELIDA release (schema version %d; this release understands up to %d): "+
+			"run that release again, or restore the backup taken before the update", dbPath, found, SchemaVersion)
+	}
+
 	// Enable WAL mode for better concurrent performance
 	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		_ = db.Close()
@@ -430,6 +452,13 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	if err := store.migrate(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("failed to run migrations: %w", err)
+	}
+	if found != SchemaVersion {
+		// PRAGMA takes no bound parameter; the value is a compile-time constant.
+		if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("failed to record the database schema version: %w", err)
+		}
 	}
 
 	slog.Info("SQLite storage initialized", "path", dbPath)
