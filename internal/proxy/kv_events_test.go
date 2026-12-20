@@ -27,7 +27,7 @@ func TestKVEvents(t *testing.T) {
 	}
 	send(1, "BlockStored")
 	key := [32]byte{1}
-	k.remember(key, "a")
+	k.remember(key, "a", 1)
 	send(2, "BlockRemoved")
 	if k.lookup(key) != "a" || k.confidence("a") >= 1 {
 		t.Fatal("eviction should discount, not erase unrelated hints")
@@ -36,7 +36,7 @@ func TestKVEvents(t *testing.T) {
 	if k.lookup(key) != "" {
 		t.Fatal("missed sequence gap")
 	}
-	k.remember(key, "a")
+	k.remember(key, "a", 1)
 	send(5, "AllBlocksCleared")
 	if k.lookup(key) != "" {
 		t.Fatal("clear did not invalidate")

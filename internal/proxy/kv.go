@@ -18,15 +18,19 @@ import (
 )
 
 type kvHint struct {
-	key     [32]byte
-	backend string
-	expires time.Time
-	epoch   uint64
+	generation uint64
+	key        [32]byte
+	backend    string
+	expires    time.Time
+	epoch      uint64
 }
 type kvRouter struct {
-	tokenizer *http.Client
-	stop      func()
-	discount  map[string]time.Time
+	generation uint64
+	retryAfter map[string]time.Time
+	probing    map[string]bool
+	tokenizer  *http.Client
+	stop       func()
+	discount   map[string]time.Time
 	sync.Mutex
 	secret [32]byte
 	cfg    config.KVConfig
@@ -61,7 +65,11 @@ func newKV(c config.KVConfig) *kvRouter {
 	if c.Events.StaleAfter == 0 {
 		c.Events.StaleAfter = 30 * time.Second
 	}
-	return &kvRouter{tokenizer: tokenizerClient(c.TokenizerSocket, c.TokenizerTimeout), discount: map[string]time.Time{}, secret: secret, cfg: c, active: map[string]int{}, load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[[32]byte]*list.Element{}}
+	return &kvRouter{
+		tokenizer: tokenizerClient(c.TokenizerSocket, c.TokenizerTimeout), secret: secret, cfg: c,
+		retryAfter: map[string]time.Time{}, probing: map[string]bool{}, discount: map[string]time.Time{},
+		active: map[string]int{}, load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[[32]byte]*list.Element{},
+	}
 }
 func (k *kvRouter) lookup(key [32]byte) string {
 	if e := k.hints[key]; e != nil {
@@ -75,11 +83,15 @@ func (k *kvRouter) lookup(key [32]byte) string {
 	}
 	return ""
 }
-func (k *kvRouter) remember(key [32]byte, name string) {
+func (k *kvRouter) remember(key [32]byte, name string, generation uint64) {
 	if e := k.hints[key]; e != nil {
+		// Completions can arrive in reverse order, including after a spill.
+		if h, ok := e.Value.(kvHint); ok && h.generation > generation {
+			return
+		}
 		k.lru.Remove(e)
 	}
-	k.hints[key] = k.lru.PushFront(kvHint{key, name, time.Now().Add(k.cfg.TTL), k.epoch[name]})
+	k.hints[key] = k.lru.PushFront(kvHint{generation, key, name, time.Now().Add(k.cfg.TTL), k.epoch[name]})
 	if k.lru.Len() > k.cfg.MaxEntries {
 		e := k.lru.Back()
 		old, _ := e.Value.(kvHint)
@@ -89,13 +101,15 @@ func (k *kvRouter) remember(key [32]byte, name string) {
 }
 
 type kvRoute struct {
-	k        *kvRouter
-	backend  *router.Backend
-	prefix   [][32]byte
-	key      [32]byte
-	reason   string
-	affinity float64
-	epoch    uint64
+	generation uint64
+	probe      bool
+	k          *kvRouter
+	backend    *router.Backend
+	prefix     [][32]byte
+	key        [32]byte
+	reason     string
+	affinity   float64
+	epoch      uint64
 }
 
 func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backend, body []byte, domain string) *kvRoute {
@@ -125,7 +139,10 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	sort.Slice(options, func(i, j int) bool { return options[i].Name < options[j].Name })
 	k := p.kv
 	key := sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%q/%q/%d", domain, group, model, s.ID, s.StartTime.UnixNano())))
-	route := &kvRoute{k: k, key: key, reason: "load"}
+	k.Lock()
+	k.generation++
+	route := &kvRoute{k: k, key: key, reason: "load", generation: k.generation}
+	k.Unlock()
 	if slices.Contains(k.cfg.Levels, "tokens") {
 		route.prefix = k.tokenPrefixes(r.Context(), domain, group, model, body)
 	}
@@ -152,7 +169,12 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	}
 	weights := k.cfg.Weights
 	best := math.Inf(-1)
+	now := time.Now()
 	for _, b := range options {
+		retry, recovering := k.retryAfter[b.Name]
+		if recovering && (now.Before(retry) || k.probing[b.Name]) {
+			continue
+		}
 		queue, used := k.pressure(b.Name, p.config.Backends[b.Name].MetricsURL)
 		affinity := 0.0
 		if b.Name == warm {
@@ -163,7 +185,13 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 			}
 		}
 		score := weights.Affinity*affinity - weights.Queue*queue/float64(k.cfg.SpillQueueDepth) - weights.Usage*used
+		// Allow one cold turn to test recovery after cooldown, without
+		// displacing a healthy warm session or sending a synthetic prompt.
+		if recovering && warm == "" && queue < float64(k.cfg.SpillQueueDepth) {
+			score += 1
+		}
 		if score > best {
+			route.probe = recovering
 			best = score
 			route.backend = b
 			route.affinity = affinity
@@ -174,6 +202,9 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 		if route.affinity > 0 {
 			route.reason = kind
 		}
+		if route.probe {
+			k.probing[route.backend.Name] = true
+		}
 		k.active[route.backend.Name]++
 	}
 	return route
@@ -181,13 +212,16 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 func (r *kvRoute) release() {
 	r.k.Lock()
 	defer r.k.Unlock()
+	if r.probe {
+		delete(r.k.probing, r.backend.Name)
+	}
 	r.k.active[r.backend.Name]--
 }
 func (r *kvRoute) finish(b *router.Backend, status int) {
 	k := r.k
 	k.Lock()
-	if b != r.backend || status >= 500 {
-		k.epoch[r.backend.Name]++
+	if r.probe && b == r.backend && status >= 200 && status < 300 && k.epoch[b.Name] == r.epoch {
+		delete(k.retryAfter, b.Name)
 	}
 	if b != r.backend {
 		r.reason = "failover"
@@ -195,10 +229,10 @@ func (r *kvRoute) finish(b *router.Backend, status int) {
 	}
 	if status >= 200 && status < 300 && b == r.backend && k.epoch[b.Name] == r.epoch {
 		for _, key := range r.prefix {
-			k.remember(key, b.Name)
+			k.remember(key, b.Name, r.generation)
 		}
 		if len(k.cfg.Levels) == 0 || slices.Contains(k.cfg.Levels, "session") {
-			k.remember(r.key, b.Name)
+			k.remember(r.key, b.Name, r.generation)
 		}
 	}
 	k.Unlock()
@@ -218,4 +252,26 @@ func (p *Proxy) StopKV() {
 	if p.kv != nil && p.kv.stop != nil {
 		p.kv.stop()
 	}
+}
+
+// Exclude failed replicas even if retrying the current request is disabled.
+// The next eligible cold turn after cooldown is the single recovery probe.
+func (k *kvRouter) failed(name string) {
+	k.Lock()
+	defer k.Unlock()
+	k.epoch[name]++
+	k.retryAfter[name] = time.Now().Add(10 * time.Second)
+}
+func (k *kvRouter) unavailable(name string) bool {
+	k.Lock()
+	defer k.Unlock()
+	return k.probing[name] || time.Now().Before(k.retryAfter[name])
+}
+
+func (p *Proxy) replicaRoundTrip(b *router.Backend, req *http.Request) (*http.Response, error) {
+	resp, err := roundTripWithin(b.Transport, req)
+	if p.kv != nil && p.config.Backends[b.Name].KVGroup != "" && req.Context().Err() == nil && (err != nil || (resp != nil && resp.StatusCode >= 500)) {
+		p.kv.failed(b.Name)
+	}
+	return resp, err
 }

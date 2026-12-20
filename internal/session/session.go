@@ -37,6 +37,9 @@ func (s State) String() string {
 
 // Session represents an agent session
 type Session struct {
+	persistMu sync.Mutex
+	saved     *sessionData
+
 	mu sync.RWMutex
 
 	ID           string            `json:"id"`

@@ -89,7 +89,11 @@ func TestKVIsolationRetry(t *testing.T) {
 		raw := `{"model":"x","cache_salt":"spoof","Cache_Salt":"spoof","messages":[{"role":"user","content":"hello"}]}`
 		req.Body = io.NopCloser(strings.NewReader(raw))
 		req.ContentLength = int64(len(raw))
-		if w := serve(p, req); w.Code != 200 {
+		w := serve(p, req)
+		if w.Header().Get("X-Elida-Serving-Backend") != "" {
+			t.Fatal("fallback confirmed the wrong replica")
+		}
+		if w.Code != 200 {
 			t.Fatalf("failed retry: %d %s", w.Code, w.Body.String())
 		}
 	}
@@ -139,11 +143,18 @@ func TestKVRiskOnlyTightens(t *testing.T) {
 	p.config.Isolation.SessionRisk = 5
 	p.policy = policy.NewEngine(policy.Config{})
 	s := session.NewSession("alice:conversation", "a", "")
-	original := p.domain("alice", s)
+	current := func() cacheDomain {
+		d, err := p.domain("alice", s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	original := current()
 	p.policy.AddExternalRiskPoints(s.ID, 10, "test")
-	after := p.domain("alice", s)
+	after := current()
 	p.policy = policy.NewEngine(policy.Config{})
-	if original.mode != "tenant" || after.mode != "session" || after.salt == original.salt || p.domain("alice", s) != after {
+	if original.mode != "tenant" || after.mode != "session" || after.salt == original.salt || current() != after {
 		t.Fatal("risk escalation failed to persist")
 	}
 }

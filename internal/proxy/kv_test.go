@@ -3,6 +3,7 @@ package proxy
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -96,7 +97,7 @@ func TestKVPrefixBounds(t *testing.T) {
 		t.Fatal("prefix chain lost fork boundary")
 	}
 	for _, key := range keys {
-		k.remember(key, "a")
+		k.remember(key, "a", 1)
 	}
 	if k.lookup(keys[0]) != "" || len(k.hints) != 2 {
 		t.Fatal("index cap")
@@ -122,5 +123,94 @@ func TestKVFirstText(t *testing.T) {
 	rec.observe([]byte("ices\":[{\"delta\":{\"content\":\"hi\"}}]}\n"))
 	if rec.turn.TTFT == nil || *rec.turn.TTFT < 1000 {
 		t.Fatal("missing split first text")
+	}
+}
+
+func TestKVImplicitGroupSession(t *testing.T) {
+	p, _, _ := kvFixture(t, isolated(t, "tenant"))
+	for _, name := range []string{"a", "b"} {
+		req := saltedRequest("a", "")
+		req.Header.Set("X-Backend", name)
+		if w := serve(p, req); w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+	}
+	if n := len(p.manager.ListAll()); n != 1 {
+		t.Fatalf("%d sessions for one group", n)
+	}
+}
+func TestKVLateCompletion(t *testing.T) {
+	p, _, _ := kvFixture(t, nil)
+	s := session.NewSession("s", "a", "")
+	base, _ := p.router.GetBackend("a")
+	pick := func() *kvRoute { return p.chooseKV(kvRequest("s"), s, base, []byte(`{"model":"x"}`), "") }
+	early, later := pick(), pick()
+	if early.backend == later.backend {
+		t.Fatal("fixture did not split overlapping requests")
+	}
+	later.finish(later.backend, 200)
+	later.release()
+	early.finish(early.backend, 200)
+	early.release()
+	next := pick()
+	defer next.release()
+	if next.backend != later.backend || next.reason != "session" {
+		t.Fatalf("late turn reset affinity to %s", next.backend.Name)
+	}
+}
+func TestKVTemporaryFailure(t *testing.T) {
+	down, bad := replyingBackend(t, 503, "application/json", `{}`)
+	p, _, good := kvFixture(t, nil)
+	a, _ := p.router.GetBackend("a")
+	a.URL, _ = url.Parse(down.URL)
+	for range 4 {
+		serve(p, kvRequest("s"))
+	}
+	if len(bad()) != 1 || len(good()) != 3 {
+		t.Fatalf("bad=%d good=%d", len(bad()), len(good()))
+	}
+}
+
+func TestKVRecoveryProbe(t *testing.T) {
+	p, _, _ := kvFixture(t, nil)
+	s := session.NewSession("s", "a", "")
+	a, _ := p.router.GetBackend("a")
+	pick := func() *kvRoute { return p.chooseKV(kvRequest("s"), s, a, []byte(`{"model":"x"}`), "") }
+	p.kv.failed("a")
+	p.kv.failed("b")
+	if pick().backend != nil {
+		t.Fatal("no replicas should be available")
+	}
+	p.kv.retryAfter["a"] = time.Now().Add(-time.Second)
+	probe := pick()
+	if probe.backend != a || pick().backend != nil {
+		t.Fatal("recovery probe was not exclusive")
+	}
+	probe.finish(a, 200)
+	probe.release()
+	next := pick()
+	if next.backend != a || next.probe || next.reason != "session" {
+		t.Fatal("healthy replica did not rejoin")
+	}
+	next.release()
+}
+
+func TestKVImplicitIPSession(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		p, _, _ := kvFixture(t, func(cfg *config.Config) { cfg.KV.Enabled = enabled })
+		for _, name := range []string{"a", "b"} {
+			req := kvRequest("")
+			req.Header.Set("X-Backend", name)
+			if w := serve(p, req); w.Code != 200 {
+				t.Fatal(w.Code)
+			}
+		}
+		want := 2
+		if enabled {
+			want = 1
+		}
+		if n := len(p.manager.ListAll()); n != want {
+			t.Fatalf("enabled=%v got %d implicit sessions, want %d", enabled, n, want)
+		}
 	}
 }

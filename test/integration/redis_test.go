@@ -387,3 +387,74 @@ func TestRedisStore_SessionEndRecordIsCompleteUnderRedis(t *testing.T) {
 		t.Fatalf("end-of-session record saw tokens %d/%d, %d shadows, %d matches", gotIn, gotOut, gotShadows, gotCorrelation)
 	}
 }
+
+func TestRedisConcurrentCachePersistence(t *testing.T) {
+	skipIfNoRedis(t)
+	first := newTestRedisStore(t)
+	second := newTestRedisStore(t)
+	managers := []*session.Manager{session.NewManager(first, time.Minute), session.NewManager(second, time.Minute)}
+	const count = 12
+	copies := make([]*session.Session, count)
+	for i := range copies {
+		copies[i] = managers[i%2].GetOrCreate("cache", "a", "")
+	}
+	if tight, err := managers[0].RequireSessionCache(copies[0], true); err != nil || !tight {
+		t.Fatalf("escalation failed: %v", err)
+	}
+	if tight, err := managers[1].RequireSessionCache(copies[1], false); err != nil || !tight {
+		t.Fatalf("escalation not visible: %v", err)
+	}
+	done := make(chan struct{}, count)
+	for i, s := range copies {
+		go func() {
+			s.RecordReply("a", 10, 2, new(int64(4)))
+			s.RecordCacheRoute(session.CacheRoute{Backend: "a", Reason: "session"})
+			managers[i%2].Persist(s)
+			managers[i%2].Persist(s)
+			done <- struct{}{}
+		}()
+	}
+	for range copies {
+		<-done
+	}
+	got, ok := first.Get("cache")
+	if !ok || !got.RequireSessionCache(false) {
+		t.Fatal("cache escalation lost")
+	}
+	c := got.CacheByBackend["a"]
+	if got.TokensIn != 10*count || got.TokensOut != 2*count || got.TokensCached != 4*count || c.Responses != count || len(c.Routes) != count {
+		t.Fatalf("in=%d out=%d cached=%d responses=%d routes=%d", got.TokensIn, got.TokensOut, got.TokensCached, c.Responses, len(c.Routes))
+	}
+}
+
+func TestRedisConcurrentCacheCreation(t *testing.T) {
+	skipIfNoRedis(t)
+	stores := []*session.RedisStore{newTestRedisStore(t), newTestRedisStore(t)}
+	const n = 12
+	start := make(chan struct{})
+	done := make(chan bool, n)
+	for i := range n {
+		m := session.NewManager(stores[i%2], time.Minute)
+		go func() {
+			<-start
+			s := m.GetOrCreate("first", "a", "")
+			if s == nil {
+				done <- false
+				return
+			}
+			s.RecordReply("a", 1, 0, nil)
+			m.Persist(s)
+			done <- true
+		}()
+	}
+	close(start)
+	for range n {
+		if !<-done {
+			t.Error("lost first request")
+		}
+	}
+	got, ok := stores[0].Get("first")
+	if !ok || got.TokensIn != n {
+		t.Error("concurrent first requests lost accounting")
+	}
+}

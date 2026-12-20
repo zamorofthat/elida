@@ -395,8 +395,10 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 		m.reportEnd(sess)
 	}
 
-	sess := NewSession(id, backend, clientAddr)
-	m.store.Put(sess)
+	sess := m.createSession(id, backend, clientAddr)
+	if sess == nil {
+		return nil
+	}
 
 	slog.Info("session created",
 		"session_id", id,
@@ -461,8 +463,10 @@ func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string
 		m.reportEnd(replaced)
 	}
 
-	sess := NewSession(sessionID, backendURL, clientAddr)
-	m.store.Put(sess)
+	sess := m.createSession(sessionID, backendURL, clientAddr)
+	if sess == nil {
+		return nil
+	}
 
 	// Update client mapping (now includes backend)
 	m.clientSessionsMu.Lock()
@@ -602,57 +606,12 @@ func (m *Manager) Get(id string) (*Session, bool) {
 	return m.store.Get(id)
 }
 
-// dataPutter is the package-internal write seam for stores that hand out
-// copies (RedisStore, CopyStore): it stores already-converted wire data, so
-// Persist can adjust the lifecycle on the data without touching the live
-// session. MemoryStore does not implement it and does not need to.
-type dataPutter interface {
-	putData(*sessionData)
-}
-
-// Persist writes a session's request-scoped state (accounting, tool history,
-// shadow lists, WebSocket counters) back to the store. Under a store that
-// hands out copies (Redis) nothing else does: a Get returns the last
-// written state, not the live struct a request has been mutating.
-//
-// It is a read-modify-write, not a bare Put, because the lifecycle methods
-// (Kill, Terminate, Resume, Complete, timeout) each re-read and write the
-// stored session: a bare Put of a request's older copy would overwrite a
-// concurrent kill with Active. Persist overwrites the lifecycle keys (State,
-// EndTime, Terminated) on the wire data with the stored session's, and never
-// on the live session: a stored non-Active state must not flip a request
-// that is still running (Runner.Bind refuses non-Active sessions, Kill and
-// Terminate gate on IsActive). It writes nothing if the stored session is
-// already gone or is a different instance under a reused ID, and does nothing
-// for a store that shares live pointers (MemoryStore).
-//
-// Residual race: the guarantees above (not resurrecting a deleted or expired
-// session, keeping a concurrent kill or terminate) hold only outside the
-// GET->SET window below, which is one round trip and is not atomic. A delete
-// or expiry landing in it can be undone by the write, and a kill or terminate
-// landing in it can revert the stored lifecycle to Active. LastActivity and
-// RequestCount can also regress, because the write carries this request's
-// older copy. Concurrent requests for one session each hold their own copy
-// under Redis, so their counters are last-writer-wins as well. Closing the
-// window needs a compare-and-set (a Lua script or WATCH/MULTI) in the store;
-// that is the follow-up.
+// Persist atomically merges request accounting into the current instance.
+// MemoryStore already shares the live session pointer.
 func (m *Manager) Persist(sess *Session) {
-	if sess == nil {
-		return
+	if dp, ok := m.store.(dataPutter); ok && sess != nil {
+		saveCopy(dp, sess, true)
 	}
-	dp, ok := m.store.(dataPutter)
-	if !ok {
-		return
-	}
-	cur, ok := m.store.Get(sess.ID)
-	if !ok || cur == sess || !cur.StartTime.Equal(sess.StartTime) {
-		return
-	}
-	sd := sessionToData(sess)
-	l := cur.lifecycleState()
-	sd.State, sd.EndTime, sd.Terminated = l.State, l.EndTime, l.Terminated
-	sd.KillBlockMode, sd.KillBlockDuration = l.KillBlockMode, l.KillBlockDuration
-	dp.putData(sd)
 }
 
 // Kill terminates a session; the configured kill_block decides how long

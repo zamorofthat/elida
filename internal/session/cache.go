@@ -55,9 +55,9 @@ func (s *Session) RequireSessionCache(escalate bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if escalate {
-		s.Metadata["cache_session_only"] = "true"
+		s.Metadata[sessionOnlyKey] = "true"
 	}
-	return s.Metadata["cache_session_only"] == "true"
+	return s.Metadata[sessionOnlyKey] == "true"
 }
 
 // CacheRoute holds content-free observations for one chat request.
@@ -73,6 +73,8 @@ type CacheRoute struct {
 	Status             int     `json:"status"`
 }
 
+const maxCacheRoutes = 64
+
 // RecordCacheRoute keeps a bounded sample per backend. History is immutable
 // once published, so concurrent snapshots can share the previous slice.
 func (s *Session) RecordCacheRoute(turn CacheRoute) {
@@ -82,7 +84,7 @@ func (s *Session) RecordCacheRoute(turn CacheRoute) {
 		s.CacheByBackend = map[string]CacheStats{}
 	}
 	c := s.CacheByBackend[turn.Backend]
-	const limit = 64
+	const limit = maxCacheRoutes
 	if len(c.Routes) >= limit {
 		c.Routes = c.Routes[len(c.Routes)-limit+1:]
 		c.Dropped++

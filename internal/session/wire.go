@@ -161,6 +161,7 @@ func sessionToData(sess *Session) *sessionData {
 // first (keep the head), the tool history is oldest first (keep the tail).
 func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 	sess := &Session{
+		saved:             accountingBaseline(sd),
 		ID:                sd.ID,
 		State:             sd.State,
 		StartTime:         sd.StartTime,

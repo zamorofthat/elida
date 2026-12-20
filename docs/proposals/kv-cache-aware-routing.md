@@ -57,12 +57,18 @@ Only POST /v1/chat/completions participates. Normal selection and request
 policy run first. Explicit `X-Backend` selections and failover pins take
 precedence. Candidates must match the group, API type, model patterns,
 estimated context fit and available failover health flags. There is no
-background health probe. An empty candidate set returns 503. A failed
-attempt uses the existing failover controller and configured fallback order.
+background health probe. Transport errors and HTTP 5xx responses take the
+replica out of automatic selection for ten seconds, even with failover off.
+After cooldown, one routed request at a time can test recovery. Successful
+recovery restores normal selection. Explicit backend requests keep their
+target. An empty candidate set returns 503. A failed attempt uses the existing failover controller and configured fallback order.
 Keep that order within the same trust boundary.
 
-A successful turn seeds affinity for that session instance. A cold request
-prefers the lowest load, breaking ties by backend name. Queue pressure uses
+Implicit chat sessions use the replica group as their identity scope, so
+changing replicas preserves the session. Explicit session IDs keep their
+existing meaning. Session and prefix hints carry the order of routing
+decisions. A late completion cannot overwrite a newer successful hint.
+A cold request prefers the lowest load, breaking ties by backend name. Queue pressure uses
 the greater of local routed requests in flight and the largest reported
 `vllm:num_requests_waiting`. The score subtracts weighted queue depth
 divided by the spill threshold and weighted `vllm:kv_cache_usage_perc` from
@@ -118,8 +124,10 @@ Clients sharing credentials can deliberately reuse an active session ID.
 Give mutually untrusted agents different credentials. With a policy engine,
 a positive `session_risk_threshold` tightens the mode for the rest of a live
 session once the score reaches that value. Require a session ID on every
-request when using this option. Use one ELIDA writer per session for this
-latch. Concurrent Redis writers can overwrite each other's session state.
+request when using this option. Redis uses optimistic transactions to
+persist escalation before forwarding and to merge per-request token and
+cache accounting. A failed isolation check stops the request. Upgrade
+all writers together. Older writers can still replace a newer session blob.
 
 The proxy removes client salts before capture, then applies an HMAC-SHA256
 salt to each final upstream JSON body, including retries. Upstream error
@@ -182,6 +190,8 @@ against real engine output before trusting scores. Measure the added latency.
 Run on a private test deployment with authorized inputs. Set KV_KEY_A and
 KV_KEY_B to keys for different tenants, use header routing, disable failover
 for the per-replica check and confirm backend identities in session records.
+Each configured backend must point directly to a single replica. A load
+balancer behind a backend name makes physical placement unverifiable.
 
 ```sh
 python3 scripts/kv_bench.py isolate http://127.0.0.1:8421 lab-model --backend gpu-a --backend gpu-b
@@ -195,7 +205,10 @@ the chosen URL. Use loopback or authenticated TLS. Each session runs in
 order. Capture sessions.json from the authorized GET /control/sessions API.
 
 The isolation command checks cold and warm responses for A then B using
-a fresh prefix on each replica. Missing counts or failed warm controls are
+a fresh prefix on each replica. For isolated requests with an explicit
+target, ELIDA sets `X-Elida-Serving-Backend` only when the requested backend
+actually served the reply. Missing or mismatched confirmation on any of
+the four replies, missing counts and failed warm controls are
 inconclusive and exit nonzero. Any cross-domain reuse blocks rollout.
 Repeat through failover and after rotation. For performance, compare
 separately configured round-robin, sticky, prefix and event deployments at

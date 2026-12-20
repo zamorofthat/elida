@@ -52,6 +52,7 @@ def send(url, key, session, body, backend=None):
     start = time.monotonic()
     row = {}
     with urllib.request.build_opener(NoRedirect).open(req, timeout=120) as resp:
+        row["backend"] = resp.headers.get("X-Elida-Serving-Backend")
         for line in resp:
             if not line.startswith(b"data:"):
                 continue
@@ -79,9 +80,11 @@ def isolate(args):
         nonce = secrets.token_hex(32)
         body = dict(model=args.model, max_tokens=8,
                     messages=[dict(role="user", content=nonce + " repeat this phrase" * 500)])
-        counts = [send(args.url, key, nonce, body, replica).get("cached_prompt_tokens")
-                  for key in (keys[0], keys[0], keys[1], keys[1])]
-        status = verdict(counts)
+        rows = [send(args.url, key, nonce, body, replica)
+                for key in (keys[0], keys[0], keys[1], keys[1])]
+        counts = [row.get("cached_prompt_tokens") for row in rows]
+        confirmed = all(row.get("backend") == replica for row in rows)
+        status = verdict(counts) if confirmed else "inconclusive"
         print(json.dumps(dict(replica=replica, cached=counts, verdict=status)))
         failed |= status != "pass"
     return int(failed)

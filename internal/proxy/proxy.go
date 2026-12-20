@@ -438,6 +438,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// field / configured path; backend-independent so failover doesn't split
 	// a conversation) -> per-(client,backend) IP-hash fallback.
 	sessionID := p.resolveSessionID(r, requestBody)
+	identityBackend := backend.Name
+	if group := p.config.Backends[backend.Name].KVGroup; p.kv != nil && group != "" && r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
+		// Replica selection can change between turns. Implicit identities must
+		// be stable even before the policy and load checks select a replica.
+		identityBackend = "kv-group:" + group
+	}
 	if p.config.Isolation.Enabled && sessionID == "" && (p.config.Isolation.Mode == "session" || p.config.Isolation.SessionRisk > 0) {
 		http.Error(w, "Session identity required", http.StatusForbidden)
 		return
@@ -448,7 +454,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// per-address fallback.
 	if authClient != "" {
 		if sessionID == "" && p.config.Session.GenerateIfMissing {
-			sessionID = "default-" + backend.Name
+			sessionID = "default-" + identityBackend
 		}
 		if sessionID != "" {
 			sessionID = authClient + ":" + sessionID
@@ -460,7 +466,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sess = p.manager.GetOrCreate(sessionID, backend.URL.String(), r.RemoteAddr)
 	} else if p.config.Session.GenerateIfMissing {
 		// No derivable identity - use client IP + backend based session tracking
-		sess = p.manager.GetOrCreateByClient(session.RealClientAddr(r), backend.Name, backend.URL.String())
+		sess = p.manager.GetOrCreateByClient(session.RealClientAddr(r), identityBackend, backend.URL.String())
 	}
 
 	if sess == nil {
@@ -717,12 +723,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Cache policy unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		domain = p.domain(authClient, sess)
+		var domainErr error
+		domain, domainErr = p.domain(authClient, sess)
+		if domainErr != nil {
+			http.Error(w, "Cache policy unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		domainKey = domain.fingerprint
 		ctx = context.WithValue(ctx, cacheDomainKey{}, domain)
 	}
 	var route *kvRoute
-	if p.kv != nil && backend == routedBackend && sess.GetPinnedBackend() == "" {
+	if p.kv != nil && backend == routedBackend {
 		route = p.chooseKV(r, sess, backend, requestBody, domainKey)
 		if route != nil {
 			if route.backend == nil {
@@ -1125,6 +1136,13 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// Only confirm an explicitly requested, isolated replica. Never trust
+	// an upstream header or attest to the primary after a fallback.
+	const confirmation = "X-Elida-Serving-Backend"
+	resp.Header.Del(confirmation)
+	if p.config.Isolation.Enabled && clientReq.Header.Get("X-Backend") == backend.Name {
+		resp.Header.Set(confirmation, backend.Name)
+	}
 	if streaming {
 		if obs, _ := req.Context().Value(kvObservationKey{}).(*kvObservation); obs != nil && resp.StatusCode == 200 {
 			resp.Body = &timedStream{resp.Body, obs}
@@ -2267,7 +2285,7 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 // of the backend's own, and a request that can be translated.
 func (p *Proxy) canFailOverTo(sess *session.Session, name, clientFormat, originalModel string, bodyBytes int64, chat bool) bool {
 	backend, ok := p.router.GetBackend(name)
-	if !ok {
+	if !ok || (p.kv != nil && p.kv.unavailable(name)) {
 		return false
 	}
 	if format := apiFormat(backend.Type); format != clientFormat {

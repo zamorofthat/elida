@@ -1,4 +1,6 @@
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 import kv_bench as kv
 
@@ -16,6 +18,15 @@ class TestKV(unittest.TestCase):
         self.assertEqual(stats["uncached_tokens"], 25)
         self.assertEqual(stats["p95_ms"], 30)
         self.assertIsNone(kv.summarize([])["uncached_tokens"])
+
+    @patch.dict("os.environ", KV_KEY_A="one", KV_KEY_B="two")
+    def test_isolate_requires_same_confirmed_replica(self):
+        args = SimpleNamespace(backend=["a"], url="mock", model="mock")
+        for names, expected in [(["a"] * 4, 0), (["a", "a", "b", "b"], 1), ([None] * 4, 1)]:
+            rows = [dict(backend=name, cached_prompt_tokens=count)
+                    for name, count in zip(names, [0, 100, 0, 100])]
+            with patch.object(kv, "send", side_effect=rows):
+                self.assertEqual(kv.isolate(args), expected)
 
     def test_isolation(self):
         self.assertEqual(kv.verdict([0, 500, 0, 500]), "pass")

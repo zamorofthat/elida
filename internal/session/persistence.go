@@ -1,0 +1,178 @@
+package session
+
+import (
+	"errors"
+	"log/slog"
+	"maps"
+	"slices"
+)
+
+// Copy-backed stores apply the callback to the current instance atomically.
+// The callback may run repeatedly on contention. A nil result skips the write.
+type dataPutter interface {
+	update(string, func(*sessionData) *sessionData) error
+}
+
+// Only advance the local baseline after the store commits. Periodic and
+// end-of-request saves of the same copy must never count a delta twice.
+func saveCopy(store dataPutter, s *Session, request bool) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	local := sessionToData(s)
+	err := store.update(local.ID, func(cur *sessionData) *sessionData {
+		if cur == nil || !cur.StartTime.Equal(local.StartTime) {
+			if request || s.saved != nil {
+				return nil
+			}
+			return local
+		}
+		out := *local
+		if request {
+			out.State, out.EndTime, out.Terminated = cur.State, cur.EndTime, cur.Terminated
+			out.KillBlockMode, out.KillBlockDuration = cur.KillBlockMode, cur.KillBlockDuration
+		}
+		if cur.Metadata[sessionOnlyKey] == "true" {
+			out.Metadata = maps.Clone(local.Metadata)
+			if out.Metadata == nil {
+				out.Metadata = map[string]string{}
+			}
+			out.Metadata[sessionOnlyKey] = "true"
+		}
+		if prev := s.saved; prev != nil {
+			out.TokensIn += cur.TokensIn - prev.TokensIn
+			out.TokensOut += cur.TokensOut - prev.TokensOut
+			out.TokensCached += cur.TokensCached - prev.TokensCached
+			out.BytesIn += cur.BytesIn - prev.BytesIn
+			out.BytesOut += cur.BytesOut - prev.BytesOut
+			out.RequestCount += cur.RequestCount - prev.RequestCount
+			if cur.LastActivity.After(out.LastActivity) {
+				out.LastActivity = cur.LastActivity
+			}
+			out.CacheByBackend = mergeCache(cur.CacheByBackend, prev.CacheByBackend, local.CacheByBackend)
+		}
+		return &out
+	})
+	if err != nil {
+		slog.Error("session save failed", "session_id", local.ID, "error", err)
+		return
+	}
+	s.saved = accountingBaseline(local)
+}
+
+func accountingBaseline(d *sessionData) *sessionData {
+	return &sessionData{TokensIn: d.TokensIn, TokensOut: d.TokensOut, TokensCached: d.TokensCached,
+		BytesIn: d.BytesIn, BytesOut: d.BytesOut, RequestCount: d.RequestCount, CacheByBackend: d.CacheByBackend}
+}
+
+func mergeCache(current, base, local map[string]CacheStats) map[string]CacheStats {
+	out := maps.Clone(current)
+	if len(local) > 0 && out == nil {
+		out = make(map[string]CacheStats)
+	}
+	for name, c := range local {
+		prev, total := base[name], out[name]
+		total.Responses += c.Responses - prev.Responses
+		total.ReportedResponses += c.ReportedResponses - prev.ReportedResponses
+		total.ReportedPromptTokens += c.ReportedPromptTokens - prev.ReportedPromptTokens
+		if c.CachedPromptTokens != nil {
+			n := *c.CachedPromptTokens
+			if prev.CachedPromptTokens != nil {
+				n -= *prev.CachedPromptTokens
+			}
+			if total.CachedPromptTokens != nil {
+				n += *total.CachedPromptTokens
+			}
+			total.CachedPromptTokens = &n
+		}
+		// Routes can wrap between two saves. Count the dropped entries too.
+		added := c.Dropped - prev.Dropped + int64(len(c.Routes)-len(prev.Routes))
+		if added > 0 {
+			keep := min(added, int64(len(c.Routes)))
+			routes := append(slices.Clone(total.Routes), c.Routes[int64(len(c.Routes))-keep:]...)
+			trim := max(0, len(routes)-maxCacheRoutes)
+			total.Dropped += added - keep + int64(trim)
+			total.Routes = routes[trim:]
+		}
+		out[name] = total
+	}
+	return out
+}
+
+const sessionOnlyKey = "cache_session_only"
+
+// RequireSessionCache makes escalation visible before forwarding. A missing
+// instance or failed store check must never authorize a wider cache domain.
+func (m *Manager) RequireSessionCache(s *Session, escalate bool) (bool, error) {
+	store, ok := m.store.(dataPutter)
+	if !ok {
+		return s.RequireSessionCache(escalate), nil
+	}
+	required := s.RequireSessionCache(escalate)
+	found := false
+	err := store.update(s.ID, func(cur *sessionData) *sessionData {
+		found = cur != nil && cur.StartTime.Equal(s.StartTime)
+		if !found {
+			return nil
+		}
+		if cur.Metadata[sessionOnlyKey] == "true" {
+			required = true
+			return nil
+		}
+		if !required {
+			return nil
+		}
+		if cur.Metadata == nil {
+			cur.Metadata = map[string]string{}
+		}
+		cur.Metadata[sessionOnlyKey] = "true"
+		return cur
+	})
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, errors.New("cache policy session unavailable")
+	}
+	return s.RequireSessionCache(required), nil
+}
+
+// Two requests can both observe a missing ID. Only the first may create
+// the instance. The other must use the same start time and accounting.
+func (m *Manager) createSession(id, backend, addr string) *Session {
+	candidate := NewSession(id, backend, addr)
+	if store, ok := m.store.(dataPutter); ok {
+		data := sessionToData(candidate)
+		created := false
+		err := store.update(id, func(cur *sessionData) *sessionData {
+			created = cur == nil || cur.State == Completed || cur.State == TimedOut
+			if !created {
+				return nil
+			}
+			return data
+		})
+		if err != nil {
+			slog.Error("session creation failed", "session_id", id, "error", err)
+			return nil
+		}
+		if created {
+			candidate.saved = accountingBaseline(data)
+			return candidate
+		}
+		if current, exists := m.store.Get(id); exists && current.touchIfActive() {
+			return current
+		}
+		return nil
+	}
+	m.sessionMu.Lock()
+	defer m.sessionMu.Unlock()
+	if cur, ok := m.store.Get(id); ok {
+		if cur.touchIfActive() {
+			return cur
+		}
+		if cur.GetState() == Killed {
+			return nil
+		}
+	}
+	m.store.Put(candidate)
+	return candidate
+}

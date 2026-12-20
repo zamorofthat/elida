@@ -111,36 +111,54 @@ func (s *RedisStore) Get(id string) (*Session, bool) {
 
 // Put stores a session
 func (s *RedisStore) Put(session *Session) {
-	s.putData(sessionToData(session))
+	saveCopy(s, session, false)
 }
 
-// putData stores already-converted wire data (see Manager.Persist).
-func (s *RedisStore) putData(sd *sessionData) {
+// WATCH guards the whole read/merge/write, including across ELIDA replicas.
+func (s *RedisStore) update(id string, fn func(*sessionData) *sessionData) error {
 	ctx := context.Background()
-
-	data, err := json.Marshal(sd)
-	if err != nil {
-		slog.Error("Failed to marshal session", "session_id", sd.ID, "error", err)
-		return
+	key := s.sessionKey(id)
+	for attempt := range 32 {
+		err := s.client.Watch(ctx, func(tx *redis.Tx) error {
+			raw, err := tx.Get(ctx, key).Bytes()
+			var cur *sessionData
+			if err == nil {
+				if err = json.Unmarshal(raw, &cur); err != nil {
+					return err
+				}
+			} else if err != redis.Nil {
+				return err
+			}
+			next := fn(cur)
+			if next == nil {
+				return nil
+			}
+			data, err := json.Marshal(next)
+			if err != nil {
+				return err
+			}
+			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				pipe.Set(ctx, key, data, s.ttl)
+				pipe.SAdd(ctx, s.indexKey(), id)
+				return nil
+			})
+			return err
+		}, key)
+		if err == redis.TxFailedErr {
+			time.Sleep(time.Duration(attempt+1) * time.Millisecond)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		if _, ok := s.killChans[id]; !ok {
+			s.killChans[id] = make(chan struct{})
+		}
+		s.mu.Unlock()
+		return nil
 	}
-
-	// Store session with TTL
-	if err := s.client.Set(ctx, s.sessionKey(sd.ID), data, s.ttl).Err(); err != nil {
-		slog.Error("Redis Set error", "session_id", sd.ID, "error", err)
-		return
-	}
-
-	// Add to index
-	if err := s.client.SAdd(ctx, s.indexKey(), sd.ID).Err(); err != nil {
-		slog.Error("Redis SAdd error", "session_id", sd.ID, "error", err)
-	}
-
-	// Ensure we have a local kill channel
-	s.mu.Lock()
-	if _, ok := s.killChans[sd.ID]; !ok {
-		s.killChans[sd.ID] = make(chan struct{})
-	}
-	s.mu.Unlock()
+	return redis.TxFailedErr
 }
 
 var _ dataPutter = (*RedisStore)(nil)

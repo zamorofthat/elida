@@ -19,7 +19,7 @@ import (
 type cacheDomain struct{ mode, salt, fingerprint string }
 type cacheDomainKey struct{}
 
-func (p *Proxy) domain(client string, s *session.Session) cacheDomain {
+func (p *Proxy) domain(client string, s *session.Session) (cacheDomain, error) {
 	cfg := p.config.Isolation
 	mode := cfg.Mode
 	if mode == "" {
@@ -27,7 +27,11 @@ func (p *Proxy) domain(client string, s *session.Session) cacheDomain {
 	}
 	if cfg.SessionRisk > 0 {
 		score, _, _ := p.policy.GetSessionRiskScore(s.ID)
-		if s.RequireSessionCache(score >= cfg.SessionRisk) {
+		tight, err := p.manager.RequireSessionCache(s, score >= cfg.SessionRisk)
+		if err != nil {
+			return cacheDomain{}, err
+		}
+		if tight {
 			mode = "session"
 		}
 	}
@@ -46,7 +50,7 @@ func (p *Proxy) domain(client string, s *session.Session) cacheDomain {
 	mac.Write(payload)
 	raw := mac.Sum(nil)
 	digest := sha256.Sum256(raw)
-	return cacheDomain{mode, hex.EncodeToString(raw), hex.EncodeToString(digest[:16])}
+	return cacheDomain{mode, hex.EncodeToString(raw), hex.EncodeToString(digest[:16])}, nil
 }
 
 // Re-encode just the outer object. The final transport body is separate
@@ -69,7 +73,7 @@ func cacheBody(body []byte, salt string) ([]byte, error) {
 
 func (p *Proxy) sendAttempt(b *router.Backend, req *http.Request) (*http.Response, error) {
 	if !p.config.Isolation.Enabled {
-		return roundTripWithin(b.Transport, req)
+		return p.replicaRoundTrip(b, req)
 	}
 	domain, ok := req.Context().Value(cacheDomainKey{}).(cacheDomain)
 	if !ok || domain.salt == "" || !p.config.Backends[b.Name].CacheSaltVerified || b.Type != "openai" || req.Body == nil {
@@ -94,7 +98,7 @@ func (p *Proxy) sendAttempt(b *router.Backend, req *http.Request) (*http.Respons
 		out.Header.Del("Authorization")
 	}
 	out.Header.Set("Content-Type", "application/json")
-	resp, err := roundTripWithin(b.Transport, out)
+	resp, err := p.replicaRoundTrip(b, out)
 	if resp != nil {
 		// Validation errors may echo the full input including the server salt.
 		if resp.StatusCode >= 300 {
