@@ -143,6 +143,9 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 	}
 	if cfg.Isolation.Enabled {
 		p.cacheSecret = []byte(os.Getenv(strings.TrimPrefix(cfg.Isolation.SaltSecretRef, "env:")))
+		if len(p.cacheSecret) < 32 {
+			return nil, fmt.Errorf("cache secret unavailable")
+		}
 	}
 	if cfg.KV.Enabled {
 		p.kv = newKV(cfg.KV)

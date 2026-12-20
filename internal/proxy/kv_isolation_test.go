@@ -147,3 +147,11 @@ func TestKVRiskOnlyTightens(t *testing.T) {
 		t.Fatal("risk escalation failed to persist")
 	}
 }
+
+func TestKVRejectsUnresolvedIdentity(t *testing.T) {
+	p, _, _ := kvFixture(t, isolated(t, "tenant"))
+	p.config.Proxy.Auth.Keys[0].Key = "${UNRESOLVED_CLIENT_KEY}"
+	if p.config.ValidateKV() == nil {
+		t.Fatal("unresolved credential accepted")
+	}
+}

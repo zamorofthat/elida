@@ -133,6 +133,14 @@ func (c *Config) validateIsolation() error {
 	if i.SessionRisk < 0 || math.IsNaN(i.SessionRisk) || math.IsInf(i.SessionRisk, 0) {
 		return fmt.Errorf("invalid session risk threshold")
 	}
+	if len(validateProxyAuthKeys(c.Proxy.Auth)) != 0 || strings.Contains(c.Proxy.Auth.APIKey, "${") {
+		return fmt.Errorf("invalid proxy credentials for cache isolation")
+	}
+	for _, key := range c.Proxy.Auth.Keys {
+		if strings.Contains(key.Key, "${") {
+			return fmt.Errorf("unresolved proxy credential for %q", key.Name)
+		}
+	}
 	if i.Mode != "shared" || i.SessionRisk > 0 {
 		if !c.Proxy.Auth.Enabled || len(c.Proxy.Auth.Keys) == 0 {
 			return fmt.Errorf("cache isolation requires named proxy keys")
