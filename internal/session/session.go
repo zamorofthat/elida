@@ -37,8 +37,9 @@ func (s State) String() string {
 
 // Session represents an agent session
 type Session struct {
-	Agreement *Agreement `json:"agreement,omitempty"`
-	mu        sync.RWMutex
+	LastTermsFinding *TermsFinding `json:"last_terms_finding,omitempty"`
+	Agreement        *Agreement    `json:"agreement,omitempty"`
+	mu               sync.RWMutex
 
 	ID           string            `json:"id"`
 	State        State             `json:"state"`
@@ -1131,6 +1132,7 @@ func (s *Session) Snapshot() Session {
 		copy(snap.FailedBackends, s.FailedBackends)
 	}
 	snap.PinnedBackend = s.PinnedBackend
+	snap.LastTermsFinding = s.LastTermsFinding.clone()
 	snap.Agreement = s.Agreement.clone()
 	snap.FailoverEvents = slices.Clone(s.FailoverEvents)
 	snap.TranslationDropped = maps.Clone(s.TranslationDropped)

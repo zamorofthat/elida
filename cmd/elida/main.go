@@ -466,6 +466,7 @@ func (a *app) initSessionEndCallback() {
 			CorrelationShadow: storage.CorrelationShadowFromSession(snap.CorrelationShadow),
 			// The failover record carries backend names, reasons and
 			// counts, no content.
+			LastTermsFinding:   snap.LastTermsFinding,
 			Agreement:          snap.Agreement,
 			FailoverEvents:     snap.FailoverEvents,
 			TranslationDropped: snap.TranslationDropped,
