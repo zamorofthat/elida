@@ -91,3 +91,20 @@ func TestSessionFailoverColumnIsAddedToAnExistingDatabase(t *testing.T) {
 		t.Errorf("migrated database lost the record: %+v", got.FailoverEvents)
 	}
 }
+
+func TestAgreementHistory(t *testing.T) {
+	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a := &session.Agreement{Version: 1, Hash: "digest", Terms: session.Terms{Model: "demo", Tools: map[string]string{"read": "schema"}}}
+	now := time.Now()
+	if err = store.SaveSession(SessionRecord{ID: "demo", StartTime: now, EndTime: now, Agreement: a}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetSession("demo")
+	if err != nil || got == nil || !reflect.DeepEqual(got.Agreement, a) {
+		t.Fatalf("history round trip: %+v %v", got, err)
+	}
+}

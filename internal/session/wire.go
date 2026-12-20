@@ -25,6 +25,7 @@ import (
 // replica still decodes. A replica that predates this format drops the newer
 // keys when it rewrites a session: upgrade replicas together.
 type sessionData struct {
+	Agreement    *Agreement        `json:"agreement,omitempty"`
 	ID           string            `json:"id"`
 	State        State             `json:"state"`
 	StartTime    time.Time         `json:"start_time"`
@@ -129,6 +130,7 @@ func sessionToData(sess *Session) *sessionData {
 		PromptSampleTokens: sess.PromptSampleTokens,
 		PromptSampleBytes:  sess.PromptSampleBytes,
 
+		Agreement:          sess.Agreement.clone(),
 		FailoverEvents:     slices.Clone(sess.FailoverEvents),
 		TranslationDropped: maps.Clone(sess.TranslationDropped),
 		SemanticShadow:     slices.Clone(sess.SemanticShadow),
@@ -188,6 +190,7 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 		PromptSampleTokens: sd.PromptSampleTokens,
 		PromptSampleBytes:  sd.PromptSampleBytes,
 
+		Agreement:          sd.Agreement.clone(),
 		FailoverEvents:     sd.FailoverEvents,
 		TranslationDropped: sd.TranslationDropped,
 		SemanticShadow:     clampHead(sd.SemanticShadow, MaxSemanticShadow),

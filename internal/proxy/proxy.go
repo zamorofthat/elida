@@ -165,6 +165,9 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 		p.router = r
 	}
 
+	if cfg.Session.Agreement.Observe {
+		manager.EnableTermsObservation()
+	}
 	// Pre-compile trusted tag regex patterns (avoids re-compilation per request)
 	for _, tag := range cfg.Policy.Trust.TrustedTags {
 		// For stripping (no capture group) — used by policy engine
@@ -698,6 +701,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if cfg := p.config.Session.Agreement; cfg.Observe && isChatRequest(r, clientFormat) {
+		if offer, ok := chatOffer(requestBody); ok {
+			offer.Stream = isStreaming
+			p.manager.ObserveTerms(sess, offer, permittedTerms(offer, cfg, routedBackend, p.config.Backends[routedBackend.Name]))
+		}
+	}
 	// Log the request
 	slog.Info("proxying request",
 		"session_id", sess.ID,
