@@ -99,7 +99,8 @@ type Session struct {
 	TokensOut int64 `json:"tokens_out"`
 	// TokensCached is the part of TokensIn the provider served from its
 	// prompt cache.
-	TokensCached int64 `json:"tokens_cached"`
+	TokensCached   int64                 `json:"tokens_cached"`
+	CacheByBackend map[string]CacheStats `json:"cache_by_backend,omitempty"`
 
 	// Tool/function call tracking
 	ToolCalls      int            `json:"tool_calls"`
@@ -1091,6 +1092,7 @@ func (s *Session) Snapshot() Session {
 	}
 	// Snapshots are read-only; a closed killChan prevents nil-channel blocks
 	snap.killChan = make(chan struct{})
+	snap.CacheByBackend = maps.Clone(s.CacheByBackend)
 	close(snap.killChan)
 	for k, v := range s.Metadata {
 		snap.Metadata[k] = v

@@ -16,6 +16,38 @@ This enables security teams to:
 - Review blocked requests with full context
 - Analyze patterns across historical sessions
 
+## Prompt cache usage
+
+Live sessions and SQLite history include an optional `cache_by_backend` map
+keyed by the configured backend that served each reply. A successful HTTP
+reply reaching token accounting counts once, including a stream with many
+usage events. Failed attempts do not count. Cross-provider failover uses the
+original provider usage before response translation.
+
+```json
+{
+  "cache_by_backend": {
+    "gpu-a": {"responses": 3, "reported_responses": 2, "reported_prompt_tokens": 1000, "cached_prompt_tokens": 600},
+    "gpu-b": {"responses": 1, "reported_responses": 0, "reported_prompt_tokens": 0, "cached_prompt_tokens": null}
+  }
+}
+```
+
+Here two of four replies reported cache usage. Of the 1,000 prompt tokens
+covered by those replies, 60% were cached and 400 were uncached. Sum counts
+before dividing across sessions or backends. If the covered prompt total is
+zero, the ratio is unknown. Show reporting coverage alongside the ratio.
+
+An explicit zero counts as a measured miss. Missing, null or out-of-range
+counts contribute no prompt tokens to this calculation. Older sessions can
+lack the entire map. The existing `tokens_cached` total remains numeric.
+OpenTelemetry session spans include a `cache.usage` event per backend with
+`elida.backend` and the same fields prefixed by `cache.`. The two token
+attributes are omitted when no cache counts were observed.
+
+See the [KV cache roadmap](proposals/kv-cache-aware-routing.md) for proposed
+routing and isolation experiments.
+
 ## Configuration
 
 ### Enable Session Storage

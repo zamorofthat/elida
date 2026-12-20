@@ -15,7 +15,8 @@ type TokenUsage struct {
 	TotalTokens      int64 `json:"total_tokens"`
 	// CachedTokens is the part of PromptTokens the provider served from its
 	// prompt cache.
-	CachedTokens int64 `json:"cached_tokens,omitempty"`
+	CachedTokens  int64 `json:"cached_tokens,omitempty"`
+	CacheReported bool  `json:"-"`
 }
 
 // ToolCallInfo represents extracted tool/function call information
@@ -37,35 +38,24 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 		return nil
 	}
 
-	// Try OpenAI format
-	var openaiResp struct {
+	// Chat Completions and Responses use different field names even
+	// when both include total_tokens. Anthropic separates cache reads.
+	var reply struct {
 		Usage struct {
 			usageCounts
 			TotalTokens int64 `json:"total_tokens"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal(body, &openaiResp) == nil && openaiResp.Usage.TotalTokens > 0 {
-		return &TokenUsage{
-			PromptTokens:     openaiResp.Usage.PromptTokens,
-			CompletionTokens: openaiResp.Usage.CompletionTokens,
-			TotalTokens:      openaiResp.Usage.TotalTokens,
-			CachedTokens:     openaiResp.Usage.cached(),
-		}
-	}
-
-	// Try Anthropic format. Cached prompt tokens are reported apart from
-	// input_tokens and are part of the prompt.
-	var anthropicResp struct {
-		Usage usageCounts `json:"usage"`
-	}
-	if json.Unmarshal(body, &anthropicResp) == nil {
-		if u := &anthropicResp.Usage; u.InputTokens > 0 || u.OutputTokens > 0 {
-			return &TokenUsage{
-				PromptTokens:     u.prompt(),
-				CompletionTokens: u.completion(),
-				TotalTokens:      u.prompt() + u.completion(),
-				CachedTokens:     u.cached(),
+	if json.Unmarshal(body, &reply) == nil {
+		u := reply.Usage
+		in, out := u.prompt(), u.completion()
+		if in > 0 || out > 0 || u.TotalTokens > 0 {
+			total := u.TotalTokens
+			if total <= 0 {
+				total = in + out
 			}
+			cached, reported := u.cached()
+			return &TokenUsage{PromptTokens: in, CompletionTokens: out, TotalTokens: total, CachedTokens: cached, CacheReported: reported}
 		}
 	}
 
@@ -91,19 +81,34 @@ func ExtractTokenUsage(body []byte) *TokenUsage {
 // backend response the usage came from: the size of the request it answers,
 // next to the prompt tokens counted for it, is what later requests of the
 // session are sized by.
-func addTokenUsage(sess *session.Session, u *TokenUsage, resp *http.Response) {
-	if u == nil {
+func addTokenUsage(sess *session.Session, u *TokenUsage, resp *http.Response, backend string) {
+	if resp == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return
 	}
-	sess.AddTokens(u.PromptTokens, u.CompletionTokens)
-	sess.AddCachedTokens(u.CachedTokens)
-	if resp != nil && resp.Request != nil {
-		// Later requests are sized by the client's bytes, so a translated
-		// request is measured as the client sent it.
-		size := resp.Request.ContentLength
-		if cf, _ := resp.Request.Context().Value(crossFormatKey{}).(*crossFormat); cf != nil && cf.clientBytes > 0 {
-			size = cf.clientBytes
+	var size int64
+	if resp.Request != nil {
+		size = resp.Request.ContentLength
+		if cf, _ := resp.Request.Context().Value(crossFormatKey{}).(*crossFormat); cf != nil {
+			// Translation can synthesize zeroes or omit usage entirely.
+			u = cf.nativeUsage
+			if cf.nativeStream != nil {
+				u = cf.nativeStream.Usage()
+			}
+			if cf.clientBytes > 0 {
+				size = cf.clientBytes
+			}
 		}
+	}
+	if u == nil {
+		sess.RecordReply(backend, 0, 0, nil)
+		return
+	}
+	var cached *int64
+	if u.CacheReported {
+		cached = &u.CachedTokens
+	}
+	sess.RecordReply(backend, u.PromptTokens, u.CompletionTokens, cached)
+	if size > 0 {
 		sess.SetPromptSample(u.PromptTokens, size)
 	}
 }

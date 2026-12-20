@@ -1062,7 +1062,7 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 
 	sess.AddBytes(0, int64(len(responseBody)))
 
-	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp)
+	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp, backend.Name)
 
 	// Extract tool calls from response (when model decides to call tools)
 	if toolCalls := ExtractToolCallsFromResponse(responseBody); len(toolCalls) > 0 {
@@ -1188,7 +1188,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	if tokenUsage == nil {
 		tokenUsage = ExtractTokenUsage(buffer.Bytes())
 	}
-	addTokenUsage(sess, tokenUsage, resp)
+	addTokenUsage(sess, tokenUsage, resp, backend.Name)
 
 	// Scan accumulated response against policy rules
 	if p.policy != nil && len(responseBody) > 0 {
@@ -1301,7 +1301,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// Count the reply's tokens however the stream ends: a reply cut short by
 	// a block, a kill or the client leaving was still paid for.
 	var usage streamUsage
-	defer func() { addTokenUsage(sess, usage.Usage(), resp) }()
+	defer func() { addTokenUsage(sess, usage.Usage(), resp, backend.Name) }()
 	buf := make([]byte, streamReadBufSize)
 
 	for {
@@ -1464,7 +1464,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Count the reply's tokens however the stream ends: a reply cut short by
 	// a block, a kill or the client leaving was still paid for.
 	var usage streamUsage
-	defer func() { addTokenUsage(sess, usage.Usage(), resp) }()
+	defer func() { addTokenUsage(sess, usage.Usage(), resp, backend.Name) }()
 	var totalBytes int64
 
 	// Read and forward chunks
@@ -2351,6 +2351,8 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		TokensCached: snap.TokensCached,
 		Backend:      backendName,
 		ClientAddr:   snap.ClientAddr,
+
+		CacheByBackend: snap.CacheByBackend,
 		// Shadow decisions carry no content, so they need no redaction.
 		SemanticShadow: storage.SemanticShadowFromSession(snap.SemanticShadow),
 		// Shadow correlation matches carry no content either. This is a
