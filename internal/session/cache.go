@@ -47,3 +47,13 @@ func (s *Session) MoveRequest(from, to string) {
 	s.BackendsUsed[to]++
 	s.Backend = to
 }
+
+// RequireSessionCache latches a policy escalation for this session instance.
+func (s *Session) RequireSessionCache(escalate bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if escalate {
+		s.Metadata["cache_session_only"] = "true"
+	}
+	return s.Metadata["cache_session_only"] == "true"
+}

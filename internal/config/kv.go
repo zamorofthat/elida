@@ -2,7 +2,10 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
+	"os"
+	"strings"
 	"time"
 )
 
@@ -15,6 +18,9 @@ type KVConfig struct {
 }
 
 func (c *Config) ValidateKV() error {
+	if err := c.validateIsolation(); err != nil {
+		return err
+	}
 	k := c.KV
 	if !k.Enabled {
 		return nil
@@ -40,6 +46,58 @@ func (c *Config) ValidateKV() error {
 	}
 	if groups == 0 {
 		return fmt.Errorf("kv_routing requires backend kv_group")
+	}
+	return nil
+}
+
+// CacheIdentity is an operator mapping from a named proxy key to a domain.
+type CacheIdentity struct {
+	Tenant string `yaml:"tenant"`
+	Zone   string `yaml:"zone"`
+}
+type IsolationConfig struct {
+	Enabled       bool                     `yaml:"enabled"`
+	Mode          string                   `yaml:"mode"`
+	Deployment    string                   `yaml:"deployment"`
+	SaltSecretRef string                   `yaml:"salt_secret_ref"`
+	Clients       map[string]CacheIdentity `yaml:"clients"`
+	SessionRisk   float64                  `yaml:"session_risk_threshold"`
+}
+
+func (c *Config) validateIsolation() error {
+	i := c.Isolation
+	if !i.Enabled {
+		return nil
+	}
+	switch i.Mode {
+	case "", "tenant", "shared", "zone", "session":
+	default:
+		return fmt.Errorf("invalid cache isolation mode")
+	}
+	if i.Deployment == "" || !strings.HasPrefix(i.SaltSecretRef, "env:") || len(os.Getenv(strings.TrimPrefix(i.SaltSecretRef, "env:"))) < 32 {
+		return fmt.Errorf("cache isolation requires deployment and env: salt_secret_ref with at least 32 bytes")
+	}
+	if i.SessionRisk < 0 || math.IsNaN(i.SessionRisk) || math.IsInf(i.SessionRisk, 0) {
+		return fmt.Errorf("invalid session risk threshold")
+	}
+	if i.Mode != "shared" || i.SessionRisk > 0 {
+		if !c.Proxy.Auth.Enabled || len(c.Proxy.Auth.Keys) == 0 {
+			return fmt.Errorf("cache isolation requires named proxy keys")
+		}
+		for _, key := range c.Proxy.Auth.Keys {
+			id := i.Clients[key.Name]
+			if key.Key == "" || key.Name == "" || (i.Mode != "shared" && id.Tenant == "") || (i.Mode == "zone" && id.Zone == "") {
+				return fmt.Errorf("missing cache identity or credential for %q", key.Name)
+			}
+		}
+	}
+	if len(c.Backends) == 0 {
+		return fmt.Errorf("cache isolation requires verified backends")
+	}
+	for name, b := range c.Backends {
+		if b.Type != "openai" || !b.CacheSaltVerified {
+			return fmt.Errorf("backend %s lacks verified chat cache salt support", name)
+		}
 	}
 	return nil
 }

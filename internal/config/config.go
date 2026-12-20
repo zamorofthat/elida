@@ -59,7 +59,8 @@ func autoBackendKey(name, typ string) (string, string) {
 
 // Config holds all configuration for ELIDA
 type Config struct {
-	KV KVConfig `yaml:"kv_routing"`
+	Isolation IsolationConfig `yaml:"cache_isolation"`
+	KV        KVConfig        `yaml:"kv_routing"`
 
 	Listen          string                   `yaml:"listen"`
 	Backend         string                   `yaml:"backend"`  // Single backend (backward compat)
@@ -543,8 +544,9 @@ type PolicyRule struct {
 
 // BackendConfig defines a single backend configuration
 type BackendConfig struct {
-	KVGroup    string `yaml:"kv_group"`
-	MetricsURL string `yaml:"metrics_url"`
+	CacheSaltVerified bool   `yaml:"cache_salt_verified"`
+	KVGroup           string `yaml:"kv_group"`
+	MetricsURL        string `yaml:"metrics_url"`
 
 	URL     string   `yaml:"url"`
 	Type    string   `yaml:"type"`    // ollama, openai, anthropic, mistral

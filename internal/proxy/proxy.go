@@ -7,11 +7,13 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -54,7 +56,8 @@ type WebSocketHandler interface {
 
 // Proxy handles proxying requests to the backend
 type Proxy struct {
-	kv *kvRouter
+	cacheSecret []byte
+	kv          *kvRouter
 
 	config                  *config.Config
 	store                   session.Store
@@ -135,6 +138,9 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 
 	if err := cfg.ValidateKV(); err != nil {
 		return nil, err
+	}
+	if cfg.Isolation.Enabled {
+		p.cacheSecret = []byte(os.Getenv(strings.TrimPrefix(cfg.Isolation.SaltSecretRef, "env:")))
 	}
 	if cfg.KV.Enabled {
 		p.kv = newKV(cfg.KV)
@@ -321,7 +327,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// shared key and a trusted network carry no client name.
 	authClient := ""
 	if p.config.Proxy.Auth.Enabled && !isHealthEndpoint(r.URL.Path) {
-		if p.isTrustedClient(r) {
+		if p.isTrustedClient(r) && !(p.config.Isolation.Enabled && (p.config.Isolation.Mode != "shared" || p.config.Isolation.SessionRisk > 0)) {
 			slog.Debug("proxy auth bypassed for trusted network client", "remote_addr", r.RemoteAddr)
 		} else {
 			client, ok := p.authenticateClient(r)
@@ -337,6 +343,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if p.config.Isolation.Enabled {
+		i := p.config.Isolation
+		if (i.Mode != "shared" || i.SessionRisk > 0) && authClient == "" {
+			http.Error(w, "Named client required", http.StatusForbidden)
+			return
+		}
+		if r.Method == "GET" && r.URL.Path == "/v1/models" {
+			writeModelList(w, p.router.AggregatedModels())
+			return
+		}
+		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" || r.URL.RawQuery != "" || r.URL.RawPath != "" || r.Header.Get("Content-Encoding") != "" || r.Header.Get("Upgrade") != "" {
+			http.Error(w, "Unsupported isolated endpoint", http.StatusForbidden)
+			return
+		}
+	}
 	// Check for WebSocket upgrade BEFORE reading body
 	// Body cannot be read during WebSocket handshake. After the auth check
 	// above: an upgrade is a request like any other, and proxy.auth guards it.
@@ -371,6 +392,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = io.NopCloser(bytes.NewReader(requestBody))
 	}
 
+	if p.config.Isolation.Enabled {
+		var cleanErr error
+		if len(requestBody) >= maxRequestBodySize {
+			http.Error(w, "Request too large", 413)
+			return
+		}
+		requestBody, cleanErr = cacheBody(requestBody, "")
+		if cleanErr != nil {
+			http.Error(w, "Invalid JSON", 400)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(requestBody))
+	}
 	backend, err := p.router.Select(r, requestBody)
 	if err != nil {
 		slog.Error("failed to select backend", "error", err)
@@ -394,6 +428,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// field / configured path; backend-independent so failover doesn't split
 	// a conversation) -> per-(client,backend) IP-hash fallback.
 	sessionID := p.resolveSessionID(r, requestBody)
+	if p.config.Isolation.Enabled && sessionID == "" && (p.config.Isolation.Mode == "session" || p.config.Isolation.SessionRisk > 0) {
+		http.Error(w, "Session identity required", 403)
+		return
+	}
 	// A keyed client's sessions live in its own namespace, whatever ID the
 	// caller chose, so two clients can never share a session. With no ID of its
 	// own the client still gets one session per backend, not the shared
@@ -662,9 +700,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	domainKey := authClient
+	var domain cacheDomain
+	if p.config.Isolation.Enabled {
+		if p.config.Isolation.SessionRisk > 0 && p.policy == nil {
+			http.Error(w, "Cache policy unavailable", 503)
+			return
+		}
+		domain = p.domain(authClient, sess)
+		domainKey = domain.fingerprint
+		ctx = context.WithValue(ctx, cacheDomainKey{}, domain)
+	}
 	var route *kvRoute
 	if p.kv != nil && backend == routedBackend && sess.GetPinnedBackend() == "" {
-		route = p.chooseKV(r, sess, backend, requestBody, authClient)
+		route = p.chooseKV(r, sess, backend, requestBody, domainKey)
 		if route != nil {
 			if route.backend == nil {
 				http.Error(w, "No eligible replica", http.StatusServiceUnavailable)
@@ -704,6 +753,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx, span := p.telemetry.StartRequestSpan(ctx, sess.ID, r.Method, r.URL.Path, isStreaming)
 	defer span.End()
+	if domain.mode != "" {
+		span.SetAttributes(attribute.String("elida.isolation_mode", domain.mode), attribute.String("elida.isolation_domain", domain.fingerprint))
+	}
 
 	// Create the backend request with context
 	var backendReq *http.Request
@@ -1004,7 +1056,7 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	if streaming && p.failover != nil && p.failover.IsEnabled() {
 		req = withFirstByteLimit(req, p.failover.FirstByteTimeout())
 	}
-	resp, err := roundTripWithin(backend.Transport, req)
+	resp, err := p.sendAttempt(backend, req)
 
 	// Nothing has reached the client yet, so a failed backend can still be
 	// swapped for a fallback before policy evaluation.
@@ -2129,7 +2181,7 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 	sess.RecordBackend(fallbackInfo.Name)
 
 	// Execute request on new backend
-	resp, err = roundTripWithin(fallbackBackend.Transport, newReq)
+	resp, err = p.sendAttempt(fallbackBackend, newReq)
 	if err != nil {
 		// Failover also failed - check if we should try another
 		failureType := p.detectFailure(resp, err)

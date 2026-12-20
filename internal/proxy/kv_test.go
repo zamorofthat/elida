@@ -25,10 +25,9 @@ func kvFixture(t *testing.T, edit func(*config.Config)) (*Proxy, func() []sentRe
 	if edit != nil {
 		edit(cfg)
 	}
-	servers := map[string]*httptest.Server{"a": a, "b": b}
-	rt := newE2EFailoverRouter(t, cfg.Backends, servers)
+	cfg.Routing.Methods = []string{"header", "model", "default"}
 	store := session.NewMemoryStore()
-	p, err := New(cfg, store, session.NewManager(store, time.Minute), WithRouter(rt))
+	p, err := New(cfg, store, session.NewManager(store, time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
