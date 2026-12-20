@@ -7,7 +7,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
-	"go.opentelemetry.io/otel/attribute"
 	"io"
 	"log/slog"
 	"net"
@@ -18,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/google/uuid"
 
@@ -401,12 +402,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.config.Isolation.Enabled {
 		var cleanErr error
 		if len(requestBody) >= maxRequestBodySize {
-			http.Error(w, "Request too large", 413)
+			http.Error(w, "Request too large", http.StatusRequestEntityTooLarge)
 			return
 		}
 		requestBody, cleanErr = cacheBody(requestBody, "")
 		if cleanErr != nil {
-			http.Error(w, "Invalid JSON", 400)
+			http.Error(w, "Invalid JSON", http.StatusBadRequest)
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(requestBody))
@@ -435,7 +436,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a conversation) -> per-(client,backend) IP-hash fallback.
 	sessionID := p.resolveSessionID(r, requestBody)
 	if p.config.Isolation.Enabled && sessionID == "" && (p.config.Isolation.Mode == "session" || p.config.Isolation.SessionRisk > 0) {
-		http.Error(w, "Session identity required", 403)
+		http.Error(w, "Session identity required", http.StatusForbidden)
 		return
 	}
 	// A keyed client's sessions live in its own namespace, whatever ID the
@@ -710,7 +711,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var domain cacheDomain
 	if p.config.Isolation.Enabled {
 		if p.config.Isolation.SessionRisk > 0 && p.policy == nil {
-			http.Error(w, "Cache policy unavailable", 503)
+			http.Error(w, "Cache policy unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		domain = p.domain(authClient, sess)
@@ -763,6 +764,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		span.SetAttributes(attribute.String("elida.isolation_mode", domain.mode), attribute.String("elida.isolation_domain", domain.fingerprint))
 	}
 
+	var obs *kvObservation
+	if route != nil || domain.mode != "" || (p.kv != nil && p.config.Backends[backend.Name].KVGroup != "" && r.URL.Path == "/v1/chat/completions") {
+		obs = &kvObservation{start: startTime, turn: session.CacheRoute{Mode: domain.mode, Domain: domain.fingerprint}}
+		if backend != routedBackend && route == nil {
+			obs.turn.Reason = "failover"
+		}
+		ctx = context.WithValue(ctx, kvObservationKey{}, obs)
+	}
 	// Create the backend request with context
 	var backendReq *http.Request
 	if apiFormat(backend.Type) == clientFormat {
@@ -800,7 +809,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	backend = target.backend
 
 	if route != nil {
-		route.finish(span, backend, statusCode)
+		route.finish(backend, statusCode)
+	}
+	if obs != nil {
+		if backend != routedBackend {
+			obs.turn.Reason = "failover"
+		}
+		obs.record(sess, span, route, backend.Name, statusCode)
 	}
 	p.telemetry.EndRequestSpan(span, statusCode, int64(len(requestBody)), bytesOut, nil)
 
@@ -817,7 +832,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		p.telemetry.RecordTokenUsage(ctx, tokInAfter-tokInBefore, tokOutAfter-tokOutBefore, reqModel, backend.Name)
+		in, out := tokInAfter-tokInBefore, tokOutAfter-tokOutBefore
+		if obs != nil {
+			in, out = obs.turn.PromptTokens, obs.output
+		}
+		p.telemetry.RecordTokenUsage(ctx, in, out, reqModel, backend.Name)
 		p.telemetry.RecordOperationDurationWithError(ctx, durationSec, reqModel, backend.Name, errorType)
 	}
 
@@ -1104,6 +1123,9 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	defer func() { _ = resp.Body.Close() }()
 
 	if streaming {
+		if obs, _ := req.Context().Value(kvObservationKey{}).(*kvObservation); obs != nil && resp.StatusCode == 200 {
+			resp.Body = &timedStream{resp.Body, obs}
+		}
 		return p.writeStream(w, resp, sess, backend)
 	}
 	return p.writeStandard(w, resp, sess, backend)

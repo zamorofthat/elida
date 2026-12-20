@@ -7,9 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"elida/internal/config"
 	"github.com/go-zeromq/zmq4"
 	"github.com/vmihailenco/msgpack/v5"
+
+	"elida/internal/config"
 )
 
 func TestKVEvents(t *testing.T) {

@@ -107,6 +107,13 @@ func addTokenUsage(sess *session.Session, u *TokenUsage, resp *http.Response, ba
 	if u.CacheReported {
 		cached = &u.CachedTokens
 	}
+	if resp.Request != nil {
+		if obs, _ := resp.Request.Context().Value(kvObservationKey{}).(*kvObservation); obs != nil {
+			obs.turn.PromptTokens = u.PromptTokens
+			obs.turn.CachedPromptTokens = cached
+			obs.output = u.CompletionTokens
+		}
+	}
 	sess.RecordReply(backend, u.PromptTokens, u.CompletionTokens, cached)
 	if size > 0 {
 		sess.SetPromptSample(u.PromptTokens, size)

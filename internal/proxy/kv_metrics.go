@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"math"
 	"net/http"
@@ -33,15 +34,15 @@ func (k *kvRouter) pressure(name, endpoint string) (float64, float64) {
 			q, u, ok := readLoad(endpoint)
 			k.Lock()
 			defer k.Unlock()
-			m := k.load[name]
-			m.pending = false
-			m.next = time.Now().Add(k.cfg.MetricsInterval)
+			sample := k.load[name]
+			sample.pending = false
+			sample.next = time.Now().Add(k.cfg.MetricsInterval)
 			if ok {
-				m.queue = q
-				m.usage = u
-				m.expires = time.Now().Add(3 * k.cfg.MetricsInterval)
+				sample.queue = q
+				sample.usage = u
+				sample.expires = time.Now().Add(3 * k.cfg.MetricsInterval)
 			}
-			k.load[name] = m
+			k.load[name] = sample
 		}()
 	}
 	if now.After(m.expires) {
@@ -51,11 +52,15 @@ func (k *kvRouter) pressure(name, endpoint string) (float64, float64) {
 }
 
 func readLoad(endpoint string) (float64, float64, bool) {
-	resp, err := kvHTTP.Get(endpoint)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, 0, false
 	}
-	defer resp.Body.Close()
+	resp, err := kvHTTP.Do(req)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		return 0, 0, false
 	}

@@ -102,3 +102,25 @@ func TestKVPrefixBounds(t *testing.T) {
 		t.Fatal("index cap")
 	}
 }
+
+func TestKVRouteHistory(t *testing.T) {
+	p, _, _ := kvFixture(t, nil)
+	for range 2 {
+		serve(p, kvRequest("s"))
+	}
+	c := p.manager.ListAll()[0].Snapshot().CacheByBackend["a"]
+	if len(c.Routes) != 2 || c.Routes[0].Reason != "load" || c.Routes[1].Reason != "session" || c.Routes[1].PromptTokens != 120 || c.Routes[1].CachedPromptTokens != nil || c.Routes[0].TTFT != nil {
+		t.Fatalf("history: %+v", c)
+	}
+}
+func TestKVFirstText(t *testing.T) {
+	rec := &kvObservation{start: time.Now().Add(-time.Second)}
+	rec.observe([]byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"cho"))
+	if rec.turn.TTFT != nil {
+		t.Fatal("role counted as text")
+	}
+	rec.observe([]byte("ices\":[{\"delta\":{\"content\":\"hi\"}}]}\n"))
+	if rec.turn.TTFT == nil || *rec.turn.TTFT < 1000 {
+		t.Fatal("missing split first text")
+	}
+}

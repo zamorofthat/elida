@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"elida/internal/config"
+	"elida/internal/policy"
+	"elida/internal/session"
 )
 
 func isolated(t *testing.T, mode string) func(*config.Config) {
@@ -129,5 +131,19 @@ func TestKVIsolationFailsClosed(t *testing.T) {
 	t.Setenv("TEST_KV_SECRET", "")
 	if cfg.ValidateKV() == nil {
 		t.Fatal("missing secret accepted")
+	}
+}
+
+func TestKVRiskOnlyTightens(t *testing.T) {
+	p, _, _ := kvFixture(t, isolated(t, "tenant"))
+	p.config.Isolation.SessionRisk = 5
+	p.policy = policy.NewEngine(policy.Config{})
+	s := session.NewSession("alice:conversation", "a", "")
+	original := p.domain("alice", s)
+	p.policy.AddExternalRiskPoints(s.ID, 10, "test")
+	after := p.domain("alice", s)
+	p.policy = policy.NewEngine(policy.Config{})
+	if original.mode != "tenant" || after.mode != "session" || after.salt == original.salt || p.domain("alice", s) != after {
+		t.Fatal("risk escalation failed to persist")
 	}
 }

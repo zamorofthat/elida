@@ -3,10 +3,12 @@ package session
 // CacheStats describes usage observed from one serving backend. Only prompts
 // with explicit cache counts contribute to the hit ratio's denominator.
 type CacheStats struct {
-	Responses            int64  `json:"responses"`
-	ReportedResponses    int64  `json:"reported_responses"`
-	ReportedPromptTokens int64  `json:"reported_prompt_tokens"`
-	CachedPromptTokens   *int64 `json:"cached_prompt_tokens"`
+	Routes               []CacheRoute `json:"routes,omitempty"`
+	Dropped              int64        `json:"routes_dropped,omitempty"`
+	Responses            int64        `json:"responses"`
+	ReportedResponses    int64        `json:"reported_responses"`
+	ReportedPromptTokens int64        `json:"reported_prompt_tokens"`
+	CachedPromptTokens   *int64       `json:"cached_prompt_tokens"`
 }
 
 // RecordReply updates token totals and coverage together so snapshots cannot
@@ -56,4 +58,35 @@ func (s *Session) RequireSessionCache(escalate bool) bool {
 		s.Metadata["cache_session_only"] = "true"
 	}
 	return s.Metadata["cache_session_only"] == "true"
+}
+
+// CacheRoute holds content-free observations for one chat request.
+type CacheRoute struct {
+	Backend            string  `json:"backend_id"`
+	Reason             string  `json:"route_reason"`
+	Affinity           float64 `json:"affinity_score"`
+	Mode               string  `json:"isolation_mode,omitempty"`
+	Domain             string  `json:"isolation_domain,omitempty"`
+	PromptTokens       int64   `json:"prompt_tokens"`
+	CachedPromptTokens *int64  `json:"cached_prompt_tokens"`
+	TTFT               *int64  `json:"ttft_ms"`
+	Status             int     `json:"status"`
+}
+
+// RecordCacheRoute keeps a bounded sample per backend. History is immutable
+// once published, so concurrent snapshots can share the previous slice.
+func (s *Session) RecordCacheRoute(turn CacheRoute) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.CacheByBackend == nil {
+		s.CacheByBackend = map[string]CacheStats{}
+	}
+	c := s.CacheByBackend[turn.Backend]
+	const limit = 64
+	if len(c.Routes) >= limit {
+		c.Routes = c.Routes[len(c.Routes)-limit+1:]
+		c.Dropped++
+	}
+	c.Routes = append(c.Routes[:len(c.Routes):len(c.Routes)], turn)
+	s.CacheByBackend[turn.Backend] = c
 }

@@ -15,8 +15,6 @@ import (
 	"elida/internal/config"
 	"elida/internal/router"
 	"elida/internal/session"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 type kvHint struct {
@@ -67,7 +65,7 @@ func newKV(c config.KVConfig) *kvRouter {
 }
 func (k *kvRouter) lookup(key [32]byte) string {
 	if e := k.hints[key]; e != nil {
-		h := e.Value.(kvHint)
+		h, _ := e.Value.(kvHint)
 		if time.Now().Before(h.expires) && k.epoch[h.backend] == h.epoch {
 			k.lru.MoveToFront(e)
 			return h.backend
@@ -84,7 +82,8 @@ func (k *kvRouter) remember(key [32]byte, name string) {
 	k.hints[key] = k.lru.PushFront(kvHint{key, name, time.Now().Add(k.cfg.TTL), k.epoch[name]})
 	if k.lru.Len() > k.cfg.MaxEntries {
 		e := k.lru.Back()
-		delete(k.hints, e.Value.(kvHint).key)
+		old, _ := e.Value.(kvHint)
+		delete(k.hints, old.key)
 		k.lru.Remove(e)
 	}
 }
@@ -184,7 +183,7 @@ func (r *kvRoute) release() {
 	defer r.k.Unlock()
 	r.k.active[r.backend.Name]--
 }
-func (r *kvRoute) finish(span trace.Span, b *router.Backend, status int) {
+func (r *kvRoute) finish(b *router.Backend, status int) {
 	k := r.k
 	k.Lock()
 	if b != r.backend || status >= 500 {
@@ -203,7 +202,6 @@ func (r *kvRoute) finish(span trace.Span, b *router.Backend, status int) {
 		}
 	}
 	k.Unlock()
-	span.SetAttributes(attribute.String("elida.backend", b.Name), attribute.String("elida.route_reason", r.reason), attribute.Float64("elida.affinity_score", r.affinity))
 }
 
 func (k *kvRouter) confidence(name string) float64 {
