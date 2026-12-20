@@ -14,7 +14,13 @@ type KVWeights struct {
 	Queue    float64 `yaml:"queue"`
 	Usage    float64 `yaml:"kv_usage"`
 }
+type KVEvents struct {
+	Endpoints  map[string]string `yaml:"endpoints"`
+	Topic      string            `yaml:"topic"`
+	StaleAfter time.Duration     `yaml:"stale_after"`
+}
 type KVConfig struct {
+	Events              KVEvents      `yaml:"events"`
 	Levels              []string      `yaml:"levels"`
 	FingerprintMessages int           `yaml:"fingerprint_messages"`
 	Weights             *KVWeights    `yaml:"weights"`
@@ -48,6 +54,16 @@ func (c *Config) ValidateKV() error {
 	}
 	for _, level := range k.Levels {
 		switch level {
+		case "events":
+			if len(k.Events.Endpoints) == 0 || k.Events.StaleAfter < 0 {
+				return fmt.Errorf("invalid KV event settings")
+			}
+			for name, endpoint := range k.Events.Endpoints {
+				u, err := url.Parse(endpoint)
+				if c.Backends[name].KVGroup == "" || err != nil || u.Scheme != "tcp" || u.Hostname() == "" || u.Port() == "" || u.User != nil {
+					return fmt.Errorf("invalid event backend or endpoint %q", name)
+				}
+			}
 		case "session":
 		case "prefix":
 			if !c.Isolation.Enabled {

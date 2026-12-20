@@ -15,6 +15,7 @@ import (
 	"net/http/httputil"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -200,6 +201,11 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 		)
 	}
 
+	if p.kv != nil && slices.Contains(cfg.KV.Levels, "events") {
+		if err := p.kv.startEvents(); err != nil {
+			return nil, err
+		}
+	}
 	return p, nil
 }
 

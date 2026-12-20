@@ -1579,6 +1579,9 @@ func (a *app) startServers() chan error {
 }
 
 func (a *app) shutdown(cancel context.CancelFunc) {
+	if a.proxyHandler != nil {
+		a.proxyHandler.StopKV()
+	}
 	slog.Info("shutting down gracefully", "timeout", a.cfg.ShutdownTimeout)
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), a.cfg.ShutdownTimeout)

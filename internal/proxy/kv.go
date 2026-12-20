@@ -26,6 +26,8 @@ type kvHint struct {
 	epoch   uint64
 }
 type kvRouter struct {
+	stop     func()
+	discount map[string]time.Time
 	sync.Mutex
 	secret [32]byte
 	cfg    config.KVConfig
@@ -57,7 +59,10 @@ func newKV(c config.KVConfig) *kvRouter {
 	}
 	var secret [32]byte
 	rand.Read(secret[:])
-	return &kvRouter{secret: secret, cfg: c, active: map[string]int{}, load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[[32]byte]*list.Element{}}
+	if c.Events.StaleAfter == 0 {
+		c.Events.StaleAfter = 30 * time.Second
+	}
+	return &kvRouter{discount: map[string]time.Time{}, secret: secret, cfg: c, active: map[string]int{}, load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[[32]byte]*list.Element{}}
 }
 func (k *kvRouter) lookup(key [32]byte) string {
 	if e := k.hints[key]; e != nil {
@@ -151,7 +156,7 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 			if queue >= float64(k.cfg.SpillQueueDepth) {
 				route.reason = "spill"
 			} else {
-				affinity = strength
+				affinity = strength * k.confidence(b.Name)
 			}
 		}
 		score := weights.Affinity*affinity - weights.Queue*queue/float64(k.cfg.SpillQueueDepth) - weights.Usage*used
@@ -195,4 +200,17 @@ func (r *kvRoute) finish(span trace.Span, b *router.Backend, status int) {
 	}
 	k.Unlock()
 	span.SetAttributes(attribute.String("elida.backend", b.Name), attribute.String("elida.route_reason", r.reason), attribute.Float64("elida.affinity_score", r.affinity))
+}
+
+func (k *kvRouter) confidence(name string) float64 {
+	if time.Now().Before(k.discount[name]) {
+		return .25
+	}
+	return 1
+}
+
+func (p *Proxy) StopKV() {
+	if p.kv != nil && p.kv.stop != nil {
+		p.kv.stop()
+	}
 }
