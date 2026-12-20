@@ -3,9 +3,9 @@
     "ws": "^8.21.1"
   },
   "devDependencies": {
-    "semantic-release": "^25.0.0",
-    "@semantic-release/commit-analyzer": "^13.0.0",
-    "@semantic-release/release-notes-generator": "^14.0.0",
-    "@semantic-release/github": "^11.0.0"
+    "@semantic-release/commit-analyzer": "^14.0.0",
+    "@semantic-release/core": "^1.0.0",
+    "@semantic-release/github": "^13.0.0",
+    "@semantic-release/release-notes-generator": "^15.0.0"
   }
 }
