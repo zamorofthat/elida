@@ -2,10 +2,12 @@ package proxy
 
 import (
 	"container/list"
+	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -25,6 +27,7 @@ type kvHint struct {
 }
 type kvRouter struct {
 	sync.Mutex
+	secret [32]byte
 	cfg    config.KVConfig
 	active map[string]int
 	load   map[string]kvLoad
@@ -46,7 +49,15 @@ func newKV(c config.KVConfig) *kvRouter {
 	if c.MetricsInterval == 0 {
 		c.MetricsInterval = time.Second
 	}
-	return &kvRouter{cfg: c, active: map[string]int{}, load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[[32]byte]*list.Element{}}
+	if c.Weights == nil {
+		c.Weights = &config.KVWeights{Affinity: 1, Queue: 0.6, Usage: 0.2}
+	}
+	if c.FingerprintMessages == 0 {
+		c.FingerprintMessages = 4
+	}
+	var secret [32]byte
+	rand.Read(secret[:])
+	return &kvRouter{secret: secret, cfg: c, active: map[string]int{}, load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[[32]byte]*list.Element{}}
 }
 func (k *kvRouter) lookup(key [32]byte) string {
 	if e := k.hints[key]; e != nil {
@@ -75,6 +86,7 @@ func (k *kvRouter) remember(key [32]byte, name string) {
 type kvRoute struct {
 	k        *kvRouter
 	backend  *router.Backend
+	prefix   [][32]byte
 	key      [32]byte
 	reason   string
 	affinity float64
@@ -109,9 +121,28 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	k := p.kv
 	key := sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%q/%q/%d", domain, group, model, s.ID, s.StartTime.UnixNano())))
 	route := &kvRoute{k: k, key: key, reason: "load"}
+	if slices.Contains(k.cfg.Levels, "prefix") {
+		route.prefix = k.prefixes(domain, group, model, body)
+	}
 	k.Lock()
 	defer k.Unlock()
-	warm := k.lookup(key)
+	warm := ""
+	kind := "session"
+	strength := 1.0
+	if len(k.cfg.Levels) == 0 || slices.Contains(k.cfg.Levels, "session") {
+		warm = k.lookup(key)
+	}
+	if warm == "" {
+		for i := len(route.prefix) - 1; i >= 0; i-- {
+			if name := k.lookup(route.prefix[i]); name != "" {
+				warm = name
+				kind = "prefix"
+				strength = .8 * float64(i+1) / float64(len(route.prefix))
+				break
+			}
+		}
+	}
+	weights := k.cfg.Weights
 	best := math.Inf(-1)
 	for _, b := range options {
 		queue, used := k.pressure(b.Name, p.config.Backends[b.Name].MetricsURL)
@@ -120,10 +151,10 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 			if queue >= float64(k.cfg.SpillQueueDepth) {
 				route.reason = "spill"
 			} else {
-				affinity = 1
+				affinity = strength
 			}
 		}
-		score := affinity - 0.6*queue/float64(k.cfg.SpillQueueDepth) - 0.2*used
+		score := weights.Affinity*affinity - weights.Queue*queue/float64(k.cfg.SpillQueueDepth) - weights.Usage*used
 		if score > best {
 			best = score
 			route.backend = b
@@ -133,7 +164,7 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	}
 	if route.backend != nil {
 		if route.affinity > 0 {
-			route.reason = "session"
+			route.reason = kind
 		}
 		k.active[route.backend.Name]++
 	}
@@ -155,7 +186,12 @@ func (r *kvRoute) finish(span trace.Span, b *router.Backend, status int) {
 		r.affinity = 0
 	}
 	if status >= 200 && status < 300 && b == r.backend && k.epoch[b.Name] == r.epoch {
-		k.remember(r.key, b.Name)
+		for _, key := range r.prefix {
+			k.remember(key, b.Name)
+		}
+		if len(k.cfg.Levels) == 0 || slices.Contains(k.cfg.Levels, "session") {
+			k.remember(r.key, b.Name)
+		}
 	}
 	k.Unlock()
 	span.SetAttributes(attribute.String("elida.backend", b.Name), attribute.String("elida.route_reason", r.reason), attribute.Float64("elida.affinity_score", r.affinity))

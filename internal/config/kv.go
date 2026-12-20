@@ -9,12 +9,20 @@ import (
 	"time"
 )
 
+type KVWeights struct {
+	Affinity float64 `yaml:"affinity"`
+	Queue    float64 `yaml:"queue"`
+	Usage    float64 `yaml:"kv_usage"`
+}
 type KVConfig struct {
-	Enabled         bool          `yaml:"enabled"`
-	SpillQueueDepth int           `yaml:"spill_queue_depth"`
-	MetricsInterval time.Duration `yaml:"metrics_interval"`
-	TTL             time.Duration `yaml:"ttl"`
-	MaxEntries      int           `yaml:"prefix_index_max_entries"`
+	Levels              []string      `yaml:"levels"`
+	FingerprintMessages int           `yaml:"fingerprint_messages"`
+	Weights             *KVWeights    `yaml:"weights"`
+	Enabled             bool          `yaml:"enabled"`
+	SpillQueueDepth     int           `yaml:"spill_queue_depth"`
+	MetricsInterval     time.Duration `yaml:"metrics_interval"`
+	TTL                 time.Duration `yaml:"ttl"`
+	MaxEntries          int           `yaml:"prefix_index_max_entries"`
 }
 
 func (c *Config) ValidateKV() error {
@@ -27,6 +35,27 @@ func (c *Config) ValidateKV() error {
 	}
 	if k.SpillQueueDepth < 0 || k.MaxEntries < 0 || k.TTL < 0 || k.MetricsInterval < 0 {
 		return fmt.Errorf("negative KV routing limit")
+	}
+	if k.FingerprintMessages < 0 || k.FingerprintMessages > 64 {
+		return fmt.Errorf("fingerprint_messages must be between 0 and 64")
+	}
+	if k.Weights != nil {
+		for _, w := range []float64{k.Weights.Affinity, k.Weights.Queue, k.Weights.Usage} {
+			if w < 0 || math.IsNaN(w) || math.IsInf(w, 0) {
+				return fmt.Errorf("invalid KV weight")
+			}
+		}
+	}
+	for _, level := range k.Levels {
+		switch level {
+		case "session":
+		case "prefix":
+			if !c.Isolation.Enabled {
+				return fmt.Errorf("prefix routing requires enabled cache isolation")
+			}
+		default:
+			return fmt.Errorf("unknown KV routing level %q", level)
+		}
 	}
 	groups := 0
 	for name, b := range c.Backends {

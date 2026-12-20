@@ -70,3 +70,35 @@ func TestKVLoad(t *testing.T) {
 		t.Fatalf("sample %v %v %v", q, u, ok)
 	}
 }
+
+func TestKVPrefixDomain(t *testing.T) {
+	edit := isolated(t, "zone")
+	p, a, b := kvFixture(t, func(c *config.Config) { edit(c); c.KV.Levels = []string{"session", "prefix"} })
+	p.kv.active["a"] = 2
+	serve(p, saltedRequest("a", "s"))
+	p.kv.active["a"] = 0
+	serve(p, saltedRequest("a", "new"))
+	serve(p, saltedRequest("b", "s"))
+	if len(b()) != 2 || len(a()) != 1 {
+		t.Fatalf("expected same-zone prefix on b, isolated cold request on a, got %d/%d", len(a()), len(b()))
+	}
+	p.kv.epoch["b"]++
+	serve(p, saltedRequest("a", "new"))
+	if len(a()) != 2 {
+		t.Fatal("backend reset retained affinity")
+	}
+}
+func TestKVPrefixBounds(t *testing.T) {
+	k := newKV(config.KVConfig{MaxEntries: 2, FingerprintMessages: 3})
+	keys := k.prefixes("domain", "group", "model", []byte(`{"messages":[{"content":"one"},{"content":"two"},{"content":"three"}]}`))
+	fork := k.prefixes("domain", "group", "model", []byte(`{"messages":[{"content":"one"},{"content":"branch"}]}`))
+	if len(keys) != 3 || len(fork) != 2 || keys[0] != fork[0] || keys[1] == fork[1] {
+		t.Fatal("prefix chain lost fork boundary")
+	}
+	for _, key := range keys {
+		k.remember(key, "a")
+	}
+	if k.lookup(keys[0]) != "" || len(k.hints) != 2 {
+		t.Fatal("index cap")
+	}
+}
