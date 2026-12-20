@@ -1,0 +1,1 @@
+kv_routing: {enabled: true, levels: [session, prefix]}
