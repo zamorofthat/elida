@@ -49,13 +49,14 @@ wired "$release" 'scripts/release-channels.sh "$GITHUB_REF_NAME"' "the release w
 wired "$release" "type=raw,value=latest,enable=\${{ steps.channels.outputs.stable == 'true' }}" "Docker latest is written for a stable tag only"
 wired .goreleaser.yaml '(not .Prerelease)' "the Homebrew cask is not uploaded for a prerelease"
 
-# No other workflow step may write `latest` from a tag.
-others=$(grep -n 'value=latest' "$root"/.github/workflows/*.yml | grep -v "steps.channels.outputs.stable == 'true'" | grep -v "github.ref == 'refs/heads/main'" || true)
+# Nothing else may write `latest`: not from a tag, and not from a push to
+# main, which lands before any release exists for it.
+others=$(grep -n 'value=latest' "$root"/.github/workflows/*.yml | grep -v "steps.channels.outputs.stable == 'true'" || true)
 if [ -n "$others" ]; then
   echo "FAIL  a workflow writes Docker latest without the stable-tag rule:" >&2
   echo "$others" >&2
   fail=1
 else
-  echo "ok    no other workflow writes Docker latest from a tag"
+  echo "ok    only a stable release writes Docker latest"
 fi
 exit "$fail"
