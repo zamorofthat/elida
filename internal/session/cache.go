@@ -34,3 +34,16 @@ func (s *Session) RecordReply(backend string, in, out int64, cached *int64) {
 	}
 	s.CacheByBackend[backend] = c
 }
+
+// MoveRequest corrects the provisional backend recorded before policy ran.
+func (s *Session) MoveRequest(from, to string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.BackendsUsed[from] > 1 {
+		s.BackendsUsed[from]--
+	} else {
+		delete(s.BackendsUsed, from)
+	}
+	s.BackendsUsed[to]++
+	s.Backend = to
+}

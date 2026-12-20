@@ -59,6 +59,8 @@ func autoBackendKey(name, typ string) (string, string) {
 
 // Config holds all configuration for ELIDA
 type Config struct {
+	KV KVConfig `yaml:"kv_routing"`
+
 	Listen          string                   `yaml:"listen"`
 	Backend         string                   `yaml:"backend"`  // Single backend (backward compat)
 	Backends        map[string]BackendConfig `yaml:"backends"` // Multi-backend configuration
@@ -541,6 +543,9 @@ type PolicyRule struct {
 
 // BackendConfig defines a single backend configuration
 type BackendConfig struct {
+	KVGroup    string `yaml:"kv_group"`
+	MetricsURL string `yaml:"metrics_url"`
+
 	URL     string   `yaml:"url"`
 	Type    string   `yaml:"type"`    // ollama, openai, anthropic, mistral
 	Models  []string `yaml:"models"`  // glob patterns: ["gpt-*", "claude-*"]
@@ -1583,6 +1588,9 @@ func (c *Config) Validate() *ValidationResult {
 	var errors []ValidationError
 	var warnings []ValidationError
 
+	if err := c.ValidateKV(); err != nil {
+		errors = append(errors, ValidationError{Field: "kv_routing", Message: err.Error()})
+	}
 	if w := c.Panel.ToolChainWeight; math.IsNaN(w) || w < 0 || w > 1 {
 		errors = append(errors, ValidationError{
 			Field:   "panel.tool_chain_weight",

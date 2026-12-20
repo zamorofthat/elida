@@ -54,6 +54,8 @@ type WebSocketHandler interface {
 
 // Proxy handles proxying requests to the backend
 type Proxy struct {
+	kv *kvRouter
+
 	config                  *config.Config
 	store                   session.Store
 	manager                 *session.Manager
@@ -131,6 +133,12 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 		manager: manager,
 	}
 
+	if err := cfg.ValidateKV(); err != nil {
+		return nil, err
+	}
+	if cfg.KV.Enabled {
+		p.kv = newKV(cfg.KV)
+	}
 	nets, err := parseTrustedNetworks(cfg.Proxy.Auth.TrustedNetworks)
 	if err != nil {
 		return nil, fmt.Errorf("parsing proxy.auth.trusted_networks: %w", err)
@@ -654,6 +662,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var route *kvRoute
+	if p.kv != nil && backend == routedBackend && sess.GetPinnedBackend() == "" {
+		route = p.chooseKV(r, sess, backend, requestBody, authClient)
+		if route != nil {
+			if route.backend == nil {
+				http.Error(w, "No eligible replica", http.StatusServiceUnavailable)
+				return
+			}
+			if route.backend != backend {
+				sess.MoveRequest(backend.Name, route.backend.Name)
+			}
+			backend = route.backend
+			defer route.release()
+		}
+	}
+
 	// Record the calls the request carries, parsed once above. Tools the
 	// request only offers the model are not calls; calls re-sent in the
 	// conversation are counted once by ID in RecordToolCallOnce.
@@ -710,10 +734,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Snapshot token counts before request for per-request delta
 	tokInBefore, tokOutBefore := sess.GetTokens()
 
+	if route != nil {
+		routedBackend = backend
+	}
 	target := requestTarget{backend: backend, routed: routedBackend, model: extractModelFromBody(requestBody)}
 	statusCode, bytesOut := p.handleBackend(w, backendReq, r, sess, &target, isStreaming)
 	backend = target.backend
 
+	if route != nil {
+		route.finish(span, backend, statusCode)
+	}
 	p.telemetry.EndRequestSpan(span, statusCode, int64(len(requestBody)), bytesOut, nil)
 
 	// Record per-request GenAI metrics (token usage + operation duration)
