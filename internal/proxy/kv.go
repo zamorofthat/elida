@@ -26,8 +26,9 @@ type kvHint struct {
 	epoch   uint64
 }
 type kvRouter struct {
-	stop     func()
-	discount map[string]time.Time
+	tokenizer *http.Client
+	stop      func()
+	discount  map[string]time.Time
 	sync.Mutex
 	secret [32]byte
 	cfg    config.KVConfig
@@ -62,7 +63,7 @@ func newKV(c config.KVConfig) *kvRouter {
 	if c.Events.StaleAfter == 0 {
 		c.Events.StaleAfter = 30 * time.Second
 	}
-	return &kvRouter{discount: map[string]time.Time{}, secret: secret, cfg: c, active: map[string]int{}, load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[[32]byte]*list.Element{}}
+	return &kvRouter{tokenizer: tokenizerClient(c.TokenizerSocket, c.TokenizerTimeout), discount: map[string]time.Time{}, secret: secret, cfg: c, active: map[string]int{}, load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[[32]byte]*list.Element{}}
 }
 func (k *kvRouter) lookup(key [32]byte) string {
 	if e := k.hints[key]; e != nil {
@@ -126,7 +127,10 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	k := p.kv
 	key := sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%q/%q/%d", domain, group, model, s.ID, s.StartTime.UnixNano())))
 	route := &kvRoute{k: k, key: key, reason: "load"}
-	if slices.Contains(k.cfg.Levels, "prefix") {
+	if slices.Contains(k.cfg.Levels, "tokens") {
+		route.prefix = k.tokenPrefixes(r.Context(), domain, group, model, body)
+	}
+	if len(route.prefix) == 0 && slices.Contains(k.cfg.Levels, "prefix") {
 		route.prefix = k.prefixes(domain, group, model, body)
 	}
 	k.Lock()
@@ -210,6 +214,9 @@ func (k *kvRouter) confidence(name string) float64 {
 }
 
 func (p *Proxy) StopKV() {
+	if p.kv != nil && p.kv.tokenizer != nil {
+		p.kv.tokenizer.CloseIdleConnections()
+	}
 	if p.kv != nil && p.kv.stop != nil {
 		p.kv.stop()
 	}

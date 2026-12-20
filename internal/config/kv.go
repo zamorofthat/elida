@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -20,6 +21,9 @@ type KVEvents struct {
 	StaleAfter time.Duration     `yaml:"stale_after"`
 }
 type KVConfig struct {
+	TokenizerSocket     string        `yaml:"tokenizer_socket"`
+	TokenizerTimeout    time.Duration `yaml:"tokenizer_timeout"`
+	BlockSize           int           `yaml:"block_size"`
 	Events              KVEvents      `yaml:"events"`
 	Levels              []string      `yaml:"levels"`
 	FingerprintMessages int           `yaml:"fingerprint_messages"`
@@ -54,6 +58,10 @@ func (c *Config) ValidateKV() error {
 	}
 	for _, level := range k.Levels {
 		switch level {
+		case "tokens":
+			if !c.Isolation.Enabled || !filepath.IsAbs(k.TokenizerSocket) || k.TokenizerTimeout < 0 || k.BlockSize < 1 || k.BlockSize > 4096 {
+				return fmt.Errorf("tokens requires isolation, an absolute tokenizer_socket, valid timeout and block_size between 1 and 4096")
+			}
 		case "events":
 			if len(k.Events.Endpoints) == 0 || k.Events.StaleAfter < 0 {
 				return fmt.Errorf("invalid KV event settings")
