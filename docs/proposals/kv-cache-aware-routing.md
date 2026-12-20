@@ -1,67 +1,207 @@
-# KV cache accounting, affinity and isolation
+# KV cache routing and isolation
 
-ELIDA can use session history to choose among equivalent inference replicas.
-The inference service owns the KV blocks and handles eviction. ELIDA should
-remain usable with one backend and without a tokenizer, GPU runtime or cgo.
+**Experimental.** Routing and isolation are independent opt-ins. The default
+build supports session hints, message fingerprints and a local tokenizer
+interface. Build with `-tags kv_events` to consume vLLM events. The inference
+service owns all KV blocks. ELIDA keeps only short-lived routing hints.
 
-## 1. Measure cache reporting
+Local tests exercise simulated backends. Real GPU latency, production cache
+separation, tokenizer parity and offload-tier behavior remain release gates.
+Do not enable multi-tenant traffic on the strength of a successful HTTP response.
 
-Implemented in this branch. [Session records](../session-records.md#prompt-cache-usage)
-show which serving backends have reported cached tokens, including zero.
-An absent report leaves support unknown. This evidence says nothing about
-salt enforcement, available memory or whether a specific prefix is still warm.
-There are no probes or changes to backend selection.
+## Stage 1. Measure usage
 
-Before enabling routing, capture a baseline on realistic multi-turn sessions
-with a fixed model, replica count, concurrency and GPU allocation. Record the
-fraction of replies with cache counts alongside the token hit ratio. Some
-backends may only report positive hits, biasing a partial sample upward.
+Use [session records](../session-records.md#prompt-cache-usage) to check
+reporting coverage. Absent cache counts are unknown. If a provider only
+reports hits, the observed hit ratio overstates performance. Check cold and
+warm replies, including the final stream usage event. Reporting cached tokens
+does not establish support for cache salts.
 
-## 2. Test session affinity behind an opt-in setting
+## Stage 2. Route within a replica group
 
-Rank eligible replicas of the same model after policy, health, context limits,
-explicit routing and existing failover constraints. Prefer the replica that
-last served a successful turn. Keep this hint separate from failover pins.
-Expire it on restart, model revision change or loss of eligibility. Use queue
-depth and KV pressure to spill to another replica. When load data goes stale,
-fall back to local in-flight counts and existing routing. Never widen eligibility.
+Give equivalent OpenAI-compatible chat replicas the same `kv_group`. Group
+membership is an operator assertion that model revisions, adapters, templates,
+credential scope, policy and cache tiers are interchangeable. Give each
+backend its own key. Use exact model names. Move to a fresh group on revision
+changes. Start with `levels: [session]` and isolation off on a single-tenant lab.
 
-Replay identical sessions against at least two replicas. Compare round-robin,
-sticky sessions and load-aware affinity under normal load, hot sessions and
-replica loss. Measure time to first content token at p50 and p95, throughput,
-cache reporting coverage and uncached prompt tokens. Require a repeatable
-latency improvement over sticky routing or a measurable reduction in tail
-latency under load without reducing throughput before choosing defaults.
+```yaml
+backends:
+  gpu-a:
+    url: http://gpu-a:8000
+    type: openai
+    api_key: "${GPU_A_KEY}"
+    default: true
+    models: [lab-model]
+    kv_group: lab-v1
+    metrics_url: http://gpu-a:8000/metrics
+  gpu-b:
+    url: http://gpu-b:8000
+    type: openai
+    api_key: "${GPU_B_KEY}"
+    models: [lab-model]
+    kv_group: lab-v1
+    metrics_url: http://gpu-b:8000/metrics
+kv_routing:
+  enabled: true
+  levels: [session]
+  weights: {affinity: 1.0, queue: 0.6, kv_usage: 0.2}
+  spill_queue_depth: 16
+  metrics_interval: 1s
+  ttl: 5m
+  prefix_index_max_entries: 65536
+  fingerprint_messages: 4
+```
 
-## 3. Verify isolation independently
+Only POST /v1/chat/completions participates. Normal selection and request
+policy run first. Explicit `X-Backend` selections and failover pins take
+precedence. Candidates must match the group, API type, model patterns,
+estimated context fit and available failover health flags. There is no
+background health probe. An empty candidate set returns 503. A failed
+attempt uses the existing failover controller and configured fallback order.
+Keep that order within the same trust boundary.
 
-Require authenticated tenant identity and a trusted policy source for zones.
-Use a unique server-side session instance for session isolation. Derive a salt
-from a referenced secret and an unambiguous encoding of the deployment, mode
-and domain components. Support explicit shared, tenant, tenant plus zone and
-per-session scopes. Policy may tighten the boundary. Strip client salts and
-apply the server value to the final serialized body on every attempt, including
-translations, retries and failover. Keep salts and prompt fingerprints out of logs.
+A successful turn seeds affinity for that session instance. A cold request
+prefers the lowest load, breaking ties by backend name. Queue pressure uses
+the greater of local routed requests in flight and the largest reported
+`vllm:num_requests_waiting`. The score subtracts weighted queue depth
+divided by the spill threshold and weighted `vllm:kv_cache_usage_perc` from
+weighted affinity. At the threshold, the warm replica loses its bonus.
+Scrapes are asynchronous, on demand, without credentials or redirects.
+Samples expire after three intervals. A missing configured sample uses local
+load and 50% usage. Omit metrics URLs for purely local load tracking.
 
-Require verified support across every cache tier and request format. Fail
-closed if identity, secret or eligible backends are missing. Test with a
-fresh prefix and a positive same-domain reuse control on each replica, then
-repeat across domains, through failover and after secret rotation. Missing
-measurements make the test inconclusive. A cross-domain hit blocks release.
+## Stage 3. Enforce a cache domain
 
-## 4. Evaluate prefix matching
+Use a dedicated ELIDA instance for this profile. It accepts chat completions
+and answers GET /v1/models locally. Other endpoints, upgrades, encoded bodies
+and query strings are rejected. Every configured backend, including every
+fallback, must use the OpenAI format and declare `cache_salt_verified: true`.
+Enable that flag only in a controlled verification lab first. It records an
+operator assertion. ELIDA cannot detect an engine that silently ignores salts.
 
-Only after isolation is verified, test a bounded, expiring in-memory index of
-keyed fingerprints over the stable prompt head and successive messages.
-Partition by isolation domain, model revision, adapter and chat template.
-Treat a match as an estimate. Compare against session affinity on forks and
-shared tools. Measure memory per entry and avoid fixed million-entry defaults
-until the benefit and footprint are known.
+Add the following sections to the replica example and set the verified flag
+on each backend. Provide a separate random secret of at least 32 bytes
+through the named environment variable. Restart all replicas together to
+rotate it. Rotation gives cold cache domains.
 
-## 5. Investigate eviction signals
+```yaml
+proxy:
+  auth:
+    enabled: true
+    keys:
+      - {name: alice, key: "${KV_KEY_A}"}
+      - {name: bob, key: "${KV_KEY_B}"}
+session:
+  header: X-Session-ID
+  generate_if_missing: true
+cache_isolation:
+  enabled: true
+  deployment: lab-west
+  mode: tenant
+  salt_secret_ref: env:ELIDA_CACHE_SALT_SECRET
+  clients:
+    alice: {tenant: team-a, zone: engineering}
+    bob: {tenant: team-b, zone: engineering}
+```
 
-Byte fingerprints cannot identify token blocks directly. Validate a reliable
-mapping before using block events to evict specific entries. Start with
-backend-level invalidation, discard stale state on reconnect and test under
-memory pressure. Evaluate an external tokenizer or delegation to the cluster
-scheduler only if replay data justifies the operational cost.
+| Mode | Reuse scope |
+| --- | --- |
+| shared | One deployment, explicitly single trust zone |
+| tenant | Deployment and authenticated tenant, the default when enabled |
+| zone | Deployment, tenant and configured zone |
+| session | Deployment, tenant, zone, named client and session instance |
+
+Named identity comes from proxy credentials. A shared key or trusted network
+cannot supply a tenant. Session mode requires a resolvable session identity.
+Clients sharing credentials can deliberately reuse an active session ID.
+Give mutually untrusted agents different credentials. With a policy engine,
+a positive `session_risk_threshold` tightens the mode for the rest of a live
+session once the score reaches that value. Require a session ID on every
+request when using this option. Use one ELIDA writer per session for this
+latch. Concurrent Redis writers can overwrite each other's session state.
+
+The proxy removes client salts before capture, then applies an HMAC-SHA256
+salt to each final upstream JSON body, including retries. Upstream error
+bodies are replaced to avoid echoing input. Keep the backend network private,
+require trusted servers that never reflect request fields and disable request
+body logging upstream. Salting limits prefix reuse. It cannot provide complete
+tenant isolation or eliminate shared GPU timing effects. Verify all offload
+tiers and prevent direct access to inference servers. See
+[vLLM security guidance](https://docs.vllm.ai/en/latest/usage/security/).
+
+## Stage 4. Test message prefixes
+
+After verifying domains, enable `levels: [session, prefix]`. New sessions
+can inherit a hint from the longest matching message chain within the same
+domain, group and model. The keyed fingerprint includes tools and template
+options. It is an estimate. The process-local LRU shares a TTL and capacity
+across session and prefix keys. Restarts discard hints. No prompt
+fingerprints are exported. Compare fork-heavy workloads with stage 2.
+
+## Stage 5. Test eviction awareness
+
+Build with `CGO_ENABLED=0 go build -tags kv_events ./cmd/elida`. Add these
+keys inside `kv_routing` and configure each vLLM publisher with the same topic.
+Use private, trusted TCP endpoints. The subscriber has no CurveZMQ support.
+
+```yaml
+levels: [session, prefix, events]
+events:
+  topic: kv
+  stale_after: 30s
+  endpoints:
+    gpu-a: tcp://gpu-a:5557
+    gpu-b: tcp://gpu-b:5557
+```
+
+The [vLLM event feed](https://github.com/vllm-project/vllm/blob/main/vllm/distributed/kv_events.py)
+uses multipart ZeroMQ messages. ELIDA reads event tags, ignoring token IDs.
+A clear, first batch, sequence gap or resumed stale feed invalidates that
+replica's hints. A removal discounts affinity to 25% until the stale interval
+expires. There is no per-block residency map. Require an improvement under
+memory pressure before enabling the subscriber in a deployment.
+
+## Stage 6. Test block-aligned token matching
+
+With isolation enabled, add `tokens` to the levels, set `block_size` to the
+engine block size, and configure `tokenizer_socket` with an absolute Unix
+socket path. A trusted operator-provided sidecar receives the unsalted chat
+JSON via POST /tokenize and must return `{"count": 3, "tokens": [1, 2, 3]}`
+with the actual token IDs. Restrict socket permissions. The sidecar sees
+prompts and must use the exact model tokenizer, template and adapter settings.
+
+The default `tokenizer_timeout` is 100ms. Failure falls back to message
+fingerprints if enabled. The first 1,024 complete blocks at most are indexed.
+These local keys track successful requests. They cannot establish physical
+block residency or correlate directly with vLLM block hashes. Verify parity
+against real engine output before trusting scores. Measure the added latency.
+
+## Verification and rollout
+
+Run on a private test deployment with authorized inputs. Set KV_KEY_A and
+KV_KEY_B to keys for different tenants, use header routing, disable failover
+for the per-replica check and confirm backend identities in session records.
+
+```sh
+python3 scripts/kv_bench.py isolate http://127.0.0.1:8421 lab-model --backend gpu-a --backend gpu-b
+python3 scripts/kv_bench.py replay http://127.0.0.1:8421 turns.jsonl --label session-prefix --workers 4
+python3 scripts/kv_bench.py report < sessions.json
+```
+
+Use one JSON object per line with a `session_id` and a `body` containing a
+complete chat request for that turn. Replay sends the supplied content to
+the chosen URL. Use loopback or authenticated TLS. Each session runs in
+order. Capture sessions.json from the authorized GET /control/sessions API.
+
+The isolation command checks cold and warm responses for A then B using
+a fresh prefix on each replica. Missing counts or failed warm controls are
+inconclusive and exit nonzero. Any cross-domain reuse blocks rollout.
+Repeat through failover and after rotation. For performance, compare
+separately configured round-robin, sticky, prefix and event deployments at
+fixed GPU count, model, workload and concurrency. Use matching cold starts
+and warmups. Check reporting coverage, TTFT p50/p95, uncached tokens and
+throughput. No performance improvement has been established by local tests.
+
+Roll back optional scoring by removing levels or disabling kv_routing. Keep
+cache isolation enabled while mutually untrusted traffic shares the service.

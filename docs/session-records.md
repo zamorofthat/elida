@@ -450,3 +450,19 @@ ELIDA extends the CDR concept with:
 - Policy violation tracking
 - Backend routing information
 - Metadata for custom attributes
+
+## Experimental cache routing history
+
+With [KV routing or isolation](proposals/kv-cache-aware-routing.md) active,
+each backend's `cache_by_backend` entry can include the latest 64 `routes`
+and a `routes_dropped` count. A route contains the serving backend, HTTP
+status, route reason, affinity score, prompt tokens, nullable cached prompt
+tokens and nullable `ttft_ms`. Isolation adds the mode and a domain
+fingerprint. TTFT measures elapsed time from request processing to the first
+nonempty streamed chat content delta observed from the backend. A role-only
+delta or a nonstreaming response has no TTFT.
+
+Request spans expose the same observations as `elida.*` attributes, omitting
+unknown counts and timings. Session span cache events contain only aggregate
+counts. The offline report uses retained successful routes and includes the
+dropped count so consumers can distinguish a sample from full-session totals.
