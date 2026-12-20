@@ -304,3 +304,42 @@ curl http://localhost:9090/control/settings/diff
   }
 }
 ```
+
+## Live session events
+
+Open `GET /control/sessions/events` with a control API key in the Authorization
+Bearer header or X-API-Key. This route requires control authentication even
+on a local server. With control auth disabled it returns 403. The literal
+path segment `events` is reserved here. Historical queries under
+`/control/events` remain independent.
+
+```sh
+curl -N -H "Authorization: Bearer $ELIDA_CONTROL_KEY" \
+  http://127.0.0.1:9421/control/sessions/events
+```
+
+The first SSE frame is `ready` with the current cursor. Each following data
+event contains a UTC timestamp, type and `session_ref` (the first 16 bytes of
+SHA-256 of the session ID, encoded as hex). This reference correlates reused
+IDs and is unsuitable for authorization. The feed omits client headers, raw
+session IDs, prompts, matches, tool arguments and response content.
+
+| Event | Meaning |
+|---|---|
+| session_started | New session created |
+| session_activity | Request tracking began |
+| leg_switched | Failover succeeded, with configured backend names in from and to, and translated when true |
+| risk_changed | Policy score changed, with the new risk_score |
+| session_ended | Session end reported, including kill or timeout |
+| session_resumed | Killed session resumed |
+
+Save the SSE `id` after processing each frame. Send that exact value in
+`Last-Event-ID` to resume after it. Heartbeats repeat the current cursor
+during idle periods. A malformed cursor returns 400.
+
+Replay is local to the process, including with Redis. Only the newest
+65,536 events are available, for up to five minutes. After a restart, a
+replica change, an expired or overwritten event, or a future cursor, a
+`gap` frame supplies a new cursor. Refresh from `GET /control/sessions`
+and reconcile incoming events with the snapshot. A slow reader can miss
+events or disconnect without blocking inference.

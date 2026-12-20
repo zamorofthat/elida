@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,8 +36,10 @@ type KillBlockConfig struct {
 
 // Manager handles session lifecycle, timeouts, and cleanup
 type Manager struct {
-	store   Store
-	timeout time.Duration
+	live     atomic.Pointer[LiveFeed]
+	liveOnce sync.Once
+	store    Store
+	timeout  time.Duration
 
 	// Cleanup interval for expired sessions
 	cleanupInterval time.Duration
@@ -203,6 +206,7 @@ func (m *Manager) TrackRequest(sess *Session) (end func()) {
 		m.inflightIDs = make(map[string]int)
 	}
 	m.inflightIDs[sess.ID]++
+	m.live.Load().publish(sess.ID, LiveEvent{Type: "session_activity"})
 	m.inflightMu.Unlock()
 
 	var once sync.Once
@@ -240,6 +244,7 @@ func (m *Manager) reportEnd(sess *Session) bool {
 	m.markEndLocked(sess, end, false)
 	m.inflightMu.Unlock()
 
+	m.live.Load().publish(sess.ID, LiveEvent{Type: "session_ended"})
 	if m.onSessionEnd != nil {
 		m.onSessionEnd(sess)
 	}
@@ -306,6 +311,7 @@ func (m *Manager) reportWaitingEnd(id string) {
 	m.markEndLocked(cur, end, false)
 	m.inflightMu.Unlock()
 
+	m.live.Load().publish(cur.ID, LiveEvent{Type: "session_ended"})
 	if m.onSessionEnd != nil {
 		m.onSessionEnd(cur)
 	}
@@ -396,6 +402,7 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 	}
 
 	sess := NewSession(id, backend, clientAddr)
+	m.live.Load().publish(sess.ID, LiveEvent{Type: "session_started"})
 	m.store.Put(sess)
 
 	slog.Info("session created",
@@ -462,6 +469,7 @@ func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string
 	}
 
 	sess := NewSession(sessionID, backendURL, clientAddr)
+	m.live.Load().publish(sess.ID, LiveEvent{Type: "session_started"})
 	m.store.Put(sess)
 
 	// Update client mapping (now includes backend)
@@ -716,6 +724,7 @@ func (m *Manager) Resume(id string) bool {
 		return false
 	}
 
+	m.live.Load().publish(sess.ID, LiveEvent{Type: "session_resumed"})
 	// Persist the resumed state
 	m.store.Put(sess)
 
@@ -800,6 +809,7 @@ func (m *Manager) Complete(id string) {
 
 	// Persist completed state to store (important for Redis-backed deployments)
 	m.store.Put(sess)
+	m.reportEnd(sess)
 
 	slog.Info("session completed",
 		"session_id", id,

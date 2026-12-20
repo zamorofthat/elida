@@ -1586,6 +1586,7 @@ func (a *app) shutdown(cancel context.CancelFunc) {
 	}
 
 	if a.controlServer != nil {
+		a.controlHandler.StopStreams()
 		if err := a.controlServer.Shutdown(shutdownCtx); err != nil {
 			slog.Error("control server shutdown error", "error", err)
 		}

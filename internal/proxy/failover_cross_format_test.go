@@ -925,3 +925,38 @@ func TestCrossFormatWholeReplyCountsWhatItLeavesOut(t *testing.T) {
 		t.Errorf("dropped = %v, want the reply's reasoning counted once", sess.Snapshot().TranslationDropped)
 	}
 }
+
+func TestLiveEventsCrossFormatFailover(t *testing.T) {
+	p, primary, _ := crossPair(t, http.StatusOK, "application/json", openAIReply, allowCrossFormat("fallback"), approvedFallback)
+	feed := p.manager.EnableLive()
+	primary.down.Store(true)
+	if w := serve(p, claudeRequest(false)); w.Code != http.StatusOK {
+		t.Fatalf("failover: %d %s", w.Code, w.Body.String())
+	}
+	_, head := feed.Cursor()
+	switches := 0
+	for i := uint64(0); i < head; i++ {
+		ev, wake, gap := feed.Next(i)
+		if gap || wake != nil {
+			t.Fatalf("missing event after %d", i)
+		}
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, private := range []string{"list the files", "client-anthropic-key", "client-oauth-token", "fallback-key", "command", "a.txt", "from the fallback", "toolu_1"} {
+			if strings.Contains(string(raw), private) {
+				t.Fatalf("private content in live event %d", i)
+			}
+		}
+		if ev.Type == "leg_switched" {
+			switches++
+			if ev.From != "primary" || ev.To != "fallback" || !ev.Translated {
+				t.Fatalf("wrong switch: %+v", ev)
+			}
+		}
+	}
+	if switches != 1 {
+		t.Fatalf("got %d live switches, want one", switches)
+	}
+}
