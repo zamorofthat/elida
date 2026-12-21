@@ -84,6 +84,38 @@ their comparisons were excluded. The [new spec](kv-benchmark-reliability-spec.md
 defines the same-host test needed to distinguish build effects from changes
 in baseline performance. Routing remains experimental.
 
+### Matched two-H100 diagnostic on 21 December 2026
+
+The harness on `3bc5300` compared `142ec39` (A) and `1701537` (B) on the
+same host. All 35,840 requests reported timing and usage. All 112 tenant
+sequences passed. The private evidence set is `08-matched-3bc5300`.
+Each entry below is the median percentage change relative to round-robin
+within the same build and round. Negative latency and token changes are
+improvements.
+
+| Native traffic | Build | p50 | p95 | Uncached tokens | Requests/s |
+|---|---|---:|---:|---:|---:|
+| Response-paced | A | +0.54% | −19.34% | −35.97% | +11.45% |
+| Response-paced | B | −1.89% | −14.16% | −27.29% | +7.91% |
+| 160 requests/s | A | −9.59% | −13.56% | −41.38% | +0.18% |
+| 160 requests/s | B | −9.77% | −12.41% | −41.38% | +0.11% |
+
+Native fixed traffic met every deadline within 5 ms. AIPerf missed 11
+sends in three baseline trials, leaving two complete rounds. Hold the
+independent comparison. Neither native profile reached the 20% p50 target.
+
+Across four response-paced prefix trials, A had zero session switches.
+B had 102, all labeled spill. Switched follow-up turns averaged 644
+uncached tokens versus 138 on turns that stayed pinned. The trace does
+not distinguish burst spills from threshold spills or capture exact
+decision-time load. Neither build switched in fixed prefix trials.
+
+The next candidate reserves one unit of peer pressure before a burst
+spill. Keep the three-admission window, overload scoring and qualification
+gates unchanged. Repeat matched trials against B with fresh pinned build
+IDs. Check switches, token reuse, tail latency and throughput together.
+Keep routing experimental until the full qualification passes.
+
 ## 3. Qualify or hold
 
 - [ ] If the diagnostic supports proceeding, run `./benchmarks/kv-cache/run.sh --gpu --validate` on the same build. Require 60 completed trials with three shuffled repeats at 1, 4, 16 and 32 workers. Compare the same candidate across all 12 pairs.

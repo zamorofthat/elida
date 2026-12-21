@@ -79,9 +79,13 @@ With `session` plus `prefix` or `tokens` and a positive queue weight, the
 router also checks for bursts before honoring a pin. If the replica's
 three most recent admissions all started within 5 ms and are still in
 flight, the next pinned turn can spill to an eligible peer. The peer must
-be outside a burst and recovery, below the spill threshold, and have no
-higher queue pressure or weighted load. If several qualify, the lowest
-weighted load wins, with ties broken by name. Explicit requests count
+be outside a burst and recovery. Reserve one extra unit of queue pressure
+on the peer for the incoming turn. Its projected pressure must stay below
+the spill threshold and the pinned replica's current pressure. Its weighted
+load with that reservation must also be strictly lower. For example, at
+three active requests versus two with no other load signals, keep the pin.
+At three versus one, the peer can take the turn. Among qualifying peers
+the lowest projected weighted load wins, with ties broken by name. Explicit requests count
 toward bursts and retain their destinations. The router adds no delay.
 Only a successful spill updates the pin. Session-only routing keeps the
 original threshold behavior.
