@@ -547,13 +547,15 @@ type BackendConfig struct {
 	CacheSaltVerified bool   `yaml:"cache_salt_verified"`
 	KVGroup           string `yaml:"kv_group"`
 	MetricsURL        string `yaml:"metrics_url"`
-
-	URL     string   `yaml:"url"`
-	Type    string   `yaml:"type"`    // ollama, openai, anthropic, mistral
-	Models  []string `yaml:"models"`  // glob patterns: ["gpt-*", "claude-*"]
-	Default bool     `yaml:"default"` // is this the default backend?
-	APIKey  string   `yaml:"api_key"` // API key to inject (keeps client keyless)
-	Model   string   `yaml:"model"`   // model id to substitute when FAILOVER lands on this backend (feedback #8); normal routing never rewrites
+	// Optional capability declarations for session agreement observation.
+	SupportedTools []string `yaml:"supported_tools"`
+	NoStreaming    bool     `yaml:"no_streaming"`
+	URL            string   `yaml:"url"`
+	Type           string   `yaml:"type"`    // ollama, openai, anthropic, mistral
+	Models         []string `yaml:"models"`  // glob patterns: ["gpt-*", "claude-*"]
+	Default        bool     `yaml:"default"` // is this the default backend?
+	APIKey         string   `yaml:"api_key"` // API key to inject (keeps client keyless)
+	Model          string   `yaml:"model"`   // model id to substitute when FAILOVER lands on this backend (feedback #8); normal routing never rewrites
 	// ContextWindow is the backend's context window in tokens. Failover
 	// passes over a backend too small for the conversation. 0 = unknown,
 	// treated as large enough.
@@ -574,8 +576,31 @@ type RoutingConfig struct {
 	BlockedModels       []string `yaml:"blocked_models"`        // Models to always reject (glob patterns)
 }
 
+// AgreementConfig controls session-local chat capabilities.
+type AgreementConfig struct {
+	Mode             string                       `yaml:"mode"`
+	FallbackModels   map[string]map[string]string `yaml:"fallback_models"` // authenticated client -> backend -> exact model
+	Observe          bool                         `yaml:"observe"`
+	Models           []string                     `yaml:"models"`
+	Tools            []string                     `yaml:"tools"`
+	DisableStreaming bool                         `yaml:"disable_streaming"`
+	MaxOutput        int                          `yaml:"max_output_tokens"`
+}
+
+// EffectiveMode keeps the original observe flag as a compatibility alias.
+func (a AgreementConfig) EffectiveMode() string {
+	if a.Mode != "" {
+		return a.Mode
+	}
+	if a.Observe {
+		return "audit"
+	}
+	return "disabled"
+}
+
 // SessionConfig holds session-related configuration
 type SessionConfig struct {
+	Agreement         AgreementConfig     `yaml:"agreement"`
 	Timeout           time.Duration       `yaml:"timeout"`
 	Header            string              `yaml:"header"`
 	GenerateIfMissing bool                `yaml:"generate_if_missing"`
@@ -1592,6 +1617,18 @@ func (c *Config) Validate() *ValidationResult {
 
 	if err := c.ValidateKV(); err != nil {
 		errors = append(errors, ValidationError{Field: "kv_routing", Message: err.Error()})
+	}
+	switch c.Session.Agreement.EffectiveMode() {
+	case "disabled", "audit":
+	case "enforce":
+		if c.Policy.Mode != "audit" && (!c.Proxy.Auth.Enabled || len(c.Proxy.Auth.Keys) == 0 || c.Session.Store == "redis") {
+			errors = append(errors, ValidationError{Field: "session.agreement.mode", Message: "enforcement requires named proxy keys and a single in-memory session manager"})
+		}
+	default:
+		errors = append(errors, ValidationError{Field: "session.agreement.mode", Message: "expected disabled, audit or enforce"})
+	}
+	if c.Session.Agreement.MaxOutput < 0 {
+		errors = append(errors, ValidationError{Field: "session.agreement.max_output_tokens", Message: "must be non-negative"})
 	}
 	if w := c.Panel.ToolChainWeight; math.IsNaN(w) || w < 0 || w > 1 {
 		errors = append(errors, ValidationError{

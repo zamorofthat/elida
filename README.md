@@ -38,7 +38,7 @@ OPENAI_BASE_URL=http://localhost:8080 your-tool
 
 Open the dashboard at [http://localhost:9090](http://localhost:9090). The example publishes the dashboard on host localhost only; add `ELIDA_CONTROL_API_KEY` before exposing it beyond your machine.
 
-Prefer not to use Docker? See [Install ELIDA on your computer](docs/install.md) for the `elida` command and its background service.
+Prefer not to use Docker? See [Install ELIDA on your computer](docs/install.md) for the `elida` command and its background service. For [automatic local client setup](docs/install.md#connect-claude-code-or-codex), run `elida setup` once, then `elida run claude` or `elida run codex`.
 
 ![ELIDA Dashboard](docs/images/elidascreenshot.png)
 

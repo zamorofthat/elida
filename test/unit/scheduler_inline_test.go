@@ -183,6 +183,7 @@ func TestScheduler_AdmissionReasons(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
+			defer func() { _ = s.Shutdown(context.Background()) }()
 			req, in := userRequest()
 			in.Content = content
 			tc.setup(&req, &in)
@@ -202,8 +203,9 @@ func TestScheduler_AdmissionReasons(t *testing.T) {
 				t.Fatalf("Admitted = %v, want %v", a.Admissions[0].Admitted, admitted)
 			}
 			if !admitted {
-				if f.Calls() != 0 {
-					t.Fatalf("an ineligible window must not reach the provider, got %d calls", f.Calls())
+				// A background worker may already have scored the denied window.
+				if m := s.Metrics(); m.InlineAttempted != 0 || m.AsyncLowQueued != 1 {
+					t.Fatalf("inline attempts = %d, low priority queued = %d, want 0/1", m.InlineAttempted, m.AsyncLowQueued)
 				}
 				if _, answered := a.MaxProbability(decision.SignalInjection); answered {
 					t.Fatal("an unscored window must leave the signal unanswered, not safe")

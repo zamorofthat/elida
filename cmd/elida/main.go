@@ -468,6 +468,8 @@ func (a *app) initSessionEndCallback() {
 			CorrelationShadow: storage.CorrelationShadowFromSession(snap.CorrelationShadow),
 			// The failover record carries backend names, reasons and
 			// counts, no content.
+			LastTermsFinding:   snap.LastTermsFinding,
+			Agreement:          snap.Agreement,
 			FailoverEvents:     snap.FailoverEvents,
 			TranslationDropped: snap.TranslationDropped,
 		}
@@ -1593,6 +1595,7 @@ func (a *app) shutdown(cancel context.CancelFunc) {
 	}
 
 	if a.controlServer != nil {
+		a.controlHandler.StopStreams()
 		if err := a.controlServer.Shutdown(shutdownCtx); err != nil {
 			slog.Error("control server shutdown error", "error", err)
 		}

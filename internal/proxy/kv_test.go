@@ -214,3 +214,108 @@ func TestKVImplicitIPSession(t *testing.T) {
 		}
 	}
 }
+
+func TestKVPressureRefresh(t *testing.T) {
+	srv, _ := replyingBackend(t, 200, "text/plain", "# HELP metrics\nvllm:num_requests_waiting NaN\nvllm:kv_cache_usage_perc{}\nvllm:num_requests_waiting 7\nvllm:kv_cache_usage_perc 0.75\n")
+	k := newKV(config.KVConfig{MetricsInterval: time.Minute})
+	k.active["a"] = 3
+	sample := func() (float64, float64) {
+		k.Lock()
+		defer k.Unlock()
+		return k.pressure("a", srv.URL)
+	}
+	if q, u := sample(); q != 3 || u != .5 {
+		t.Fatalf("cold pressure %v %v", q, u)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		q, u := sample()
+		if q == 7 && u == .75 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing sample %v %v", q, u)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	k.Lock()
+	k.active["a"] = 9
+	k.Unlock()
+	if q, u := sample(); q != 9 || u != .75 {
+		t.Fatalf("local load ignored %v %v", q, u)
+	}
+	k.Lock()
+	m := k.load["a"]
+	m.expires = time.Now().Add(-time.Second)
+	k.load["a"] = m
+	k.Unlock()
+	if q, u := sample(); q != 9 || u != .5 {
+		t.Fatalf("stale pressure %v %v", q, u)
+	}
+	unavailable, _ := replyingBackend(t, 503, "text/plain", "unavailable")
+	for _, endpoint := range []string{":invalid", "unsupported://metrics", unavailable.URL} {
+		if _, _, ok := readLoad(endpoint); ok {
+			t.Fatal("invalid metrics accepted")
+		}
+	}
+}
+
+func TestKVAgreementReplicaEligibility(t *testing.T) {
+	for _, approved := range []bool{false, true} {
+		edit := isolated(t, "tenant")
+		p, a, b := kvFixture(t, func(c *config.Config) {
+			edit(c)
+			c.Session.Agreement.Mode = "enforce"
+			replica := c.Backends["b"]
+			replica.APIKey = "backend-key"
+			c.Backends["b"] = replica
+			if approved {
+				c.Session.Agreement.FallbackModels = map[string]map[string]string{"alice": {"b": "x"}}
+			}
+		})
+		p.kv.active["a"] = 2
+		w := serve(p, saltedRequest("a", "session"))
+		if w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		if approved {
+			if len(a()) != 0 || len(b()) != 1 {
+				t.Fatal("approved replica did not take load")
+			}
+			saltOf(t, b()[0])
+		} else {
+			if len(a()) != 1 || len(b()) != 0 {
+				t.Fatal("unapproved replica received request")
+			}
+			saltOf(t, a()[0])
+			p.kv.failed("a")
+			if !p.kv.unavailable("a") {
+				t.Fatal("missing cooldown")
+			}
+			if w := serve(p, saltedRequest("a", "session")); w.Code != 503 || len(a()) != 1 || len(b()) != 0 {
+				t.Fatalf("expected no eligible replica, got %d", w.Code)
+			}
+		}
+	}
+}
+
+func TestKVIsolatedLocalResponses(t *testing.T) {
+	p, a, b := kvFixture(t, isolated(t, "session"))
+	req := saltedRequest("a", "")
+	if w := serve(p, req); w.Code != 403 {
+		t.Fatalf("missing identity: %d", w.Code)
+	}
+	req = saltedRequest("a", "s")
+	req.Method, req.URL.Path = "GET", "/v1/models"
+	if w := serve(p, req); w.Code != 200 {
+		t.Fatalf("model list: %d", w.Code)
+	}
+	req = saltedRequest("a", "s")
+	req.Body = http.NoBody
+	if w := serve(p, req); w.Code != 400 {
+		t.Fatalf("missing body: %d", w.Code)
+	}
+	if len(a())+len(b()) != 0 {
+		t.Fatal("local response reached a replica")
+	}
+}

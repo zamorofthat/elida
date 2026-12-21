@@ -304,3 +304,127 @@ curl http://localhost:9090/control/settings/diff
   }
 }
 ```
+
+## Live session events
+
+Open `GET /control/sessions/events` with a control API key in the Authorization
+Bearer header or X-API-Key. This route requires control authentication even
+on a local server. With control auth disabled it returns 403. The literal
+path segment `events` is reserved here. Historical queries under
+`/control/events` remain independent.
+
+```sh
+curl -N -H "Authorization: Bearer $ELIDA_CONTROL_KEY" \
+  http://127.0.0.1:9421/control/sessions/events
+```
+
+The first SSE frame is `ready` with the current cursor. Each following data
+event contains a UTC timestamp, type and `session_ref` (the first 16 bytes of
+SHA-256 of the session ID, encoded as hex). This reference correlates reused
+IDs and is unsuitable for authorization. The feed omits client headers, raw
+session IDs, prompts, matches, tool arguments and response content.
+
+| Event | Meaning |
+|---|---|
+| session_started | New session created |
+| session_activity | Request tracking began |
+| leg_switched | Failover succeeded, with configured backend names in from and to, and translated when true |
+| risk_changed | Policy score changed, with the new risk_score |
+| session_ended | Session end reported, including kill or timeout |
+| session_resumed | Killed session resumed |
+
+Save the SSE `id` after processing each frame. Send that exact value in
+`Last-Event-ID` to resume after it. Heartbeats repeat the current cursor
+during idle periods. A malformed cursor returns 400.
+
+Replay is local to the process, including with Redis. Only the newest
+65,536 events are available, for up to five minutes. After a restart, a
+replica change, an expired or overwritten event, or a future cursor, a
+`gap` frame supplies a new cursor. Refresh from `GET /control/sessions`
+and reconcile incoming events with the snapshot. A slow reader can miss
+events or disconnect without blocking inference.
+
+## Session agreements
+
+Use `session.agreement.mode` to compare eligible Anthropic Messages and
+OpenAI Chat Completions requests with the first accepted offer in a session.
+
+| Mode | Effect |
+|---|---|
+| `disabled` | Default. No agreement processing. |
+| `audit` | Report differences and preserve existing forwarding and policy decisions. |
+| `enforce` | Reject an expansion before forwarding. Check each outgoing leg, including translated and pinned requests. |
+
+The original `observe: true` setting selects audit when mode is omitted.
+An explicit mode wins. Global `policy.mode: audit` caps enforcement at
+audit, including when the policy engine switches to audit at runtime.
+Other policy rules still apply when only the agreement is in audit mode.
+
+### Start in audit
+
+Merge this example into your existing configuration. The fallback entry
+authorizes the named client `alice` to use the backend `backup` with the
+exact destination model `fb-model`. Configure backend credentials,
+model substitution and cross-format failover separately.
+
+```yaml
+session:
+  agreement:
+    mode: audit
+    models: ["claude-*", "gpt-*"]
+    tools: ["Read", "Grep"]
+    max_output_tokens: 4096
+    disable_streaming: false
+    fallback_models:
+      alice:
+        backup: fb-model
+```
+
+The first eligible offer that passes request policy establishes the
+session's model, initially routed backend, tool names and schema hashes,
+streaming permission and output cap. The model must match both configured
+agreement and backend patterns. The tool list intersects with the backend's
+optional `supported_tools`. An omitted list permits all offered tools.
+An empty list permits none. Backend `no_streaming` restricts streaming.
+The smallest positive request, agreement, backend output or context limit
+wins. Omitting a previously required finite output cap counts as expansion.
+
+### Enable enforcement
+
+Use one ELIDA process with an in-memory session store, named proxy keys
+and an explicit, unambiguous session header. Configure clients to send
+the configured header or X-Claude-Code-Session-Id with a safe ID of up
+to 64 characters. Shared proxy keys, trusted-network bypass, generated
+IDs and conflicting headers do not establish ownership. Redis supports
+audit and persistence only. No distributed first-writer guarantee exists.
+
+Switch to `mode: enforce` after reviewing findings. The first rejected
+offer cannot establish terms. Subsequent requests may narrow their offer.
+Adding a tool, changing its schema or expanding another capability requires
+a new authorized session. There is no in-session renegotiation endpoint.
+
+A fallback needs its own key and an explicit mapping for this client.
+ELIDA checks the translated model, tool schemas, streaming, requested
+output and estimated context fit. An incompatible destination is skipped.
+A revoked pin can return to the original backend. A denied offer returns
+HTTP 403 with `error.type` set to `out_of_terms_call`, a field and a reason.
+This gate covers the two chat APIs, not direct tool execution, WebSockets
+or other inference endpoints.
+
+### Inspect decisions
+
+Session details and saved history expose `agreement` and
+`last_terms_finding` when available. The v1 agreement hash covers Go JSON
+with the hash field omitted. Schema fingerprints normalize object key order.
+Arrays retain order and numeric spelling matters. Duplicate keys, missing
+offers, unsupported tool forms, more than 256 tools and model or tool names
+over 256 bytes produce an invalid-offer finding.
+
+Subscribe to the authenticated live stream for `terms_agreed` and
+`out_of_terms_call`. With SQLite storage configured, look up the same
+events under `/control/events`. Findings include a reason such as
+`tool_added`, `schema_changed` or `destination_limit` and an action of
+`audit` or `deny`. Tool references use the SHA-256 digest of the name.
+The agreement hash is available when terms exist. The events contain
+no prompts, raw schemas or tool arguments. A reused session ID starts a
+fresh agreement after the previous lifetime ends.

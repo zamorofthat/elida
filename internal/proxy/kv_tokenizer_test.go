@@ -40,3 +40,25 @@ func TestKVTokenBlocks(t *testing.T) {
 		t.Fatal("failed tokenizer contributed hints")
 	}
 }
+
+func TestKVTokenizerUnavailableKeepsIsolation(t *testing.T) {
+	edit := isolated(t, "")
+	socket := filepath.Join(t.TempDir(), "missing.sock")
+	p, a, b := kvFixture(t, func(c *config.Config) {
+		edit(c)
+		c.KV.Levels = []string{"tokens", "prefix"}
+		c.KV.BlockSize = 16
+		c.KV.TokenizerSocket = socket
+	})
+	defer p.StopKV()
+	p.kv.active["a"] = 2
+	for _, id := range []string{"first", "next"} {
+		if w := serve(p, saltedRequest("a", id)); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		p.kv.active["a"] = 0
+	}
+	if len(a()) != 0 || len(b()) != 2 || saltOf(t, b()[0]) != saltOf(t, b()[1]) {
+		t.Fatal("lost prefix fallback or tenant isolation")
+	}
+}

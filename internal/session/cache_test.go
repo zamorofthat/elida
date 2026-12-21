@@ -84,3 +84,47 @@ func TestCacheIsolationRejectsStaleInstance(t *testing.T) {
 		t.Fatal("escalation crossed session instances")
 	}
 }
+
+func TestCacheEscalationWithStaleAgreementWriter(t *testing.T) {
+	store := NewCopyStore()
+	m := NewManager(store, time.Minute)
+	m.EnableTermsObservation()
+	first := m.GetOrCreate("s", "a", "")
+	stale := m.GetOrCreate("s", "a", "")
+	if tight, err := m.RequireSessionCache(first, false); err != nil || tight {
+		t.Fatalf("initial isolation %v %v", tight, err)
+	}
+	if tight, err := m.RequireSessionCache(first, true); err != nil || !tight {
+		t.Fatalf("escalation %v %v", tight, err)
+	}
+	first.RecordReply("a", 12, 1, new(int64(6)))
+	m.Persist(first)
+	offer := Terms{Model: "demo"}
+	m.ObserveTerms(stale, offer, offer)
+	if tight, err := m.RequireSessionCache(stale, false); err != nil || !tight {
+		t.Fatalf("lost escalation %v %v", tight, err)
+	}
+	m.Persist(first)
+	m.Persist(stale)
+	got, ok := store.Get("s")
+	if !ok || got.Agreement == nil || got.Agreement.Model != "demo" || !got.RequireSessionCache(false) || got.TokensCached != 6 || got.TokensIn != 12 {
+		t.Fatal("stale write lost agreement, isolation or token counts")
+	}
+}
+
+func TestCacheStoreUnavailable(t *testing.T) {
+	store := NewCopyStore()
+	m := NewManager(store, time.Minute)
+	s := m.GetOrCreate("s", "a", "")
+	store.blobs["s"] = []byte("invalid")
+	if _, err := m.RequireSessionCache(s, false); err == nil {
+		t.Fatal("corrupt state must not allow shared cache")
+	}
+	if m.createSession("s", "a", "") != nil {
+		t.Fatal("replaced unreadable session")
+	}
+	m.Persist(s)
+	if string(store.blobs["s"]) != "invalid" {
+		t.Fatal("overwrote unreadable session")
+	}
+}

@@ -184,6 +184,9 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 		p.router = r
 	}
 
+	if cfg.Session.Agreement.EffectiveMode() != "disabled" {
+		manager.EnableTermsObservation()
+	}
 	// Pre-compile trusted tag regex patterns (avoids re-compilation per request)
 	for _, tag := range cfg.Policy.Trust.TrustedTags {
 		// For stripping (no capture group) — used by policy engine
@@ -447,6 +450,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.config.Isolation.Enabled && sessionID == "" && (p.config.Isolation.Mode == "session" || p.config.Isolation.SessionRisk > 0) {
 		http.Error(w, "Session identity required", http.StatusForbidden)
 		return
+	}
+	termsMode := p.agreementMode()
+	if termsMode == "enforce" && (isChatRequest(r, formatAnthropic) || isChatRequest(r, "openai")) {
+		if !isChatRequest(r, apiFormat(backend.Type)) {
+			termsError(w, "invalid_offer")
+			return
+		}
+		if !p.clearIdentity(r, authClient, sessionID) {
+			termsError(w, "ambiguous_identity")
+			return
+		}
 	}
 	// A keyed client's sessions live in its own namespace, whatever ID the
 	// caller chose, so two clients can never share a session. With no ID of its
@@ -732,9 +746,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		domainKey = domain.fingerprint
 		ctx = context.WithValue(ctx, cacheDomainKey{}, domain)
 	}
+	isStreaming := p.isStreamingRequest(r, requestBody)
+	if termsMode != "disabled" && isChatRequest(r, clientFormat) {
+		guard, ok := p.admitTerms(w, r, sess, routedBackend, requestBody, authClient, termsMode, isStreaming)
+		if !ok {
+			return
+		}
+		if guard != nil {
+			ctx = context.WithValue(ctx, termsKey{}, guard)
+		}
+	}
 	var route *kvRoute
 	if p.kv != nil && backend == routedBackend {
-		route = p.chooseKV(r, sess, backend, requestBody, domainKey)
+		route = p.chooseKV(r.WithContext(ctx), sess, backend, requestBody, domainKey)
 		if route != nil {
 			if route.backend == nil {
 				http.Error(w, "No eligible replica", http.StatusServiceUnavailable)
@@ -769,9 +793,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.recordUserTurn(sess, requestBody, backend.Name)
 	}
 
-	// Determine if this is a streaming request
-	isStreaming := p.isStreamingRequest(r, requestBody)
-
 	ctx, span := p.telemetry.StartRequestSpan(ctx, sess.ID, r.Method, r.URL.Path, isStreaming)
 	defer span.End()
 	if domain.mode != "" {
@@ -803,6 +824,28 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if backend != routedBackend && termsMode == "enforce" && isChatRequest(r, clientFormat) && apiFormat(backend.Type) == clientFormat {
+		backendReq.Header.Del("Authorization")
+		backendReq.Header.Del("X-Api-Key")
+		prepareBackendHeaders(backendReq.Header, backend)
+	}
+	if reason := p.termsDestination(ctx, sess, backend, backendReq); reason != "" {
+		if backend == routedBackend {
+			termsError(w, reason)
+			return
+		}
+		// A disallowed pin must not send data to its former destination.
+		backend = routedBackend
+		backendReq = p.createBackendRequest(r, requestBody, backend).WithContext(ctx)
+		if reason = p.termsDestination(ctx, sess, backend, backendReq); reason != "" {
+			termsError(w, reason)
+			return
+		}
+	}
+	// A skipped pin does not explain a later transport failure.
+	if guard, _ := ctx.Value(termsKey{}).(*termsGuard); guard != nil {
+		guard.skipped = ""
+	}
 	// Log the request
 	slog.Info("proxying request",
 		"session_id", sess.ID,
@@ -1111,6 +1154,9 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 			closeResponse(resp)
 			resp, err, backend = fallbackResp, nil, fallbackBackend
 			target.backend = backend
+		case termsSkip(req.Context()) != "":
+			closeResponse(resp)
+			return termsError(w, termsSkip(req.Context()))
 		case rateLimitedWithRetryAfter(resp):
 			// Nothing else could take it: relay the provider's own 429,
 			// Retry-After included, so the client waits as long as asked.
@@ -2054,7 +2100,13 @@ func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *
 
 	src := r.Clone(r.Context())
 	src.Body = io.NopCloser(bytes.NewReader(body))
-	rebuilt, err := GetRehydrator(pinned.Type).Rehydrate(sess.Serialize(), src, newModel)
+	var rebuilt *http.Request
+	var err error
+	if p.agreementMode() == "enforce" && chat {
+		rebuilt, err = agreementRetry(src, body, newModel)
+	} else {
+		rebuilt, err = GetRehydrator(pinned.Type).Rehydrate(sess.Serialize(), src, newModel)
+	}
 	if err != nil {
 		slog.Warn("pinned backend skipped: cannot address the request to it", "session_id", sess.ID, "backend", name, "error", err)
 		return nil, nil, false
@@ -2124,12 +2176,32 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 	// one that backend cannot serve, like any other.
 	var body []byte
 	translatedFor := map[string]*translate.Request{}
+	prepared := map[string]*http.Request{}
 	fallbackInfo, err := p.failover.NextFallback(ctx, sess, tried, failureType, func(candidate *Backend) bool {
+		if guard, _ := ctx.Value(termsKey{}).(*termsGuard); guard != nil && guard.enforce {
+			if candidateBackend, exists := p.router.GetBackend(candidate.Name); exists && candidateBackend.ContextWindow > 0 && sess.EstimatePromptTokens(bodySize) > int64(candidateBackend.ContextWindow) {
+				guard.skipped = "destination_limit"
+				p.termsFinding(ctx, sess, guard.skipped, "deny")
+				return false
+			}
+		}
 		if !p.canFailOverTo(sess, candidate.Name, clientFormat, originalModel, bodySize, chat) {
 			return false
 		}
 		backend, _ := p.router.GetBackend(candidate.Name)
 		if apiFormat(backend.Type) == clientFormat {
+			if guard, _ := ctx.Value(termsKey{}).(*termsGuard); guard != nil && guard.enforce {
+				model, _ := ResolveFailoverModel(originalModel, backend)
+				data, readErr := clientBody(originalReq)
+				if readErr != nil {
+					return false
+				}
+				candidateReq, buildErr := agreementRetry(originalReq, data, model)
+				if buildErr != nil || p.termsDestination(ctx, sess, backend, candidateReq) != "" {
+					return false
+				}
+				prepared[candidate.Name] = candidateReq
+			}
 			return true
 		}
 		var skip error
@@ -2147,6 +2219,13 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 				"error", skip,
 			)
 			return false
+		}
+		if guard, _ := ctx.Value(termsKey{}).(*termsGuard); guard != nil && guard.enforce {
+			if reason := guard.destination(p, sess, backend, tr.Body); reason != "" {
+				guard.skipped = reason
+				p.termsFinding(ctx, sess, reason, "deny")
+				return false
+			}
 		}
 		translatedFor[candidate.Name] = tr
 		return true
@@ -2200,7 +2279,11 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 	} else {
 		// Rehydrate the request with full conversation history, carrying
 		// the resolved target model
-		newReq, err = GetRehydrator(fallbackInfo.Type).Rehydrate(state, originalReq, newModel)
+		if ready := prepared[fallbackInfo.Name]; ready != nil {
+			newReq = ready
+		} else {
+			newReq, err = GetRehydrator(fallbackInfo.Type).Rehydrate(state, originalReq, newModel)
+		}
 		if err != nil {
 			slog.Error("failed to rehydrate request for failover",
 				"session_id", sess.ID,
@@ -2219,6 +2302,12 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 		prepareBackendHeaders(newReq.Header, fallbackBackend)
 	}
 
+	if p.termsDestination(ctx, sess, fallbackBackend, newReq) != "" {
+		return nil, nil, false
+	}
+	if guard, _ := ctx.Value(termsKey{}).(*termsGuard); guard != nil {
+		guard.skipped = ""
+	}
 	slog.Info("executing failover request",
 		"session_id", sess.ID,
 		"from_backend", failedBackend.Name,
@@ -2270,7 +2359,7 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 	// The session stays on the backend that answered: its later requests go
 	// straight there.
 	sess.SetPinnedBackend(fallbackBackend.Name)
-	sess.AddFailoverEvent(session.FailoverEvent{
+	p.manager.RecordSwitch(sess, session.FailoverEvent{
 		Time: time.Now(), From: left, To: fallbackBackend.Name, Reason: leftBecause.String(), Translated: translated,
 	})
 	return resp, fallbackBackend, true

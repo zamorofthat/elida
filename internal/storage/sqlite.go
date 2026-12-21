@@ -178,6 +178,8 @@ type SessionRecord struct {
 	// FailoverEvents records each time the session moved to another
 	// backend, and TranslationDropped what translation for a backend of
 	// another API left out; see session.Session.
+	LastTermsFinding   *session.TermsFinding   `json:"last_terms_finding,omitempty"`
+	Agreement          *session.Agreement      `json:"agreement,omitempty"`
 	FailoverEvents     []session.FailoverEvent `json:"failover_events,omitempty"`
 	TranslationDropped map[string]int          `json:"translation_dropped,omitempty"`
 }
@@ -394,8 +396,10 @@ func SemanticDecisionsFromPolicy(in []policy.SemanticDecision, notBefore time.Ti
 // token counts and the backend, it describes the latest session saved under
 // an ID: a reused ID replaces it rather than carrying it in prior_history.
 type failoverColumn struct {
-	Events  []session.FailoverEvent `json:"events,omitempty"`
-	Dropped map[string]int          `json:"dropped,omitempty"`
+	LastTermsFinding *session.TermsFinding   `json:"last_terms_finding,omitempty"`
+	Agreement        *session.Agreement      `json:"agreement,omitempty"`
+	Events           []session.FailoverEvent `json:"events,omitempty"`
+	Dropped          map[string]int          `json:"dropped,omitempty"`
 }
 
 // semanticDecisionsColumn is the JSON stored in the semantic_decisions column.
@@ -757,11 +761,11 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 		panelOpinions = string(raw)
 	}
 
-	// A session that never failed over stores the empty string, like rows
+	// Sessions without agreement or failover metadata store an empty string, like rows
 	// written before the column existed (see unmarshalJSON).
 	failover := ""
-	if len(record.FailoverEvents) > 0 || len(record.TranslationDropped) > 0 {
-		raw, merr := json.Marshal(failoverColumn{Events: record.FailoverEvents, Dropped: record.TranslationDropped})
+	if record.LastTermsFinding != nil || record.Agreement != nil || len(record.FailoverEvents) > 0 || len(record.TranslationDropped) > 0 {
+		raw, merr := json.Marshal(failoverColumn{LastTermsFinding: record.LastTermsFinding, Agreement: record.Agreement, Events: record.FailoverEvents, Dropped: record.TranslationDropped})
 		if merr == nil {
 			failover = string(raw)
 		}
@@ -890,6 +894,8 @@ func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRec
 	unmarshalJSON(panelOpinionsStr, &record.PanelOpinions, "panel_opinions", record.ID)
 	var fo failoverColumn
 	unmarshalJSON(failoverStr, &fo, "failover", record.ID)
+	record.LastTermsFinding = fo.LastTermsFinding
+	record.Agreement = fo.Agreement
 	record.FailoverEvents, record.TranslationDropped = fo.Events, fo.Dropped
 
 	integrity, integrityErr := s.GetSDRIntegrity(ctx, record.ID)

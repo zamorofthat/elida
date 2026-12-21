@@ -458,3 +458,19 @@ func TestRedisConcurrentCacheCreation(t *testing.T) {
 		t.Error("concurrent first requests lost accounting")
 	}
 }
+
+func TestRedisStore_Agreement(t *testing.T) {
+	skipIfNoRedis(t)
+	store := newTestRedisStore(t)
+	m := session.NewManager(store, time.Minute)
+	m.EnableTermsObservation()
+	s := m.GetOrCreate("conversation", "demo", "local")
+	stale, _ := m.Get(s.ID)
+	offer := session.Terms{Model: "demo", Tools: map[string]string{"read": "schema"}}
+	m.ObserveTerms(s, offer, offer)
+	m.Persist(stale)
+	got, ok := store.Get(s.ID)
+	if !ok || got.Agreement == nil || got.Agreement.Hash != s.Agreement.Hash || got.Agreement.Tools["read"] != "schema" {
+		t.Fatal("agreement lost on Redis round trip")
+	}
+}

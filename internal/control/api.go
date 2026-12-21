@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"io"
@@ -172,6 +173,9 @@ type DecisionConfigurer interface {
 
 // Handler handles control API requests
 type Handler struct {
+	live          *session.LiveFeed
+	streamCtx     context.Context
+	stopStreams   context.CancelFunc
 	store         session.Store
 	manager       *session.Manager
 	historyStore  *storage.SQLiteStore
@@ -282,6 +286,7 @@ func New(store session.Store, manager *session.Manager, opts ...Option) *Handler
 		captureMode: "disabled",
 	}
 
+	h.streamCtx, h.stopStreams = context.WithCancel(context.Background())
 	for _, opt := range opts {
 		opt(h)
 	}
@@ -293,6 +298,13 @@ func New(store session.Store, manager *session.Manager, opts ...Option) *Handler
 	h.mux.HandleFunc("/control/health", h.handleHealth)
 	h.mux.HandleFunc("/control/ready", h.handleReady)
 	h.mux.HandleFunc("/control/stats", h.handleStats)
+	if h.authEnabled && h.apiKey != "" && manager != nil {
+		h.live = manager.EnableLive()
+		if h.policyEngine != nil {
+			h.policyEngine.SetRiskObserver(h.live.RiskChanged)
+		}
+	}
+	h.mux.HandleFunc("/control/sessions/events", h.liveEvents)
 	h.mux.HandleFunc("/control/sessions", h.handleSessions)
 	h.mux.HandleFunc("/control/sessions/{id}", h.handleSession)
 	h.mux.HandleFunc("/control/sessions/{id}/{action}", h.handleSession)
@@ -1048,6 +1060,9 @@ type SessionInfo struct {
 	FailedBackends []string `json:"failed_backends,omitempty"`
 	PinnedBackend  string   `json:"pinned_backend,omitempty"`
 
+	LastTermsFinding *session.TermsFinding `json:"last_terms_finding,omitempty"`
+
+	Agreement          *session.Agreement      `json:"agreement,omitempty"`
 	FailoverEvents     []session.FailoverEvent `json:"failover_events,omitempty"`
 	TranslationDropped map[string]int          `json:"translation_dropped,omitempty"`
 
@@ -1109,6 +1124,9 @@ func (h *Handler) buildSessionInfo(snap *session.Session, sess *session.Session)
 		FailedBackends: snap.FailedBackends,
 		PinnedBackend:  snap.PinnedBackend,
 
+		LastTermsFinding: snap.LastTermsFinding,
+
+		Agreement:          snap.Agreement,
 		FailoverEvents:     snap.FailoverEvents,
 		TranslationDropped: snap.TranslationDropped,
 		Terminated:         snap.Terminated,

@@ -121,6 +121,7 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	if model == "" || !router.ModelMatches(base.Models, model) {
 		return nil
 	}
+	guard, _ := r.Context().Value(termsKey{}).(*termsGuard)
 	var options []*router.Backend
 	for name, b := range p.router.Backends() {
 		if p.config.Backends[name].KVGroup != group || b.Type != base.Type || !router.ModelMatches(b.Models, model) {
@@ -133,6 +134,10 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 			if info, ok := p.failover.GetBackend(name); ok && !info.Healthy {
 				continue
 			}
+		}
+		// A replica is still a distinct destination under an enforced agreement.
+		if guard != nil && guard.enforce && b != base && guard.destination(p, s, b, body) != "" {
+			continue
 		}
 		options = append(options, b)
 	}

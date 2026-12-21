@@ -27,6 +27,10 @@ func saveCopy(store dataPutter, s *Session, request bool) {
 			return local
 		}
 		out := *local
+		// Agreements bind once per session lifetime, including across stale saves.
+		if cur.Agreement != nil {
+			out.Agreement = cur.Agreement
+		}
 		if request {
 			out.State, out.EndTime, out.Terminated = cur.State, cur.EndTime, cur.Terminated
 			out.KillBlockMode, out.KillBlockDuration = cur.KillBlockMode, cur.KillBlockDuration
@@ -156,6 +160,7 @@ func (m *Manager) createSession(id, backend, addr string) *Session {
 		}
 		if created {
 			candidate.saved = accountingBaseline(data)
+			m.live.Load().publish(id, LiveEvent{Type: "session_started"})
 			return candidate
 		}
 		if current, exists := m.store.Get(id); exists && current.touchIfActive() {
@@ -173,6 +178,7 @@ func (m *Manager) createSession(id, backend, addr string) *Session {
 			return nil
 		}
 	}
+	m.live.Load().publish(id, LiveEvent{Type: "session_started"})
 	m.store.Put(candidate)
 	return candidate
 }
