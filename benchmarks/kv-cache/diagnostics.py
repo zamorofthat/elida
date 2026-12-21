@@ -41,7 +41,7 @@ def targets(plan, mode):
     return {(i, turn): picker.pick(i) for _, i, turn in sorted(x for lane in plan for x in lane)}
 
 
-def join(rows, traces):
+def join(rows, traces, *, assigned=None):
     """Serial turns per session, concurrent across sessions. Reject ambiguous traces."""
     by_session = collections.defaultdict(list)
     for trace in traces:
@@ -60,6 +60,10 @@ def join(rows, traces):
                 (row["backend"] and row["backend"] != t["replica"]) or
                 not 0 <= t["decision_us"] <= t["dispatch_us"] < t["first_us"] <= t["end_us"]):
             raise ValueError("ambiguous dispatch or incomplete timing")
+        if assigned is not None:
+            target = assigned[row["session"], row["turn"]]
+            if target and (t["replica"] != target or t["reason"] != "explicit"):
+                raise ValueError("explicit destination not confirmed")
         joined.append(dict(row, **t, upstream_us=t["first_us"] - t["dispatch_us"]))
     return joined
 
@@ -338,13 +342,8 @@ def trial(args, endpoints, sessions, plan, mode, assigned, path, cache_off, *, d
         stack.close()
         output.seek(0)
         traces = [json.loads(line[9:]) for line in output if line.startswith(b"KV_TRACE ")]
-        rows = join(raw, traces)
+        rows = join(raw, traces, assigned=None if closed else assigned)
 
-    if not closed:
-        for row in rows:
-            target = assigned[row["session"], row["turn"]]
-            if target and target != row["replica"]:
-                raise ValueError("explicit destination not confirmed")
     if policy == "prefix" and any(row["reason"] == "explicit" for row in rows):
         raise ValueError("automatic routing did not run")
     path.write_text(json.dumps(dict(requests=rows, samples=samples, iterations=steps,

@@ -195,3 +195,37 @@ class DiagnosticsTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 d.replay_workers([[]], 1, closed, run)
             self.assertTrue(gc.isenabled())
+
+    def test_report_keeps_closed_delta_on_fixed_miss(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        def trial(args, endpoints, sessions, plan, mode, assigned, path, cache_off):
+            late = None if mode.startswith("closed-") else int(mode == "baseline")
+            row = dict(mode=mode, late=late, p50_ms=1 if mode.endswith("prefix") else 2,
+                       replicas={"gpu-a": dict(requests=1)}, decision_us_p50=1,
+                       dispatch_us_p50=2, upstream_us_p50=3)
+            return row, assigned
+
+        with (TemporaryDirectory() as tmp, patch.object(d.lab, "HERE", Path(tmp)),
+              patch.object(d.lab, "replicas") as replicas, patch.object(d, "trial", trial),
+              patch.object(d.signal, "signal"), patch.dict(d.os.environ),
+              patch.object(d.subprocess, "check_output", return_value="revision"),
+              patch("sys.argv", ["lab", "--smoke", "--diagnose", "--bin-dir", tmp])):
+            (Path(tmp)/"elida").touch()
+            replicas.return_value.__enter__.return_value = ({}, None)
+            self.assertEqual(d.main(), 1)
+            folder, = (Path(tmp)/"results").iterdir()
+            data = json.loads((folder/"diagnostic.json").read_text())
+            self.assertEqual(data["status"], "schedule missed")
+            self.assertEqual(data["comparisons"][0]["change_ms"], -1)
+            self.assertIsNone(data["comparisons"][1]["change_ms"])
+            self.assertIn("late send", (folder/"diagnostic.md").read_text())
+
+    def test_explicit_assignment_must_have_explicit_trace(self):
+        row = dict(session=0, turn=0, backend="gpu-a")
+        trace = dict(session=0, replica="gpu-a", start_us=123, attempts=1, dispatch_us=2,
+                     first_us=5, decision_us=0, end_us=12, reason="load")
+        with self.assertRaisesRegex(ValueError, "explicit"):
+            d.join([row], [trace], assigned={(0, 0): "gpu-a"})

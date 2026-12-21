@@ -1,7 +1,21 @@
 """Paired KV diagnostics. These comparisons never qualify a release."""
+import argparse
 import collections
+import hashlib
 import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import signal
 import statistics
+import subprocess
+import time
+
+import aiperf_replay
+import diagnostics as d
+import lab
+import pair_build as build
 
 
 def matrix(stage, rate):
@@ -143,3 +157,130 @@ def report(folder, data):
         tmp = folder / (name + ".tmp")
         tmp.write_text(content + "\n")
         tmp.replace(folder / name)
+
+
+def require_preflight(data, rate, host, manifest):
+    if (data["stage"] != "preflight" or data["status"] != "complete" or data["rate"] != rate
+            or data["host"] != host or data["manifest"] != manifest or len(data["trials"]) != 8
+            or any(g["status"] != "complete" for g in compare(data["trials"]).values())):
+        raise ValueError("need a passing preflight at the same rate on this host with these inputs")
+    for row in data["trials"]:
+        if (row["stage"] != "preflight" or row["rate"] != rate or
+                row["binary_sha256"] != manifest["builds"][row["build"]]["sha256"] or
+                row["workload_sha256"] != manifest["workload_sha256"]):
+            raise ValueError("preflight manifest mismatch")
+
+
+def check_stack(endpoints, smoke):
+    if not all(endpoints.get(k) for k in ("A", "B")) or endpoints["A"] == endpoints["B"]:
+        raise ValueError("two replicas required")
+    if smoke:
+        return
+    ids = endpoints["containers"]
+    if set(ids) != set(lab.REPLICAS) or len(set(ids.values())) != 2:
+        raise ValueError("missing GPU replica")
+    for container in ids.values():
+        status = subprocess.check_output(["docker", "inspect", "--format",
+            "{{.State.Health.Status}} {{.Config.Image}} {{json .Config.Cmd}}", container], text=True)
+        health, image, command = status.split(" ", 2)
+        cmd = json.loads(command)
+        if (health != "healthy" or image != build.IMAGE or cmd[cmd.index("--model")+1] != build.MODEL
+                or cmd[cmd.index("--revision")+1] != build.SNAPSHOT):
+            raise ValueError("GPU stack changed")
+
+
+def execute(args, manifest, folder, host):
+    schedule = matrix(args.stage, args.rate)
+    sessions = lab.agents(32, 20)
+    plan = d.schedule(sessions, 32, 32000/args.rate if args.rate else 200)
+    args.bin_dir = args.manifest.parent
+    args.tolerance_ms = 20 if args.smoke else 5
+    args.pinned_image, args.snapshot = build.IMAGE, build.SNAPSHOT
+    folder.mkdir(mode=0o700, parents=True)
+    print(folder, flush=True)
+    data = dict(manifest=manifest, host=host, stage=args.stage, kind=manifest["kind"],
+                rate=args.rate, tolerance_ms=args.tolerance_ms, status="incomplete",
+                order=schedule, trials=[])
+    report(folder, data)
+    prompts = None
+    with lab.replicas(args, diagnostic=True) as (endpoints, _):
+        for spec in schedule:
+            check_stack(endpoints, args.smoke)
+            label, profile = spec["build"], spec["profile"]
+            args.bin_dir = args.manifest.parent / label
+            binary = manifest["builds"][label]["sha256"]
+            if build.sha(args.bin_dir/"elida") != binary:
+                raise ValueError("binary changed during stage")
+            mode = profile if args.rate else "closed-"+profile
+            path = folder / "{driver}-{round}-{build}-{profile}.json".format(**spec)
+            print(path.name, flush=True)
+            driver = aiperf_replay.replay if spec["driver"] == "aiperf" else None
+            summary, _ = d.trial(args, endpoints, sessions, plan, mode, d.targets(plan, profile),
+                                 path, False, driver=driver)
+            check_stack(endpoints, args.smoke)
+            if (summary["requests"] != 640 or summary["reported"] != 640 or summary["timed"] != 640
+                    or set(summary["controls"]) != set(lab.REPLICAS)
+                    or any(lab.kv.verdict(v) != "pass" for v in summary["controls"].values())):
+                raise ValueError("incomplete coverage or isolation failure")
+            trace = json.loads(path.read_text())
+            counts = {(r["session"], r["turn"]): r["prompt_tokens"] for r in trace["requests"]}
+            if len(counts) != 640 or (prompts is not None and prompts != counts):
+                raise ValueError("per-turn prompt counts changed")
+            prompts = counts
+            data["trials"].append(dict(**spec, **summary, **trace_stats(trace), binary_sha256=binary,
+                                       workload_sha256=manifest["workload_sha256"], trace_sha256=build.sha(path)))
+            report(folder, data)
+    passed = all(group["status"] == "complete" for group in data["comparison"].values())
+    data["status"] = "complete" if passed else "schedule missed"
+    report(folder, data)
+    return int(not passed)
+
+
+def run(args):
+    matrix(args.stage, args.rate)
+    folder = args.manifest.parent
+    manifest = json.loads(args.manifest.read_text())
+    build.check_binaries(folder, manifest["builds"])
+    machine = platform.machine().lower().replace("x86_64", "amd64").replace("aarch64", "arm64")
+    target = platform.system().lower()+"/"+machine
+    if (manifest["target"] != target or any(manifest[k] != v for k, v in build.inputs(args.smoke).items())
+            or (args.smoke and manifest["fixture_sha256"] != build.sha(folder/"fixture"))):
+        raise ValueError("manifest mismatch")
+    ap = Path(os.environ["AP"]).resolve()
+    version = subprocess.check_output([ap/"venv/bin/python", "-c",
+        "import importlib.metadata as m; print(m.version('aiperf'))"], text=True).strip()
+    if version != manifest["aiperf"]:
+        raise ValueError("unexpected AIPerf version")
+    identity = [platform.node(), platform.platform()]
+    if not args.smoke:
+        if target != "linux/amd64" or os.environ.get("LAB_MODEL", build.MODEL) != build.MODEL:
+            raise ValueError("expected Linux amd64 and pinned model")
+        inventory = subprocess.check_output(["nvidia-smi", "--query-gpu=uuid,name,memory.total,driver_version",
+                                             "--format=csv,noheader,nounits"], text=True).splitlines()
+        if len(inventory) != 2 or any("H100" not in r or not 78000 <= int(r.split(",")[2]) <= 83000
+                                      for r in inventory):
+            raise ValueError("expected two H100 80 GB GPUs")
+        identity.extend(inventory)
+    host = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    if args.stage == "fixed":
+        if not args.preflight:
+            raise ValueError("missing preflight")
+        require_preflight(json.loads(args.preflight.read_text()), args.rate, host, manifest)
+    elif args.preflight:
+        raise ValueError("only fixed accepts --preflight")
+    stamp = time.strftime("%Y%m%d-%H%M%S-") + args.stage + "-" + secrets.token_hex(3)
+    os.environ["no_proxy"] = "127.0.0.1,localhost"
+    return execute(args, manifest, folder / stamp, host)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    parser = argparse.ArgumentParser(description=__doc__)
+    kind = parser.add_mutually_exclusive_group(required=True)
+    kind.add_argument("--smoke", action="store_true")
+    kind.add_argument("--gpu", action="store_true")
+    parser.add_argument("--manifest", required=True, type=lambda p: Path(p).resolve())
+    parser.add_argument("--stage", required=True, choices=["primary", "preflight", "fixed"])
+    parser.add_argument("--rate", type=int, choices=[160, 120])
+    parser.add_argument("--preflight", type=Path)
+    raise SystemExit(run(parser.parse_args()))

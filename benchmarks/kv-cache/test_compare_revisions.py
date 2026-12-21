@@ -52,3 +52,64 @@ class Comparisons(unittest.TestCase):
         self.assertEqual(stats["switches"], 2)
         self.assertEqual(stats["spills"], 2)
         self.assertEqual(stats["prompt_tokens"], 36)
+
+
+class Runner(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.folder = Path(self.temp.name)
+        self.args = SimpleNamespace(stage="primary", rate=None, smoke=True, preflight=None,
+                                    manifest=self.folder/"manifest.json")
+        self.manifest = {"kind": "smoke", "builds": {}, "workload_sha256": "w"}
+        for label, rev in c.build.REVISIONS.items():
+            path = self.folder / label / "elida"
+            path.parent.mkdir()
+            path.write_text(c.build.marker(label))
+            self.manifest["builds"][label] = {"revision": rev, "path": label+"/elida",
+                                               "sha256": c.build.sha(path)}
+
+    def test_swap_rejected_before_launch(self):
+        import json
+        from unittest.mock import patch
+        self.manifest["builds"]["A"]["path"] = "B/elida"
+        self.args.manifest.write_text(json.dumps(self.manifest))
+        with patch.object(c.lab, "replicas") as stack, self.assertRaises(ValueError):
+            c.run(self.args)
+        stack.assert_not_called()
+        with self.assertRaises(ValueError):
+            c.build.check_binaries(self.folder, self.manifest["builds"])
+
+    def test_failed_or_interrupted_trial(self):
+        import json
+        from unittest.mock import patch
+        for n, error in enumerate([RuntimeError("tenant failed KV_KEY_A"), KeyboardInterrupt()]):
+            folder = self.folder / str(n)
+            with (patch.object(c.lab, "replicas") as stack, patch.object(c.d, "trial", side_effect=error),
+                  self.assertRaises(type(error))):
+                stack.return_value.__enter__.return_value = ({"A": 1, "B": 2}, None)
+                c.execute(self.args, self.manifest, folder, "host")
+            stack.return_value.__exit__.assert_called_once()
+            raw = (folder/"comparison.json").read_text()
+            self.assertEqual(json.loads(raw)["status"], "incomplete")
+            self.assertNotIn("KV_KEY_A", raw)
+            self.assertEqual(folder.stat().st_mode & 0o077, 0)
+
+    def test_lost_replica(self):
+        from unittest.mock import patch
+        with (patch.object(c.lab, "replicas") as stack, patch.object(c.d, "trial") as trial,
+              self.assertRaises(ValueError)):
+            stack.return_value.__enter__.return_value = ({"A": 1}, None)
+            c.execute(self.args, self.manifest, self.folder/"results", "host")
+        trial.assert_not_called()
+
+    def test_preflight_must_match(self):
+        data = dict(stage="preflight", rate=160, host="here", manifest=self.manifest,
+                    status="complete", trials=synthetic("preflight", 160))
+        for change in [dict(rate=120), dict(host="other"), dict(manifest={}),
+                       dict(status="incomplete"), dict(trials=data["trials"][:-1])]:
+            with self.assertRaises(ValueError):
+                c.require_preflight(dict(data, **change), 160, "here", self.manifest)

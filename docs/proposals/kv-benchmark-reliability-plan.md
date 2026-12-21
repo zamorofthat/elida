@@ -107,8 +107,8 @@ self.assertEqual([r["build"] for r in matrix("primary", None)[::2]],
 
 - [x] Test a manifest with swapped binaries, a missing replica, failed tenant probes and an interrupted trial. Mock `lab.replicas` and `diagnostics.trial`. Assert no launch for invalid input, cleanup on interruption, private partial results and absence of fixture credentials. Confirm these tests fail before adding the runner.
 - [x] Verify hashes, distinct revisions and build labels before launch. Use one `lab.replicas(..., diagnostic=True)` context per stage. Set the trial's `bin_dir` to the matching directory containing `elida`. Reuse `lab.gateway` and `lab.verify` for every trial. Reject drift within a stage. Require a passing preflight for the same rate, host and inputs before fixed comparisons. Write status before starting and after each trial.
-- [ ] Document manifest generation, driver setup, exact commands and stop rules in the lab README. Run all unit tests and three consecutive `./benchmarks/kv-cache/run.sh --smoke --diagnose --sessions 32 --turns 20 --workers 32 --interval-ms 200 --repeats 1` rehearsals. Require the spec's local checks. Rehearse the independent fixed driver and the matrix on fixtures. Use native binaries on the fixture host and Linux amd64 binaries for the H100s. A fixture preflight cannot satisfy a GPU preflight. Retain failed attempts and fix the measured cause before renting GPUs.
-- [ ] Verify `git diff --check`, `make check` and the existing lab tests. Commit as `test(bench): rehearse paired builds with verified manifests`.
+- [x] Document manifest generation, driver setup, exact commands and stop rules in the lab README. Run all unit tests and three consecutive `./benchmarks/kv-cache/run.sh --smoke --diagnose --sessions 32 --turns 20 --workers 32 --interval-ms 200 --repeats 1` rehearsals. Require the spec's local checks. Rehearse the independent fixed driver and the matrix on fixtures. Use native binaries on the fixture host and Linux amd64 binaries for the H100s. A fixture preflight cannot satisfy a GPU preflight. Retain failed attempts and fix the measured cause before renting GPUs.
+- [x] Verify `git diff --check`, `make check` and the existing lab tests. Commit as `test(bench): rehearse paired builds with verified manifests`.
 
 ### If the local rehearsal fails
 
@@ -118,6 +118,23 @@ self.assertEqual([r["build"] for r in matrix("primary", None)[::2]],
 | `prepare` | Time JSON encoding and header creation separately with the same synthetic bodies. Rehearse pre-encoded immutable bytes while keeping credentials per request. |
 | `wake` or `dispatch` | Replay the same deadlines against an immediate fixture, then compare per-lane lag with eight-worker AIPerf. Record host load and repeat with the same schedule on an idle host. |
 | Missing or inconsistent stages | Repair instrumentation first. Never reclassify an unknown as a valid result. |
+
+### Local rehearsal record
+
+On 21 December 2026, initial macOS fixtures recorded seven wake misses in
+7,680 scheduled sends. Capping sleeps alone left misses. A separate
+instrumented replay observed a 65.8 ms cyclic collection. After deferring
+collection during fixed trials, three consecutive native rehearsals
+completed with zero late sends across 7,680 scheduled requests. This
+observation does not establish the cause of any H100 miss.
+
+The two-revision rehearsal then completed all 56 trials (35,840 requests).
+All 40 fixed and preflight trials met the 20 ms fixture budget. Worst
+absolute preflight offsets were 12.96 ms native and 2.58 ms AIPerf.
+Worst fixed offsets were 11.22 ms and 5.03 ms respectively. Both drivers
+exceeded 5 ms on fixtures. GPU timing and promotion remain unverified.
+The explicit-route reason check was tightened after launch and checked
+against all saved trials. Generate a fresh manifest for the next run.
 
 ## Task 6 — Run, decide and qualify
 
