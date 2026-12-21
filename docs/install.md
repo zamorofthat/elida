@@ -30,7 +30,48 @@ When it finishes, open the dashboard:
 elida dashboard
 ```
 
-## Point an AI tool at ELIDA
+## Connect Claude Code or Codex
+
+For a local install, run setup once. **This enables proxy authentication
+and restarts ELIDA when the configuration changes.** Finish active requests
+first. Other clients using the same proxy will also need credentials.
+
+```bash
+elida setup
+```
+
+Launch whichever tool you use. Install the tool first and keep your usual
+provider credentials. No ELIDA key needs to be copied into a shell profile.
+
+```bash
+elida run claude
+elida run codex
+```
+
+Setup generates separate random keys named `claude-code` and `codex` in
+`~/.elida/config.yaml` with owner-only permissions. Keep this file private.
+Repeating setup reuses existing keys. It preserves provider settings and
+does not change policy mode. Use `elida setup --no-start` to prepare the file
+without touching the service. Restart your server to load the new keys.
+
+The launchers use the configured local HTTP port and pass arguments through
+to the tool. They supply the proxy key in the launched process environment.
+They leave your shell and the tools' settings files unchanged. Use trusted
+local tools and avoid printing their environments. Two tools running under
+the same OS user can read the same config file.
+
+- Claude Code uses its [custom headers](https://code.claude.com/docs/en/env-vars)
+  and its own provider sign-in. Existing unrelated headers are retained.
+- Codex uses an [API-key provider](https://developers.openai.com/codex/config-reference)
+  and requires `OPENAI_API_KEY`. Each launch supplies a new X-Session-ID.
+  This routes Responses API requests. A ChatGPT subscription alone does
+  not supply the provider key for this launcher.
+
+Check `elida status` or open `elida dashboard` after sending a request.
+If you use TLS, a remote proxy or trusted loopback bypass, configure
+your tools and credentials manually.
+
+## Point an AI tool at ELIDA without proxy authentication
 
 ELIDA only sees traffic that is sent through it. `elida status` prints the address your tools should use (by default `http://127.0.0.1:8421`):
 
@@ -48,6 +89,8 @@ A new install only watches: risky requests are flagged and shown in the dashboar
 
 | Command | What it does |
 |---|---|
+| `elida setup` | Generate named proxy keys and start or restart ELIDA |
+| `elida run claude` / `elida run codex` | Launch a local tool with its own proxy credentials |
 | `elida status` | Whether ELIDA is running, the address for your AI tools, and the dashboard address |
 | `elida dashboard` | Open the dashboard in your browser |
 | `elida doctor` | Check the install; each problem comes with the command that fixes it. `--online` also checks for a newer release |
@@ -75,7 +118,7 @@ Set `ELIDA_HOME` to keep the home folder somewhere other than `~/.elida`. It nam
 
 **Ports.** ELIDA listens on this computer only: `127.0.0.1:8421` for AI tools and `127.0.0.1:9421` for the dashboard. If either port is taken when ELIDA is first set up, it uses the next free one; `elida status` always shows the real addresses.
 
-**Editing the config.** `~/.elida/config.yaml` is yours: ELIDA never overwrites it, including on update or re-install. After editing it, run `elida restart`. Every setting is described in [Configuration](configuration.md).
+**Editing the config.** `~/.elida/config.yaml` is yours: updates, re-installs and `elida init` preserve it. The optional `elida setup` command edits proxy authentication and may reformat YAML. After editing it, run `elida restart`. Every setting is described in [Configuration](configuration.md).
 
 **Linux without systemd.** ELIDA cannot be installed as a background service there. The installer says so and tells you how to run it yourself: `elida -config ~/.elida/config.yaml`.
 
