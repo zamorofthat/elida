@@ -74,6 +74,22 @@ the greater of in-flight chat requests (including explicit targets) and the larg
 `vllm:num_requests_waiting`. The score subtracts weighted queue depth
 divided by the spill threshold and weighted `vllm:kv_cache_usage_perc` from
 weighted affinity. At the threshold, the warm replica loses its bonus.
+
+With `session` plus `prefix` or `tokens` and a positive queue weight, the
+router also checks for bursts before honoring a pin. If the replica's
+three most recent admissions all started within 5 ms and are still in
+flight, the next pinned turn can spill to an eligible peer. The peer must
+be outside a burst and recovery, below the spill threshold, and have no
+higher queue pressure or weighted load. If several qualify, the lowest
+weighted load wins, with ties broken by name. Explicit requests count
+toward bursts and retain their destinations. The router adds no delay.
+Only a successful spill updates the pin. Session-only routing keeps the
+original threshold behavior.
+
+The three-request and 5 ms limits are experimental. A spill can require a
+cold prefill. Compare token reuse and latency together at the same offered
+load before enabling this profile.
+
 Each configured KV replica has a background sampler that runs immediately and
 then every `metrics_interval`, including idle periods. Scrapes for a replica
 never overlap and carry no credentials or redirects. Closing the proxy with

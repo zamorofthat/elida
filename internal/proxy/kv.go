@@ -44,6 +44,7 @@ type kvRouter struct {
 	secret [32]byte
 	cfg    config.KVConfig
 	active map[string]int
+	recent map[string]kvStarts
 	load   map[string]kvLoad
 	epoch  map[string]uint64
 	hints  map[kvKey]*list.Element
@@ -77,7 +78,8 @@ func newKV(c config.KVConfig) *kvRouter {
 	return &kvRouter{
 		tokenizer: tokenizerClient(c.TokenizerSocket, c.TokenizerTimeout), secret: secret, cfg: c,
 		retryAfter: map[string]time.Time{}, probing: map[string]bool{}, discount: map[string]time.Time{},
-		active: map[string]int{}, load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[kvKey]*list.Element{},
+		active: map[string]int{}, recent: map[string]kvStarts{},
+		load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[kvKey]*list.Element{},
 	}
 }
 func (k *kvRouter) lookup(key kvKey) kvHint {
@@ -117,6 +119,7 @@ func (k *kvRouter) remember(key kvKey, name string, generation uint64) {
 
 type kvRoute struct {
 	generation uint64
+	started    time.Time
 	probe      bool
 	k          *kvRouter
 	backend    *router.Backend
@@ -231,7 +234,7 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 				affinity = match.strength * k.confidence(b.Name)
 			}
 		}
-		score := weights.Affinity*affinity - weights.Queue*queue/float64(k.cfg.SpillQueueDepth) - weights.Usage*used
+		score := weights.Affinity*affinity - k.loadCost(queue, used)
 		// Allow one cold turn to test recovery after cooldown, without
 		// displacing a healthy warm session or sending a synthetic prompt.
 		if recovering && warm == "" && len(matches) == 0 && queue < float64(k.cfg.SpillQueueDepth) {
@@ -258,10 +261,18 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 		} else if overloaded && route.backend.Name != warm && matches[route.backend.Name].strength == 0 {
 			route.reason = "spill"
 		}
+		// A batch of completed decodes can free several slots at once.
+		// Session pins would send all their next prefills straight back.
+		if route.backend.Name == warm && route.affinity > 0 && (prefix || tokens) && weights.Queue > 0 {
+			if peer := p.burstPeer(warm, options); peer != nil {
+				route.backend, route.epoch = peer, k.epoch[peer.Name]
+				route.reason, route.affinity, route.probe = "spill", 0, false
+			}
+		}
 		if route.probe {
 			k.probing[route.backend.Name] = true
 		}
-		k.active[route.backend.Name]++
+		k.admit(route.backend.Name, &route.started)
 	}
 	k.Unlock()
 	// A move gives the new replica a chance to learn this prefix. Only
@@ -277,7 +288,7 @@ func (r *kvRoute) release() {
 	if r.probe {
 		delete(r.k.probing, r.backend.Name)
 	}
-	r.k.active[r.backend.Name]--
+	r.k.done(r.backend.Name, &r.started)
 }
 func (r *kvRoute) finish(b *router.Backend, status int) {
 	k := r.k
