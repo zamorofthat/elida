@@ -12,6 +12,7 @@ import (
 // LiveEvent is deliberately independent of captures and audit payloads.
 // IDs are client-controlled, so expose a reference instead of the raw header.
 type LiveEvent struct {
+	Action        string    `json:"action,omitempty"`
 	AgreementHash string    `json:"agreement_hash,omitempty"`
 	Finding       string    `json:"finding,omitempty"`
 	ToolRef       string    `json:"tool_ref,omitempty"`

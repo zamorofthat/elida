@@ -344,51 +344,87 @@ replica change, an expired or overwritten event, or a future cursor, a
 and reconcile incoming events with the snapshot. A slow reader can miss
 events or disconnect without blocking inference.
 
-## Session agreements in observation mode
+## Session agreements
 
-Observation is off by default. To enable it, merge the following example
-into the existing session configuration. Use authenticated control access
-to consume the live findings.
+Use `session.agreement.mode` to compare eligible Anthropic Messages and
+OpenAI Chat Completions requests with the first accepted offer in a session.
+
+| Mode | Effect |
+|---|---|
+| `disabled` | Default. No agreement processing. |
+| `audit` | Report differences and preserve existing forwarding and policy decisions. |
+| `enforce` | Reject an expansion before forwarding. Check each outgoing leg, including translated and pinned requests. |
+
+The original `observe: true` setting selects audit when mode is omitted.
+An explicit mode wins. Global `policy.mode: audit` caps enforcement at
+audit, including when the policy engine switches to audit at runtime.
+Other policy rules still apply when only the agreement is in audit mode.
+
+### Start in audit
+
+Merge this example into your existing configuration. The fallback entry
+authorizes the named client `alice` to use the backend `backup` with the
+exact destination model `fb-model`. Configure backend credentials,
+model substitution and cross-format failover separately.
 
 ```yaml
 session:
   agreement:
-    observe: true
+    mode: audit
     models: ["claude-*", "gpt-*"]
     tools: ["Read", "Grep"]
     max_output_tokens: 4096
     disable_streaming: false
+    fallback_models:
+      alice:
+        backup: fb-model
 ```
 
-The first eligible Anthropic Messages or OpenAI Chat Completions request
-that passes admission establishes a version 1 agreement. The observer
-uses the original client offer and the initially routed backend. It does
-not rewrite, reject, retry or approve requests. Existing policy still
-applies. Destination checks after translation are outside observation.
+The first eligible offer that passes request policy establishes the
+session's model, initially routed backend, tool names and schema hashes,
+streaming permission and output cap. The model must match both configured
+agreement and backend patterns. The tool list intersects with the backend's
+optional `supported_tools`. An omitted list permits all offered tools.
+An empty list permits none. Backend `no_streaming` restricts streaming.
+The smallest positive request, agreement, backend output or context limit
+wins. Omitting a previously required finite output cap counts as expansion.
 
-Model patterns use router glob matching. Optional backend declarations
-`supported_tools` and `no_streaming` further restrict the observed terms.
-An omitted tool list allows the offered tools. An empty list allows none.
-The tightest positive request, observation, backend output or context
-limit wins. Omitting an output limit after agreeing to a finite cap
-produces a finding. Streaming includes a request for SSE in Accept.
+### Enable enforcement
 
-Session detail and saved history include `agreement` when available.
-The agreement holds a version, model, streaming permission, output cap
-and tool names mapped to SHA-256 schema fingerprints. The hash covers the
-Go JSON encoding of the agreement with the hash field omitted. Object key
-order is normalized recursively. Array order and numeric spelling matter.
-The observer skips undecodable offers, missing models or messages, duplicate
-or missing tool names, names or models over 256 bytes and offers over 256 tools.
+Use one ELIDA process with an in-memory session store, named proxy keys
+and an explicit, unambiguous session header. Configure clients to send
+the configured header or X-Claude-Code-Session-Id with a safe ID of up
+to 64 characters. Shared proxy keys, trusted-network bypass, generated
+IDs and conflicting headers do not establish ownership. Redis supports
+audit and persistence only. No distributed first-writer guarantee exists.
 
-The authenticated live stream emits `terms_agreed` once and
-`out_of_terms_call` for each observed expansion, including on the initial
-request if the offer exceeds configured limits. Both carry `agreement_hash`.
-The `finding` values are `tool_added`, `schema_changed`, `model_changed`,
-`streaming_added` and `output_limit_exceeded`. For tool findings,
-`tool_ref` is the hex SHA-256 digest of the tool name. Raw schemas, arguments
-and prompts are excluded. Findings use the stream's bounded replay window.
+Switch to `mode: enforce` after reviewing findings. The first rejected
+offer cannot establish terms. Subsequent requests may narrow their offer.
+Adding a tool, changing its schema or expanding another capability requires
+a new authorized session. There is no in-session renegotiation endpoint.
 
-The first writer is serialized within one ELIDA process. Redis persists
-the agreement across reads but provides no cross-replica arbitration.
-A new session instance with a reused ID negotiates fresh terms.
+A fallback needs its own key and an explicit mapping for this client.
+ELIDA checks the translated model, tool schemas, streaming, requested
+output and estimated context fit. An incompatible destination is skipped.
+A revoked pin can return to the original backend. A denied offer returns
+HTTP 403 with `error.type` set to `out_of_terms_call`, a field and a reason.
+This gate covers the two chat APIs, not direct tool execution, WebSockets
+or other inference endpoints.
+
+### Inspect decisions
+
+Session details and saved history expose `agreement` and
+`last_terms_finding` when available. The v1 agreement hash covers Go JSON
+with the hash field omitted. Schema fingerprints normalize object key order.
+Arrays retain order and numeric spelling matters. Duplicate keys, missing
+offers, unsupported tool forms, more than 256 tools and model or tool names
+over 256 bytes produce an invalid-offer finding.
+
+Subscribe to the authenticated live stream for `terms_agreed` and
+`out_of_terms_call`. With SQLite storage configured, look up the same
+events under `/control/events`. Findings include a reason such as
+`tool_added`, `schema_changed` or `destination_limit` and an action of
+`audit` or `deny`. Tool references use the SHA-256 digest of the name.
+The agreement hash is available when terms exist. The events contain
+no prompts, raw schemas or tool arguments. A reused session ID starts a
+fresh agreement after the previous lifetime ends.

@@ -25,18 +25,19 @@ import (
 // replica still decodes. A replica that predates this format drops the newer
 // keys when it rewrites a session: upgrade replicas together.
 type sessionData struct {
-	Agreement    *Agreement        `json:"agreement,omitempty"`
-	ID           string            `json:"id"`
-	State        State             `json:"state"`
-	StartTime    time.Time         `json:"start_time"`
-	LastActivity time.Time         `json:"last_activity"`
-	EndTime      *time.Time        `json:"end_time,omitempty"`
-	RequestCount int               `json:"request_count"`
-	BytesIn      int64             `json:"bytes_in"`
-	BytesOut     int64             `json:"bytes_out"`
-	Backend      string            `json:"backend"`
-	ClientAddr   string            `json:"client_addr"`
-	Metadata     map[string]string `json:"metadata,omitempty"`
+	LastTermsFinding *TermsFinding     `json:"last_terms_finding,omitempty"`
+	Agreement        *Agreement        `json:"agreement,omitempty"`
+	ID               string            `json:"id"`
+	State            State             `json:"state"`
+	StartTime        time.Time         `json:"start_time"`
+	LastActivity     time.Time         `json:"last_activity"`
+	EndTime          *time.Time        `json:"end_time,omitempty"`
+	RequestCount     int               `json:"request_count"`
+	BytesIn          int64             `json:"bytes_in"`
+	BytesOut         int64             `json:"bytes_out"`
+	Backend          string            `json:"backend"`
+	ClientAddr       string            `json:"client_addr"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
 
 	BackendsUsed map[string]int `json:"backends_used,omitempty"`
 	Terminated   bool           `json:"terminated,omitempty"`
@@ -130,6 +131,8 @@ func sessionToData(sess *Session) *sessionData {
 		PromptSampleTokens: sess.PromptSampleTokens,
 		PromptSampleBytes:  sess.PromptSampleBytes,
 
+		LastTermsFinding: sess.LastTermsFinding.clone(),
+
 		Agreement:          sess.Agreement.clone(),
 		FailoverEvents:     slices.Clone(sess.FailoverEvents),
 		TranslationDropped: maps.Clone(sess.TranslationDropped),
@@ -189,6 +192,8 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 
 		PromptSampleTokens: sd.PromptSampleTokens,
 		PromptSampleBytes:  sd.PromptSampleBytes,
+
+		LastTermsFinding: sd.LastTermsFinding.clone(),
 
 		Agreement:          sd.Agreement.clone(),
 		FailoverEvents:     sd.FailoverEvents,

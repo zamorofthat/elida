@@ -570,13 +570,26 @@ type RoutingConfig struct {
 	BlockedModels       []string `yaml:"blocked_models"`        // Models to always reject (glob patterns)
 }
 
-// AgreementConfig only controls observations. It cannot authorize or deny a request.
+// AgreementConfig controls session-local chat capabilities.
 type AgreementConfig struct {
-	Observe          bool     `yaml:"observe"`
-	Models           []string `yaml:"models"`
-	Tools            []string `yaml:"tools"`
-	DisableStreaming bool     `yaml:"disable_streaming"`
-	MaxOutput        int      `yaml:"max_output_tokens"`
+	Mode             string                       `yaml:"mode"`
+	FallbackModels   map[string]map[string]string `yaml:"fallback_models"` // authenticated client -> backend -> exact model
+	Observe          bool                         `yaml:"observe"`
+	Models           []string                     `yaml:"models"`
+	Tools            []string                     `yaml:"tools"`
+	DisableStreaming bool                         `yaml:"disable_streaming"`
+	MaxOutput        int                          `yaml:"max_output_tokens"`
+}
+
+// EffectiveMode keeps the original observe flag as a compatibility alias.
+func (a AgreementConfig) EffectiveMode() string {
+	if a.Mode != "" {
+		return a.Mode
+	}
+	if a.Observe {
+		return "audit"
+	}
+	return "disabled"
 }
 
 // SessionConfig holds session-related configuration
@@ -1596,6 +1609,15 @@ func (c *Config) Validate() *ValidationResult {
 	var errors []ValidationError
 	var warnings []ValidationError
 
+	switch c.Session.Agreement.EffectiveMode() {
+	case "disabled", "audit":
+	case "enforce":
+		if c.Policy.Mode != "audit" && (!c.Proxy.Auth.Enabled || len(c.Proxy.Auth.Keys) == 0 || c.Session.Store == "redis") {
+			errors = append(errors, ValidationError{Field: "session.agreement.mode", Message: "enforcement requires named proxy keys and a single in-memory session manager"})
+		}
+	default:
+		errors = append(errors, ValidationError{Field: "session.agreement.mode", Message: "expected disabled, audit or enforce"})
+	}
 	if c.Session.Agreement.MaxOutput < 0 {
 		errors = append(errors, ValidationError{Field: "session.agreement.max_output_tokens", Message: "must be non-negative"})
 	}

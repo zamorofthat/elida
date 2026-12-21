@@ -14,6 +14,7 @@ import (
 )
 
 type offeredTool struct {
+	Type        string
 	Name        string
 	InputSchema json.RawMessage `json:"input_schema"`
 	Function    *struct {

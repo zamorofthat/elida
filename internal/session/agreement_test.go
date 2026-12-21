@@ -75,3 +75,27 @@ func TestAgreementNarrowingAndExpansion(t *testing.T) {
 		cursor = ev.Sequence
 	}
 }
+
+func TestAgreementConcurrentExpansion(t *testing.T) {
+	m := NewManager(NewMemoryStore(), time.Hour)
+	m.EnableTermsObservation()
+	s := m.GetOrCreate("id", "primary", "local")
+	initial := Terms{Model: "original", Tools: map[string]string{"read": "v1"}}
+	if events := m.CheckTerms(s, initial, initial, true); len(events) != 1 || events[0].Type != "terms_agreed" {
+		t.Fatal(events)
+	}
+	var wg sync.WaitGroup
+	for _, name := range []string{"deploy_prod", "write"} {
+		wg.Go(func() {
+			next := Terms{Model: "original", Tools: map[string]string{"read": "v1", name: "v1"}}
+			events := m.CheckTerms(s, next, next, true)
+			if len(events) != 1 || events[0].Action != "deny" || events[0].Finding != "tool_added" {
+				t.Errorf("expansion: %+v", events)
+			}
+		})
+	}
+	wg.Wait()
+	if len(s.Snapshot().Agreement.Tools) != 1 {
+		t.Fatal("concurrent expansion changed the agreement")
+	}
+}
