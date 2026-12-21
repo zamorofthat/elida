@@ -142,7 +142,11 @@ tiers and prevent direct access to inference servers. See
 
 After verifying domains, enable `levels: [session, prefix]`. New sessions
 can inherit a hint from the longest matching message chain within the same
-domain, group and model. The keyed fingerprint includes tools and template
+domain, group and model. When a session hint exists, the router skips the
+tokenizer and prefix lookup, while keeping eligibility, queue, eviction and
+health checks. Only turns that perform prefix lookup can teach new prefixes.
+Enable prefix without session if every turn must contribute to the index.
+The keyed fingerprint includes tools and template
 options. It is an estimate. The process-local LRU shares a TTL and capacity
 across session and prefix keys. Restarts discard hints. No prompt
 fingerprints are exported. Compare fork-heavy workloads with stage 2.

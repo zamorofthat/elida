@@ -5,6 +5,7 @@ import hashlib
 import itertools
 import json
 import os
+import random
 from pathlib import Path
 import secrets
 import socket
@@ -54,6 +55,39 @@ def synthetic(sessions, turns):
             history.append(dict(role="assistant", content="OK"))
         result.append(thread)
     return result
+
+
+def agents(sessions, turns):
+    """Pairs share a repository investigation before choosing different fixes."""
+    tools = [dict(type="function", function=dict(
+        name="read_file", description="Read a repository file",
+        parameters=dict(type="object", properties={"path": {"type": "string"}},
+                        required=["path"])))]
+    result = []
+    for i in range(sessions):
+        project = i // 2
+        index = " ".join(f"module {n} owns package {n % 11}." for n in range(180))
+        history = [dict(role="system", content="Review the repository. Reply OK. " + index),
+                   dict(role="user", content=f"Investigate bug {project} in the parser.")]
+        thread = []
+        for step in range(turns):
+            if step:
+                path = f"src/module{step}.go"
+                call = dict(id=f"call_{step}", type="function", function=dict(
+                    name="read_file", arguments=json.dumps(dict(path=path))))
+                history.extend([
+                    dict(role="assistant", content="", tool_calls=[call]),
+                    dict(role="tool", tool_call_id=call["id"], name="read_file",
+                         content=f"{path}: " + "validate input before reading the next field. " * 7),
+                    dict(role="assistant", content="OK"),
+                    dict(role="user", content=f"Check step {step} of " +
+                         ("the investigation" if step < max(1, turns // 3) else f"fix {i}"))])
+            thread.append(dict(model="lab-model", messages=history.copy(), tools=tools,
+                               tool_choice="none", max_tokens=8, temperature=0))
+        result.append(thread)
+    # Start parents before their siblings so parallel clients can benefit
+    # from already-completed turns on the common branch.
+    return result[::2] + result[1::2]
 
 
 def load_sessions(path):
@@ -110,18 +144,39 @@ def read_local(url, key=None):
 
 
 @contextlib.contextmanager
-def replicas(args):
+def replicas(args, stress=False):
     if args.smoke:
         with contextlib.ExitStack() as stack:
             endpoints = {}
+            fixtures = []
             for letter in ("A", "B"):
-                proc = stack.enter_context(child([args.bin_dir / "fixture"], stdout=subprocess.PIPE))
+                cmd = [args.bin_dir / "fixture"] + (["--stress"] if stress else [])
+                proc = stack.enter_context(child(cmd, stdout=subprocess.PIPE))
+                fixtures.append(proc)
                 endpoints[letter], endpoints["EVENT_" + letter] = map(int, proc.stdout.readline().split())
-            yield endpoints
+            yield endpoints, fixtures[0].kill
         return
     project = "elida-kv-" + secrets.token_hex(5)
     compose = ["docker", "compose", "-p", project, "-f", str(HERE / "docker-compose.yml")]
     env = dict(os.environ, LAB_GRAFANA_PASSWORD=secrets.token_hex(24))
+    with tempfile.TemporaryDirectory() as tmp:
+        if stress:
+            # Restrict only the second, disposable stack. Keep normal timings intact.
+            config = json.loads(subprocess.check_output(compose + ["config", "--format", "json"], env=env))
+            override = Path(tmp) / "pressure.json"
+            limits = ["--kv-cache-memory-bytes", "2147483648", "--max-num-seqs", "8"]
+            override.write_text(json.dumps({"services": {
+                name: {"command": config["services"][name]["command"] + limits}
+                for name in REPLICAS}}))
+            compose += ["-f", str(override)]
+        with running_stack(compose, env) as endpoints:
+            def kill_primary():
+                subprocess.run(compose + ["kill", "-s", "SIGKILL", "gpu-a"], check=True, env=env)
+            yield endpoints, kill_primary
+
+
+@contextlib.contextmanager
+def running_stack(compose, env):
     try:
         subprocess.run(compose + ["up", "-d", "--wait", "--wait-timeout", "1800"],
                        check=True, env=env)
@@ -143,6 +198,7 @@ def gateway(args, endpoints, mode):
     text = (config / "common.yaml").read_text() + (config / f"{mode}.yaml").read_text()
     for key, value in dict(endpoints, PROXY=proxy, CONTROL=control).items():
         text = text.replace(f"@{key}@", str(value))
+
     # Prevent an operator's usual ELIDA overrides and provider keys entering the lab.
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}
     for key in ("KV_KEY_A", "KV_KEY_B", "LAB_CONTROL", "ELIDA_CACHE_SALT_SECRET"):
@@ -180,9 +236,18 @@ def verify(url, env):
     return evidence
 
 
+def event_counts(api, env):
+    return json.loads(read_local(api + "stats", env["LAB_CONTROL"])).get("kv_events", {})
+
+
+def delivered(counts, kind):
+    return all(counts.get(name, {}).get(kind, 0) > 0 for name in REPLICAS)
+
+
 def trial(args, endpoints, mode, workers, sessions):
     with gateway(args, endpoints, mode) as (url, api, env):
         evidence = verify(url, env)
+        before = event_counts(api, env) if mode == "events" else {}
         targets = Targets(mode)
 
         def replay(item):
@@ -211,6 +276,11 @@ def trial(args, endpoints, mode, workers, sessions):
         if sum(distribution.values()) != len(rows):
             raise RuntimeError("session response counts disagree with replay")
         result = kv.summarize(rows)
+        if mode == "events":
+            after = event_counts(api, env)
+            result["events"] = {name: {kind: n - before.get(name, {}).get(kind, 0)
+                                      for kind, n in counts.items()}
+                                for name, counts in after.items()}
         if not result["timed"]:
             raise RuntimeError("missing first-text timings")
         result.update(mode=mode, workers=workers, isolation=evidence, seconds=seconds,
@@ -220,18 +290,54 @@ def trial(args, endpoints, mode, workers, sessions):
         return result
 
 
+def score(rows, smoke):
+    """Compare within a repeat even when round-robin ran last."""
+    base = next(r for r in rows if r["mode"] == "baseline")
+    for row in rows:
+        checks = gates(base, row)
+        if smoke or row["mode"] in ("baseline", "sticky"):
+            checks = {key: checks[key] for key in ("coverage", "timing")}
+        if row["mode"] == "events":
+            # An unused replica need not publish during an ordinary trial.
+            checks["delivery"] = all(row["events"].get(name, {}).get("BlockStored", 0) > 0
+                                     for name in row["backends"])
+        row["checks"] = checks
+        failures = [name for name, ok in checks.items() if not ok]
+        row["verdict"] = ", ".join(failures) or (
+            "unscored" if smoke else "reference" if row["mode"] in ("baseline", "sticky") else "pass")
+
+
+def candidates(rows, stress=None):
+    # Never combine different candidates' wins to pass a suite.
+    results = {}
+    for mode in MODES[2:]:
+        trials = [r for r in rows if r["mode"] == mode]
+        results[mode] = bool(trials) and all(all(r["checks"].values()) for r in trials)
+    if stress is not None:
+        for mode in results:
+            results[mode] &= stress["skew"]["passed"] and stress["recovery"]["passed"]
+        results["events"] &= stress["pressure"]["passed"]
+    return results
+
+
 def report(folder, data):
     lines = ["# KV routing lab", "", data["kind"] + " — " + data["status"], "",
-             "| Workers | Profile | Requests | Reported | Hit ratio | Uncached tokens | Client p50 ms | Client p95 ms | Server p50 ms | Req/s | Verdict |",
-             "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
+             "| Repeat | Workers | Profile | Requests | Reported | Hit ratio | Uncached tokens | Client p50 ms | Client p95 ms | Server p50 ms | Req/s | Verdict |",
+             "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
     for r in data["trials"]:
         ratio = r["token_hit_ratio"]
-        cells = [r["workers"], r["mode"], r["requests"], r["reported"],
+        cells = [r.get("repeat", 1), r["workers"], r["mode"], r["requests"], r["reported"],
                  f"{ratio:.2%}" if ratio is not None else "unknown", r["uncached_tokens"],
                  round(r["p50_ms"], 2), round(r["p95_ms"], 2),
                  r["server"]["p50_ms"] if r["server"]["timed"] == r["requests"] else "partial",
-                 round(r["rps"], 2), r["verdict"]]
+                 round(r["rps"], 2), r.get("verdict", "pending")]
         lines.append("| " + " | ".join(map(str, cells)) + " |")
+    if data.get("candidates"):
+        lines += ["", "Candidate results across all repeats and worker counts", ""]
+        for name, passed in data["candidates"].items():
+            lines.append(f"- {name} — {'pass' if passed else 'failed checks'}")
+    if data.get("stress"):
+        lines += ["", "Stress checks", "", "```json", json.dumps(data["stress"], indent=2), "```"]
     (folder / "report.json").write_text(json.dumps(data, indent=2) + "\n")
     (folder / "report.md").write_text("\n".join(lines) + "\n")
 
@@ -249,15 +355,23 @@ def main():
     parser.add_argument("--turns", type=int)
     parser.add_argument("--workers", type=int, nargs="+")
     parser.add_argument("--workload", type=Path)
+    parser.add_argument("--validate", action="store_true", help="agent workload plus isolated stress and recovery tests")
+    parser.add_argument("--repeats", type=int)
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    repeats = args.repeats if args.repeats is not None else (3 if args.validate else 1)
+    rng = random.Random(args.seed)
     args.bin_dir = args.bin_dir.resolve()
     workers = args.workers or ([1, 4] if args.smoke else [1, 4, 16, 32])
-    if any(n < 1 for n in workers + [args.sessions, args.turns] if n is not None):
+    if any(n < 1 for n in workers + [args.sessions, args.turns, repeats] if n is not None):
         parser.error("counts must be positive")
+    if len(set(workers)) != len(workers):
+        parser.error("worker counts must be unique")
     if args.workload and (args.sessions or args.turns):
         parser.error("workload replaces synthetic sessions and turns")
+    generator = agents if args.validate else synthetic
     sessions = (load_sessions(args.workload) if args.workload else
-                synthetic(args.sessions or (6 if args.smoke else 100),
+                generator(args.sessions or (6 if args.smoke else 100),
                           args.turns or (4 if args.smoke else 20)))
     folder = HERE / "results" / (time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3))
     folder.mkdir(mode=0o700, parents=True)
@@ -265,28 +379,37 @@ def main():
     data = dict(kind="Simulation (unscored)" if args.smoke else "GPU",
                 model="fixture" if args.smoke else os.getenv("LAB_MODEL", "Qwen/Qwen2.5-7B-Instruct"),
                 commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                client="urllib-opener-per-worker",
+                client="urllib-opener-per-worker", seed=args.seed, repeats=repeats,
+                workload="jsonl" if args.workload else generator.__name__,
                 workload_sha256=hashlib.sha256(json.dumps(sessions, sort_keys=True).encode()).hexdigest(),
                 workers=workers, trials=[], status="incomplete")
     report(folder, data)
-    failed = False
-    with replicas(args) as endpoints:
+    with replicas(args) as (endpoints, _):
         for count in workers:
-            for name in MODES:
-                print(count, name, flush=True)
-                row = trial(args, endpoints, name, count, sessions)
-                if name == "baseline":
-                    base = row
-                checks = gates(base, row)
-                if args.smoke or name == "baseline":
-                    checks = {k: checks[k] for k in ("coverage", "timing")}
-                failures = [k for k, passed in checks.items() if not passed]
-                row["checks"] = checks
-                row["verdict"] = ", ".join(failures) or (
-                    "unscored" if args.smoke else "reference" if name == "baseline" else "pass")
-                failed |= bool(failures)
-                data["trials"].append(row)
+            for repeat in range(1, repeats + 1):
+                rows = []
+                for name in rng.sample(MODES, len(MODES)):
+                    print(count, repeat, name, flush=True)
+                    row = trial(args, endpoints, name, count, sessions)
+                    row["repeat"] = repeat
+                    rows.append(row)
+                    data["trials"].append(row)
+                    report(folder, data)
+                score(rows, args.smoke)
                 report(folder, data)
+    if args.validate:
+        from stress import validate
+        data["stress"] = {}
+        with replicas(args, stress=True) as (endpoints, kill_primary):
+            for name, evidence in validate(args, endpoints, kill_primary):
+                data["stress"][name] = evidence
+                report(folder, data)
+    eligible = candidates(data["trials"], data.get("stress"))
+    failed = not all(eligible.values()) if args.smoke else not any(eligible.values())
+    if not args.smoke:
+        data["candidates"] = eligible
+    failed |= any(not all(r["checks"].values()) for r in data["trials"]
+                  if r["mode"] in ("baseline", "sticky"))
     data["status"] = "failed checks" if failed else "complete"
     report(folder, data)
     return int(failed)

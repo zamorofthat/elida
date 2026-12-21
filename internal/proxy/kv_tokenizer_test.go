@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,4 +63,45 @@ func TestKVTokenizerUnavailableKeepsIsolation(t *testing.T) {
 	if len(a()) != 0 || len(b()) != 2 || saltOf(t, b()[0]) != saltOf(t, b()[1]) {
 		t.Fatal("lost prefix fallback or tenant isolation")
 	}
+}
+
+func TestKVWarmTurnSkipsPrefixWorkButStillSpills(t *testing.T) {
+	edit := isolated(t, "tenant")
+	p, a, b := kvFixture(t, func(c *config.Config) {
+		edit(c)
+		c.KV.Levels = []string{"session", "tokens", "prefix"}
+		c.KV.TokenizerSocket = filepath.Join(t.TempDir(), "unused.sock")
+		c.KV.BlockSize = 2
+	})
+	var calls atomic.Int64
+	p.kv.tokenizer = &http.Client{Transport: tokenizerCounter{&calls}}
+	defer p.StopKV()
+	send := func() {
+		t.Helper()
+		if w := serve(p, saltedRequest("a", "s")); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+	}
+	send()
+	send()
+	p.kv.active["a"] = 2
+	send()
+	p.kv.active["a"] = 0
+	send()
+	if calls.Load() != 1 || len(a()) != 2 || len(b()) != 2 {
+		t.Fatalf("tokenizer=%d a=%d b=%d", calls.Load(), len(a()), len(b()))
+	}
+	p.kv.failed("b")
+	send()
+	if calls.Load() != 2 || len(a()) != 3 {
+		t.Fatal("failed replica retained its session hint")
+	}
+}
+
+type tokenizerCounter struct{ calls *atomic.Int64 }
+
+func (t tokenizerCounter) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.calls.Add(1)
+	_ = req.Body.Close()
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"tokens":[1,2],"count":2}`))}, nil
 }

@@ -38,6 +38,15 @@ func TestKVEvents(t *testing.T) {
 	}
 	k.remember(key, "a", 1)
 	send(5, "AllBlocksCleared")
+	proxy := &Proxy{kv: k}
+	view := proxy.KVEventCounts()
+	if view["a"]["BlockStored"] != 2 || view["a"]["BlockRemoved"] != 1 || view["a"]["AllBlocksCleared"] != 1 {
+		t.Fatalf("unexpected counts %v", view)
+	}
+	view["a"]["BlockStored"] = 0
+	if proxy.KVEventCounts()["a"]["BlockStored"] != 2 {
+		t.Fatal("snapshot shared mutable counts")
+	}
 	if k.lookup(key) != "" {
 		t.Fatal("clear did not invalidate")
 	}

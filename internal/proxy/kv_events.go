@@ -69,7 +69,7 @@ func (f *kvFeed) apply(k *kvRouter, name string, frames [][]byte, ttl time.Durat
 	}
 	seq := binary.BigEndian.Uint64(frames[1])
 	reset := f.last.IsZero() || seq != f.seq+1 || time.Since(f.last) > ttl
-	removed := false
+	counts := make(map[string]uint64, 3)
 	for range count {
 		var tag struct {
 			Type string `msgpack:"type"`
@@ -78,14 +78,13 @@ func (f *kvFeed) apply(k *kvRouter, name string, frames [][]byte, ttl time.Durat
 			return false
 		}
 		switch tag.Type {
-		case "BlockRemoved":
-			removed = true
+		case "BlockRemoved", "BlockStored":
 		case "AllBlocksCleared":
 			reset = true
-		case "BlockStored":
 		default:
 			return false
 		}
+		counts[tag.Type]++
 	}
 	f.last = time.Now()
 	f.seq = seq
@@ -95,7 +94,16 @@ func (f *kvFeed) apply(k *kvRouter, name string, frames [][]byte, ttl time.Durat
 		k.epoch[name]++
 		delete(k.discount, name)
 	}
-	if removed {
+	if k.eventCounts == nil {
+		k.eventCounts = make(map[string]map[string]uint64)
+	}
+	if k.eventCounts[name] == nil {
+		k.eventCounts[name] = make(map[string]uint64)
+	}
+	for kind, n := range counts {
+		k.eventCounts[name][kind] += n
+	}
+	if counts["BlockRemoved"] > 0 {
 		k.discount[name] = f.last.Add(ttl)
 	}
 	return true

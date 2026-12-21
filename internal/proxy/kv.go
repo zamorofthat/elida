@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -24,12 +25,13 @@ type kvHint struct {
 	epoch      uint64
 }
 type kvRouter struct {
-	generation uint64
-	retryAfter map[string]time.Time
-	probing    map[string]bool
-	tokenizer  *http.Client
-	stop       func()
-	discount   map[string]time.Time
+	generation  uint64
+	eventCounts map[string]map[string]uint64
+	retryAfter  map[string]time.Time
+	probing     map[string]bool
+	tokenizer   *http.Client
+	stop        func()
+	discount    map[string]time.Time
 	sync.Mutex
 	secret [32]byte
 	cfg    config.KVConfig
@@ -151,21 +153,32 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	k.Lock()
 	k.generation++
 	route := &kvRoute{k: k, key: key, reason: "load", generation: k.generation}
-	k.Unlock()
-	if slices.Contains(k.cfg.Levels, "tokens") {
-		route.prefix = k.tokenPrefixes(r.Context(), domain, group, model, body)
-	}
-	if len(route.prefix) == 0 && slices.Contains(k.cfg.Levels, "prefix") {
-		route.prefix = k.prefixes(domain, group, model, body)
-	}
-	k.Lock()
-	defer k.Unlock()
+	// An existing session outranks every prefix match. Avoid decoding
+	// the conversation or contacting a sidecar on this path. Still score
+	// every eligible replica below, including pressure and recovery.
+	sessionHints := len(k.cfg.Levels) == 0 || slices.Contains(k.cfg.Levels, "session")
 	warm := ""
-	kind := "session"
-	strength := 1.0
-	if len(k.cfg.Levels) == 0 || slices.Contains(k.cfg.Levels, "session") {
+	if sessionHints {
 		warm = k.lookup(key)
 	}
+	tokens, prefix := slices.Contains(k.cfg.Levels, "tokens"), slices.Contains(k.cfg.Levels, "prefix")
+	if warm == "" && (tokens || prefix) {
+		k.Unlock()
+		if tokens {
+			route.prefix = k.tokenPrefixes(r.Context(), domain, group, model, body)
+		}
+		if len(route.prefix) == 0 && prefix {
+			route.prefix = k.prefixes(domain, group, model, body)
+		}
+		k.Lock()
+		// A concurrent turn may have completed during the lookup.
+		if sessionHints {
+			warm = k.lookup(key)
+		}
+	}
+	defer k.Unlock()
+	kind := "session"
+	strength := 1.0
 	if warm == "" {
 		for i := len(route.prefix) - 1; i >= 0; i-- {
 			if name := k.lookup(route.prefix[i]); name != "" {
@@ -284,4 +297,22 @@ func (p *Proxy) replicaRoundTrip(b *router.Backend, req *http.Request) (*http.Re
 		p.kv.failed(b.Name)
 	}
 	return resp, err
+}
+
+// KVEventCounts exposes only accepted event counts, never hashes or token IDs.
+func (p *Proxy) KVEventCounts() map[string]map[string]uint64 {
+	k := p.kv
+	if k == nil {
+		return nil
+	}
+	k.Lock()
+	defer k.Unlock()
+	if len(k.eventCounts) == 0 {
+		return nil
+	}
+	out := make(map[string]map[string]uint64, len(k.eventCounts))
+	for backend, counts := range k.eventCounts {
+		out[backend] = maps.Clone(counts)
+	}
+	return out
 }
