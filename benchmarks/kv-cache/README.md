@@ -69,6 +69,11 @@ only for running those probes. Keep them out of production configuration.
 
 ## Diagnosing the 32-worker latency regression
 
+For the deadline misses on `1701537`, see the
+[benchmark reliability spec](../../docs/proposals/kv-benchmark-reliability-spec.md)
+and [implementation plan](../../docs/proposals/kv-benchmark-reliability-plan.md).
+See [matched revisions](#matched-revisions-on-one-host) for the paired runner.
+
 Run the controls on local fixtures before renting hardware. This mode builds
 ELIDA with the additional `kv_diagnostics` tag and can never grant promotion.
 The normal and `kv_events` binaries omit the diagnostic clocks and trace output.
@@ -163,12 +168,74 @@ The check prints aggregate JSON for 32 four-turn sessions under four profiles.
 It compares response-paced and fixed-schedule prefix routing, forces the
 recorded fixed destinations, then verifies round-robin placement. Compare
 peak in-flight requests and actual send offsets before interpreting latency.
-The fixtures count words and this check cannot qualify a GPU profile.
+The check also runs 32 twenty-turn sessions under fixed round-robin,
+prefix and forced replay. It requires correct per-turn word counts, exact
+placement and zero scheduling misses across these three trials. The
+fixtures cannot qualify a GPU profile.
 
 The loader uses structured messages and tools. AIPerf 0.15.0's raw-payload
 path dropped per-turn headers in local tests. Recheck the loader hook,
 session IDs and X-Backend assignments before upgrading. Remove the temporary
-directory named by `$AP` after testing.
+directory named by `$AP` after all tests and comparisons.
+
+## Matched revisions on one host
+
+Run the adapter setup above first. Keep the same exported `AP` and Python
+interpreter through all stages. From `benchmarks/kv-cache`, with Go 1.27.5
+and full local Git history, choose a fresh private directory. The build
+helper uses clean Git archives, disables cgo, and labels each binary with
+its full revision. Both builds use the same Go flags apart from the label.
+The manifest records hashes of the harness, workload, fixture and binaries.
+Keep this directory private and outside the repository.
+
+```sh
+export PAIR="$(mktemp -d)/paired"
+python3 -B pair_build.py --smoke "$PAIR"
+python3 -B compare_revisions.py --smoke --manifest "$PAIR/manifest.json" --stage primary
+python3 -B compare_revisions.py --smoke --manifest "$PAIR/manifest.json" --stage preflight --rate 160
+```
+
+Each invocation prints the output directory first. Check all eight
+preflight trials before continuing. With exactly one preflight in this
+directory, pass its report to the fixed comparison.
+
+```sh
+python3 -B compare_revisions.py --smoke --manifest "$PAIR/manifest.json" \
+  --stage fixed --rate 160 --preflight "$PAIR"/*-preflight-*/comparison.json
+```
+
+The primary stage runs 16 response-paced trials. The fixed stage runs 32
+trials, split evenly between native and AIPerf. Each trial measures 640
+requests after tenant probes. Check `comparison.json` for the immutable
+inputs, execution order, raw trace hashes, timing misses, placement and
+per-round changes. Read `comparison.md` for the paired results. Missing
+measurements appear as dashes. A zero baseline makes a ratio unavailable.
+A partial or interrupted stage stays incomplete. Retain all attempts.
+
+Native scheduling uses absolute deadlines. Each lane prepares one request
+before the barrier and the next after stream close. The client sleeps in
+steps of at most 30 ms and defers Python cyclic garbage collection during
+fixed replay. Budget misses are labeled by the first late boundary
+(`prior_response`, `prepare`, `wake`, `dispatch`). The eight-worker
+AIPerf driver measures signed offsets relative to its first send. Either
+direction counts against its absolute error budget. Unknown native phases
+stay null. Compare proxy timings across drivers and keep client results
+separate.
+
+For a separately approved GPU run use a dedicated Linux amd64 host with
+two idle H100 80 GB cards. Verify the [pinned inputs and host checks](../../docs/proposals/kv-benchmark-reliability-spec.md)
+before starting. Repeat the commands above in a fresh directory, replacing
+every `--smoke` with `--gpu`. Confirm loopback port bindings, readable
+monitoring files, GPU health, the model snapshot and container teardown.
+Each stage starts its own stack. Never reuse a fixture preflight on GPUs.
+
+Stop immediately on an integrity or isolation failure. Finish a preflight
+group on timing misses, inspect the evidence and stop before fixed replay.
+Only if serial completion explains every miss and budget permits, run one
+fresh preflight at `--rate 120`. Give the fixed command that exact report
+path and rate if all eight pass. Client-side or unexplained misses require
+local investigation. Never change tolerance or pool rates. Four matched
+rounds are required per driver. No diagnostic can approve promotion.
 
 ## Stress and recovery checks
 

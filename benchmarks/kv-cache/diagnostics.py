@@ -3,6 +3,7 @@ import argparse
 import collections
 import concurrent.futures
 import contextlib
+import gc
 import hashlib
 import json
 import math
@@ -40,7 +41,7 @@ def targets(plan, mode):
     return {(i, turn): picker.pick(i) for _, i, turn in sorted(x for lane in plan for x in lane)}
 
 
-def join(rows, traces):
+def join(rows, traces, *, assigned=None):
     """Serial turns per session, concurrent across sessions. Reject ambiguous traces."""
     by_session = collections.defaultdict(list)
     for trace in traces:
@@ -59,6 +60,10 @@ def join(rows, traces):
                 (row["backend"] and row["backend"] != t["replica"]) or
                 not 0 <= t["decision_us"] <= t["dispatch_us"] < t["first_us"] <= t["end_us"]):
             raise ValueError("ambiguous dispatch or incomplete timing")
+        if assigned is not None:
+            target = assigned[row["session"], row["turn"]]
+            if target and (t["replica"] != target or t["reason"] != "explicit"):
+                raise ValueError("explicit destination not confirmed")
         joined.append(dict(row, **t, upstream_us=t["first_us"] - t["dispatch_us"]))
     return joined
 
@@ -142,14 +147,87 @@ def monitor(endpoints, stop, samples):
             samples.append(dict(utc_us=now, replica=gpu, **{k: series.get(k) for k in GAUGES}))
 
 
-def replay_workers(work, workers, closed, play):
+def pair_change(a, b):
+    if comparable(a, b):
+        return dict(change_ms=round(a["p50_ms"] - b["p50_ms"], 3))
+    return dict(change_ms=None, excluded="late send" if a["late"] or b["late"] else "different pacing")
+
+
+def classify_send(row, tolerance_ns):
+    if "due_ns" not in row:
+        return "unknown" if row["lag_ms"] * 1e6 > tolerance_ns else None
+    order = ["ready_ns", "wake_ns", "send_ns", "first_text_ns", "done_ns"]
+    if row.get("prior_done_ns") is not None:
+        order.insert(0, "prior_done_ns")
+    times = [row.get(key) for key in order]
+    due = row["due_ns"]
+    if (type(due) is not int or due < 0 or any(type(t) is not int for t in times)
+            or times != sorted(times) or row["wake_ns"] < due):
+        raise ValueError("invalid or early native timeline")
+    for field, label in [("prior_done_ns", "prior_response"), ("ready_ns", "prepare"),
+                         ("wake_ns", "wake"), ("send_ns", "dispatch")]:
+        if row.get(field) is not None and row[field] > due + tolerance_ns:
+            return label
+    return None
+
+
+def fixed_lane(item, origin_ns, prepare):
+    lane, work, req, ready = item
+    rows = []
+    prior = lag = None
+    for due, i, j in work:
+        if rows:
+            req = prepare(i, j)
+            ready = time.monotonic_ns()
+        deadline = round(due * 1e6)
+        while True:
+            wake = time.monotonic_ns() - origin_ns
+            left = deadline - wake
+            if left <= 0:
+                break
+            # Leave room for coalescing of long sleeps without busy waiting.
+            time.sleep(min(.030, left / 1e9))
+        row = kv.send_prepared(req, origin_ns=origin_ns)
+        row.update(session=i, turn=j, lane=lane, due_ms=due, due_ns=deadline,
+                   ready_ns=ready - origin_ns, wake_ns=wake, prior_done_ns=prior, prior_lag_ns=lag)
+        prior, lag = row["done_ns"], row["send_ns"] - deadline
+        rows.append(row)
+    return rows
+
+
+def timing(rows, tolerance_ms, *, independent=False):
+    limit = round(tolerance_ms * 1e6)
+    delays = []
+    for r in rows:
+        lag = r["send_ns"] - r["due_ns"]
+        r["lag_ms"] = lag / 1e6
+        if independent:
+            r["late_reason"] = "relative_error" if abs(lag) > limit else None
+            delays.append(r["lag_ms"] + r["ttft_ms"])
+        else:
+            r["late_reason"] = classify_send(r, limit)
+            delays.append((r["first_text_ns"] - r["due_ns"]) / 1e6)
+    delays.sort()
+    misses = [r for r in rows if r["late_reason"]]
+    last = max(r["due_ns"] for r in rows)
+    return dict(late=len(misses), clock_origin="first_send" if independent else "barrier",
+                planned_rps=round((len(rows)-1)*1e9/last, 4) if last else None,
+                causes=dict(collections.Counter(r["late_reason"] for r in misses)),
+                late_by_lane=dict(collections.Counter(r["lane"] for r in misses)),
+                late_by_turn=dict(collections.Counter(r["turn"] for r in misses)),
+                max_lag_ms=max(abs(r["lag_ms"]) for r in rows),
+                due_to_first_p50_ms=delays[math.ceil(.5*len(rows))-1],
+                due_to_first_p95_ms=delays[math.ceil(.95*len(rows))-1])
+
+
+def replay_workers(work, workers, closed, play, setup=None):
     # Openers and worker startup can take hundreds of milliseconds. Start the
     # fixed schedule only when all lanes have arrived, irrespective of setup cost.
     origin = None
 
     def start():
         nonlocal origin
-        origin = time.monotonic()
+        origin = time.monotonic() if closed else time.monotonic_ns()
 
     barrier = threading.Barrier(workers, action=start, timeout=30)
     lock = threading.Lock()
@@ -160,11 +238,27 @@ def replay_workers(work, workers, closed, play):
                 if origin is None:
                     start()
         else:
-            barrier.wait()
+            try:
+                if setup:
+                    item = setup(item)
+                barrier.wait()
+            except BaseException:
+                barrier.abort()
+                raise
         return play(item, origin)
 
-    runs, elapsed = kv.timed_replay(work, workers, run)
-    return runs, elapsed if closed else time.monotonic() - origin
+    # Cyclic collections can stall all lanes. Defer them only for the
+    # bounded fixed trial, outside its measured interval, even on errors.
+    defer_gc = not closed and gc.isenabled()
+    if defer_gc:
+        gc.disable()
+    try:
+        runs, elapsed = kv.timed_replay(work, workers, run)
+        return runs, elapsed if closed else (time.monotonic_ns() - origin) / 1e9
+    finally:
+        if defer_gc:
+            gc.enable()
+            gc.collect()
 
 
 def measure(args, endpoints, replay):
@@ -192,7 +286,7 @@ def measure(args, endpoints, replay):
     return rows, elapsed, before, after, samples, steps
 
 
-def trial(args, endpoints, sessions, plan, mode, assigned, path, cache_off):
+def trial(args, endpoints, sessions, plan, mode, assigned, path, cache_off, *, driver=None):
     closed = mode.startswith("closed-")
     policy = mode.removeprefix("closed-")
     config = "prefix" if policy == "prefix" else "baseline"
@@ -205,35 +299,51 @@ def trial(args, endpoints, sessions, plan, mode, assigned, path, cache_off):
             time.sleep(.25)  # Keep the last isolation probe out of the log and metric deltas.
 
         def play(item, origin):
-            i, lane = item
-            work = [(None, i, j) for j in range(len(lane))] if closed else lane
+            i, turns = item
             rows = []
-            for due, session, turn in work:
-                target = picker.pick(session) if closed else assigned[session, turn]
-                if not closed:
-                    time.sleep(max(0, origin + due / 1000 - time.monotonic()))
-                row = kv.send(url, env["KV_KEY_A"], f"lab-{session}", sessions[session][turn],
-                              target, origin=origin)
+            for j, body in enumerate(turns):
+                target = picker.pick(i)
+                row = kv.send(url, env["KV_KEY_A"], f"lab-{i}", body, target, origin=origin)
                 if target and row["backend"] != target:
                     raise ValueError("explicit destination not confirmed")
-                if row.get("ttft_ms") is None or row.get("cached_prompt_tokens") is None:
-                    raise ValueError("missing first text or token usage")
-                if cache_off and row["cached_prompt_tokens"] != 0:
-                    raise ValueError("cache-off control reported reuse")
-                rows.append(dict(row, session=session, turn=turn, due_ms=due,
-                                 lag_ms=None if closed else round(row["sent_ms"] - due, 3)))
+                rows.append(dict(row, session=i, turn=j, due_ms=None, lag_ms=None))
             return rows
 
-        raw, elapsed, before, after, samples, steps = measure(
-            args, endpoints, lambda: replay_workers(sessions if closed else plan, workers, closed, play))
+        def prepare(i, j):
+            return kv.prepare(url, env["KV_KEY_A"], f"lab-{i}", sessions[i][j], assigned[i, j])
+
+        def setup(item):
+            lane, work = item
+            req = prepare(*work[0][1:])
+            return lane, work, req, time.monotonic_ns()
+
+        def replay():
+            if driver:
+                if closed:
+                    raise ValueError("independent replay requires a fixed schedule")
+                return driver(url, env, sessions, plan, assigned)
+            if closed:
+                return replay_workers(sessions, workers, True, play)
+            return replay_workers(plan, workers, False,
+                                  lambda item, origin: fixed_lane(item, origin, prepare), setup)
+
+        raw, elapsed, before, after, samples, steps = measure(args, endpoints, replay)
+        expected = {(i, j) for i, turns in enumerate(sessions) for j in range(len(turns))}
+        if len(raw) != len(expected) or {(r["session"], r["turn"]) for r in raw} != expected:
+            raise ValueError("missing or duplicate request identities")
+        for row in raw:
+            if row.get("ttft_ms") is None or row.get("cached_prompt_tokens") is None:
+                raise ValueError("missing first text or token usage")
+            if cache_off and row["cached_prompt_tokens"] != 0:
+                raise ValueError("cache-off control reported reuse")
+        schedule_stats = dict(late=None, max_lag_ms=None) if closed else timing(
+            raw, args.tolerance_ms, independent=driver is not None)
         # The final SSE chunk can reach the client before the proxy writes its trace.
         stack.close()
         output.seek(0)
         traces = [json.loads(line[9:]) for line in output if line.startswith(b"KV_TRACE ")]
-        rows = join(raw, traces)
+        rows = join(raw, traces, assigned=None if closed else assigned)
 
-    if len(rows) != sum(map(len, sessions)):
-        raise ValueError("request count mismatch")
     if policy == "prefix" and any(row["reason"] == "explicit" for row in rows):
         raise ValueError("automatic routing did not run")
     path.write_text(json.dumps(dict(requests=rows, samples=samples, iterations=steps,
@@ -241,8 +351,7 @@ def trial(args, endpoints, sessions, plan, mode, assigned, path, cache_off):
     summary = kv.summarize(rows)
     summary.update(mode=mode, trace=path.name, controls=controls,
                    rps=round(len(rows) / elapsed, 2),
-                   late=sum(r["lag_ms"] > args.tolerance_ms for r in rows) if not closed else None,
-                   max_lag_ms=max(r["lag_ms"] for r in rows) if not closed else None,
+                   **schedule_stats,
                    **{k + "_p50": statistics.median(r[k] for r in rows)
                       for k in ("decision_us", "dispatch_us", "upstream_us", "first_us")})
     summary["replicas"] = {}
@@ -277,7 +386,7 @@ def report(folder, data):
                   "Positive values mean slower first text. Late fixed schedules are excluded.", "",
                   "| Workers | Repeat | Comparison | Change (ms) |", "|---:|---:|---|---:|"])
     for pair in data["comparisons"]:
-        change = pair["change_ms"] if pair["change_ms"] is not None else "excluded"
+        change = pair["change_ms"] if pair["change_ms"] is not None else pair["excluded"]
         lines.append(f'| {pair["workers"]} | {pair["repeat"]} | {pair["comparison"]} | {change} |')
     if data["kind"] == "GPU":
         lines.extend(["", "## Per-replica measurements", "",
@@ -327,9 +436,8 @@ def experiment(args, folder, sessions, data):
                         report(folder, data)
 
                     def compare(label, a, b):
-                        delta = round(a["p50_ms"] - b["p50_ms"], 3) if comparable(a, b) else None
                         data["comparisons"].append(dict(workers=workers, repeat=repeat,
-                                                        comparison=label, change_ms=delta))
+                                                        comparison=label, **pair_change(a, b)))
 
                     if phase == "on":
                         for mode, ref in (("closed-prefix", "closed-baseline"), ("prefix", "baseline"),

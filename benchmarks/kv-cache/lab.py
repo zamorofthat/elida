@@ -181,6 +181,9 @@ def replicas(args, stress=False, *, diagnostic=False, cache_off=False):
                     # Restrict only the disposable stress stack.
                     command += ["--kv-cache-memory-bytes", "2147483648", "--max-num-seqs", "8"]
                 services[name] = {"command": command}
+                if diagnostic and getattr(args, "pinned_image", None):
+                    services[name]["image"] = args.pinned_image
+                    command.extend(["--revision", args.snapshot])
             override.write_text(json.dumps({"services": services}))
             compose += ["-f", str(override)]
         with running_stack(compose, env) as endpoints:

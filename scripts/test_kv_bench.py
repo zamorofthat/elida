@@ -8,6 +8,34 @@ import kv_bench as kv
 
 
 class TestKV(unittest.TestCase):
+    def test_completion_includes_close(self):
+        class Stream(BytesIO):
+            headers = {}
+
+            def __exit__(self, *args):
+                clock[0] = 9_000_000
+                return super().__exit__(*args)
+
+            def __next__(self):
+                clock[0] += 1_000_000
+                return super().__next__()
+
+        clock = [1_000_000]
+        stream = Stream(b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n'
+                        b'data: {"choices":[{"delta":{"content":"hello"}}]}\n'
+                        b'data: {"choices":[{"delta":{"content":"!"}}]}\n'
+                        b'data: {"usage":{"prompt_tokens":8,"prompt_tokens_details":{"cached_tokens":2}}}\n'
+                        b'data: [DONE]\n')
+        with patch.object(kv.time, "monotonic_ns", lambda: clock[0]), \
+                patch.object(kv._worker, "opener", create=True) as opener:
+            opener.open.return_value = stream
+            row = kv.send_prepared(kv.prepare("http://localhost", None, "s", {}), origin_ns=0)
+        self.assertEqual(row["send_ns"], 1_000_000)
+        self.assertEqual(row["first_text_ns"], 3_000_000)
+        self.assertEqual(row["done_ns"], 9_000_000)
+        self.assertEqual(row["ttft_ms"], 2.0)
+        self.assertEqual(row["cached_prompt_tokens"], 2)
+
     def test_client_setup_excluded_from_throughput(self):
         clock = [0]
 
