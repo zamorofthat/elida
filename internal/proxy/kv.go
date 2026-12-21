@@ -5,10 +5,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -17,27 +17,36 @@ import (
 	"elida/internal/session"
 )
 
+// Sessions have one pin (empty replica). A shared prefix may be warm on
+// several replicas. Each copy consumes one entry in the same bounded LRU.
+type kvKey struct {
+	digest  [32]byte
+	replica string
+}
+
 type kvHint struct {
 	generation uint64
-	key        [32]byte
+	key        kvKey
 	backend    string
 	expires    time.Time
 	epoch      uint64
 }
 type kvRouter struct {
-	generation uint64
-	retryAfter map[string]time.Time
-	probing    map[string]bool
-	tokenizer  *http.Client
-	stop       func()
-	discount   map[string]time.Time
+	generation  uint64
+	eventCounts map[string]map[string]uint64
+	retryAfter  map[string]time.Time
+	probing     map[string]bool
+	tokenizer   *http.Client
+	stop        func()
+	stopMetrics func()
+	discount    map[string]time.Time
 	sync.Mutex
 	secret [32]byte
 	cfg    config.KVConfig
 	active map[string]int
 	load   map[string]kvLoad
 	epoch  map[string]uint64
-	hints  map[[32]byte]*list.Element
+	hints  map[kvKey]*list.Element
 	lru    list.List
 }
 
@@ -68,28 +77,34 @@ func newKV(c config.KVConfig) *kvRouter {
 	return &kvRouter{
 		tokenizer: tokenizerClient(c.TokenizerSocket, c.TokenizerTimeout), secret: secret, cfg: c,
 		retryAfter: map[string]time.Time{}, probing: map[string]bool{}, discount: map[string]time.Time{},
-		active: map[string]int{}, load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[[32]byte]*list.Element{},
+		active: map[string]int{}, load: map[string]kvLoad{}, epoch: map[string]uint64{}, hints: map[kvKey]*list.Element{},
 	}
 }
-func (k *kvRouter) lookup(key [32]byte) string {
+func (k *kvRouter) lookup(key kvKey) kvHint {
 	if e := k.hints[key]; e != nil {
 		h, _ := e.Value.(kvHint)
 		if time.Now().Before(h.expires) && k.epoch[h.backend] == h.epoch {
 			k.lru.MoveToFront(e)
-			return h.backend
+			return h
 		}
 		k.lru.Remove(e)
 		delete(k.hints, key)
 	}
-	return ""
+	return kvHint{}
 }
-func (k *kvRouter) remember(key [32]byte, name string, generation uint64) {
+func (k *kvRouter) remember(key kvKey, name string, generation uint64) {
 	if e := k.hints[key]; e != nil {
 		// Completions can arrive in reverse order, including after a spill.
-		if h, ok := e.Value.(kvHint); ok && h.generation > generation {
+		h, _ := e.Value.(kvHint)
+		if h.generation > generation {
 			return
 		}
-		k.lru.Remove(e)
+		// Most turns refresh the same session and prefix entries.
+		h.generation, h.backend, h.epoch = generation, name, k.epoch[name]
+		h.expires = time.Now().Add(k.cfg.TTL)
+		e.Value = h
+		k.lru.MoveToFront(e)
+		return
 	}
 	k.hints[key] = k.lru.PushFront(kvHint{generation, key, name, time.Now().Add(k.cfg.TTL), k.epoch[name]})
 	if k.lru.Len() > k.cfg.MaxEntries {
@@ -106,24 +121,24 @@ type kvRoute struct {
 	k          *kvRouter
 	backend    *router.Backend
 	prefix     [][32]byte
-	key        [32]byte
+	key        kvKey
 	reason     string
 	affinity   float64
 	epoch      uint64
 }
 
-func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backend, body []byte, domain string) *kvRoute {
+func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backend, body []byte, model, domain string) *kvRoute {
 	group := p.config.Backends[base.Name].KVGroup
 	if group == "" || r.Method != "POST" || r.URL.Path != "/v1/chat/completions" || r.Header.Get("X-Backend") != "" {
 		return nil
 	}
-	model := extractModelFromBody(body)
 	if model == "" || !router.ModelMatches(base.Models, model) {
 		return nil
 	}
 	guard, _ := r.Context().Value(termsKey{}).(*termsGuard)
-	var options []*router.Backend
-	for name, b := range p.router.Backends() {
+	backends := p.router.Backends()
+	options := make([]*router.Backend, 0, len(backends))
+	for name, b := range backends {
 		if p.config.Backends[name].KVGroup != group || b.Type != base.Type || !router.ModelMatches(b.Models, model) {
 			continue
 		}
@@ -141,61 +156,95 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 		}
 		options = append(options, b)
 	}
-	sort.Slice(options, func(i, j int) bool { return options[i].Name < options[j].Name })
 	k := p.kv
-	key := sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%q/%q/%d", domain, group, model, s.ID, s.StartTime.UnixNano())))
+	key := kvKey{digest: sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%q/%q/%d", domain, group, model, s.ID, s.StartTime.UnixNano())))}
 	k.Lock()
 	k.generation++
 	route := &kvRoute{k: k, key: key, reason: "load", generation: k.generation}
-	k.Unlock()
-	if slices.Contains(k.cfg.Levels, "tokens") {
-		route.prefix = k.tokenPrefixes(r.Context(), domain, group, model, body)
-	}
-	if len(route.prefix) == 0 && slices.Contains(k.cfg.Levels, "prefix") {
-		route.prefix = k.prefixes(domain, group, model, body)
-	}
-	k.Lock()
-	defer k.Unlock()
-	warm := ""
-	kind := "session"
-	strength := 1.0
-	if len(k.cfg.Levels) == 0 || slices.Contains(k.cfg.Levels, "session") {
-		warm = k.lookup(key)
-	}
-	if warm == "" {
-		for i := len(route.prefix) - 1; i >= 0; i-- {
-			if name := k.lookup(route.prefix[i]); name != "" {
-				warm = name
-				kind = "prefix"
-				strength = .8 * float64(i+1) / float64(len(route.prefix))
-				break
-			}
+	// A hint for an excluded replica must not hide a usable shorter match.
+	sessionHint := func() string {
+		name := k.lookup(key).backend
+		if name != "" && !k.unavailableLocked(name) && slices.Contains(options, backends[name]) {
+			return name
 		}
+		return ""
+	}
+	sessionHints := len(k.cfg.Levels) == 0 || slices.Contains(k.cfg.Levels, "session")
+	warm := ""
+	if sessionHints {
+		warm = sessionHint()
+	}
+	tokens, prefix := slices.Contains(k.cfg.Levels, "tokens"), slices.Contains(k.cfg.Levels, "prefix")
+	computePrefixes := func() {
+		if tokens {
+			route.prefix = k.tokenPrefixes(r.Context(), domain, group, model, body)
+		}
+		if len(route.prefix) == 0 && prefix {
+			route.prefix = k.prefixes(domain, group, model, body)
+		}
+	}
+	// Stable warm turns need neither prompt decoding nor a tokenizer call.
+	skippedPrefixes := warm != "" && (tokens || prefix)
+	if warm == "" && (tokens || prefix) {
+		k.Unlock()
+		computePrefixes()
+		k.Lock()
+		// A concurrent turn may have completed during the lookup.
+		if sessionHints {
+			warm = sessionHint()
+		}
+	}
+	kind := "session"
+	var matches map[string]kvMatch
+	if warm == "" && len(route.prefix) > 0 {
+		kind = "prefix"
+		matches = k.matchPrefixes(route.prefix, options)
 	}
 	weights := k.cfg.Weights
 	best := math.Inf(-1)
-	now := time.Now()
+	var newest uint64
+	// When only one copy is warm, let ordinary load scoring seed an idle
+	// peer instead of sending every overlapping new session to that copy.
+	idlePeer := len(matches) == 1 && weights.Queue > 0 && slices.ContainsFunc(options, func(b *router.Backend) bool {
+		if matches[b.Name].strength > 0 || k.unavailableLocked(b.Name) {
+			return false
+		}
+		q, _ := k.pressure(b.Name, p.config.Backends[b.Name].MetricsURL)
+		return q == 0
+	})
+	overloaded := false
 	for _, b := range options {
-		retry, recovering := k.retryAfter[b.Name]
-		if recovering && (now.Before(retry) || k.probing[b.Name]) {
+		_, recovering := k.retryAfter[b.Name]
+		if recovering && k.unavailableLocked(b.Name) {
 			continue
 		}
 		queue, used := k.pressure(b.Name, p.config.Backends[b.Name].MetricsURL)
 		affinity := 0.0
+		match := matches[b.Name]
 		if b.Name == warm {
+			match.strength = 1
+		}
+		if match.strength > 0 {
 			if queue >= float64(k.cfg.SpillQueueDepth) {
-				route.reason = "spill"
-			} else {
-				affinity = strength * k.confidence(b.Name)
+				overloaded = true
+			} else if !idlePeer || queue == 0 {
+				affinity = match.strength * k.confidence(b.Name)
 			}
 		}
 		score := weights.Affinity*affinity - weights.Queue*queue/float64(k.cfg.SpillQueueDepth) - weights.Usage*used
 		// Allow one cold turn to test recovery after cooldown, without
 		// displacing a healthy warm session or sending a synthetic prompt.
-		if recovering && warm == "" && queue < float64(k.cfg.SpillQueueDepth) {
+		if recovering && warm == "" && len(matches) == 0 && queue < float64(k.cfg.SpillQueueDepth) {
 			score += 1
 		}
-		if score > best {
+		// Equal warm scores favor the latest successful placement. A cold
+		// tie still uses the backend name, independent of map iteration.
+		if affinity == 0 || weights.Affinity == 0 {
+			match.generation = 0
+		}
+		if score > best || (score == best && (match.generation > newest ||
+			(match.generation == newest && route.backend != nil && b.Name < route.backend.Name))) {
+			newest = match.generation
 			route.probe = recovering
 			best = score
 			route.backend = b
@@ -206,11 +255,19 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	if route.backend != nil {
 		if route.affinity > 0 {
 			route.reason = kind
+		} else if overloaded && route.backend.Name != warm && matches[route.backend.Name].strength == 0 {
+			route.reason = "spill"
 		}
 		if route.probe {
 			k.probing[route.backend.Name] = true
 		}
 		k.active[route.backend.Name]++
+	}
+	k.Unlock()
+	// A move gives the new replica a chance to learn this prefix. Only
+	// finish publishes the hint, after a successful response in this epoch.
+	if skippedPrefixes && route.backend != nil && route.backend.Name != warm {
+		computePrefixes()
 	}
 	return route
 }
@@ -234,7 +291,7 @@ func (r *kvRoute) finish(b *router.Backend, status int) {
 	}
 	if status >= 200 && status < 300 && b == r.backend && k.epoch[b.Name] == r.epoch {
 		for _, key := range r.prefix {
-			k.remember(key, b.Name, r.generation)
+			k.remember(kvKey{digest: key, replica: b.Name}, b.Name, r.generation)
 		}
 		if len(k.cfg.Levels) == 0 || slices.Contains(k.cfg.Levels, "session") {
 			k.remember(r.key, b.Name, r.generation)
@@ -251,6 +308,9 @@ func (k *kvRouter) confidence(name string) float64 {
 }
 
 func (p *Proxy) StopKV() {
+	if p.kv != nil && p.kv.stopMetrics != nil {
+		p.kv.stopMetrics()
+	}
 	if p.kv != nil && p.kv.tokenizer != nil {
 		p.kv.tokenizer.CloseIdleConnections()
 	}
@@ -270,6 +330,10 @@ func (k *kvRouter) failed(name string) {
 func (k *kvRouter) unavailable(name string) bool {
 	k.Lock()
 	defer k.Unlock()
+	return k.unavailableLocked(name)
+}
+
+func (k *kvRouter) unavailableLocked(name string) bool {
 	return k.probing[name] || time.Now().Before(k.retryAfter[name])
 }
 
@@ -279,4 +343,22 @@ func (p *Proxy) replicaRoundTrip(b *router.Backend, req *http.Request) (*http.Re
 		p.kv.failed(b.Name)
 	}
 	return resp, err
+}
+
+// KVEventCounts exposes only accepted event counts, never hashes or token IDs.
+func (p *Proxy) KVEventCounts() map[string]map[string]uint64 {
+	k := p.kv
+	if k == nil {
+		return nil
+	}
+	k.Lock()
+	defer k.Unlock()
+	if len(k.eventCounts) == 0 {
+		return nil
+	}
+	out := make(map[string]map[string]uint64, len(k.eventCounts))
+	for backend, counts := range k.eventCounts {
+		out[backend] = maps.Clone(counts)
+	}
+	return out
 }

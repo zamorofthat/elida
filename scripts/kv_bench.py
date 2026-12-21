@@ -4,8 +4,10 @@ import concurrent.futures
 import json
 import math
 import os
+import queue
 import secrets
 import sys
+import threading
 import time
 import urllib.request
 from collections import defaultdict
@@ -30,8 +32,10 @@ def summarize(rows):
 
 
 def verdict(counts):
+    if any(type(n) is not int or n < 0 for n in counts):
+        return "inconclusive"
     cold, warm, other, control = counts
-    if cold != 0 or other is None or not warm or not control:
+    if cold != 0 or not warm or not control:
         return "inconclusive"
     return "fail" if other > 0 else "pass"
 
@@ -39,6 +43,28 @@ def verdict(counts):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+_worker = threading.local()
+
+
+def timed_replay(sessions, workers, play):
+    """Build one redirect-blocking opener per worker before measuring throughput."""
+    if not sessions:
+        raise ValueError("empty workload")
+    count = min(workers, len(sessions))
+    clients = queue.SimpleQueue()
+    for _ in range(count):
+        clients.put(urllib.request.build_opener(NoRedirect))
+
+    def initialize():
+        _worker.opener = clients.get_nowait()
+
+    with concurrent.futures.ThreadPoolExecutor(count, initializer=initialize) as pool:
+        start = time.monotonic()
+        runs = list(pool.map(play, enumerate(sessions)))
+        elapsed = time.monotonic() - start
+    return runs, elapsed
 
 
 def send(url, key, session, body, backend=None):
@@ -49,9 +75,12 @@ def send(url, key, session, body, backend=None):
     if backend:
         headers["X-Backend"] = backend
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", data, headers)
+    # Isolation probes can also run on the main thread, outside replay.
+    if not hasattr(_worker, "opener"):
+        _worker.opener = urllib.request.build_opener(NoRedirect)
     start = time.monotonic()
     row = {}
-    with urllib.request.build_opener(NoRedirect).open(req, timeout=120) as resp:
+    with _worker.opener.open(req, timeout=120) as resp:
         row["backend"] = resp.headers.get("X-Elida-Serving-Backend")
         for line in resp:
             if not line.startswith(b"data:"):
@@ -66,8 +95,11 @@ def send(url, key, session, body, backend=None):
                 row.setdefault("ttft_ms", round((time.monotonic() - start) * 1000, 2))
             usage = event.get("usage") or {}
             cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-            if isinstance(cached, int) and 0 <= cached <= usage.get("prompt_tokens", -1):
-                row.update(prompt_tokens=usage["prompt_tokens"], cached_prompt_tokens=cached)
+            prompt = usage.get("prompt_tokens")
+            if type(prompt) is int and prompt > 0 and type(cached) is int and 0 <= cached <= prompt:
+                row.update(prompt_tokens=prompt, cached_prompt_tokens=cached)
+        else:
+            raise RuntimeError("incomplete inference stream (missing [DONE])")
     return row
 
 
@@ -107,12 +139,10 @@ def replay(args):
         index, turns = item
         return [send(args.url, key, f"{prefix}-{index}", body) for body in turns]
 
-    start = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
-        results = list(pool.map(run, enumerate(sessions.values())))
+    results, elapsed = timed_replay(sessions.values(), args.workers, run)
     rows = [row for group in results for row in group]
     print(json.dumps(dict(label=args.label, overall=summarize(rows),
-                          requests_per_second=len(rows) / (time.monotonic() - start),
+                          requests_per_second=len(rows) / elapsed,
                           sessions=report(dict(enumerate(results))))))
     return int(not rows or not any("ttft_ms" in r for r in rows))
 

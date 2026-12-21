@@ -1,0 +1,63 @@
+# KV routing validation implementation plan
+
+**Goal** — Verify that shared prefixes use available replicas and slow turns spill under pressure. Keep KV routing experimental until one profile passes the full GPU benchmark.
+
+**Architecture** — ELIDA scores eligible replicas using session history, per-replica prefix hints and independent load samples. vLLM owns the cache. The [lab](../../benchmarks/kv-cache/README.md) runs real ELIDA against either two local fixtures or two GPU replicas.
+
+**Tech stack** — Go 1.27.5, Python 3.10+, Docker Compose, two H100 80 GB GPUs and vLLM v0.35.0 for hardware qualification.
+
+**Spec** — [KV routing and isolation](kv-cache-aware-routing.md). Track each step below against one candidate commit.
+
+## Baseline and decision
+
+The two-H100 run on `48b61fe` used Qwen2.5-7B-Instruct, seed 42 and the agent workload. All 120,000 measured requests reported first text and token counts. All 120 isolation sequences passed. Eviction and replica loss passed. No candidate met the 20% latency target in any of its 12 trials.
+
+| Observed problem | Local reproduction | Check after the change |
+|---|---|---|
+| Eight waiting on A, threshold two, all eight foreground turns stayed on A | Delaying queued fixture replies by 400 ms outlasts the 300 ms sample lifetime | A records the initial turn. B records a spill and six session turns. |
+| At four workers B served 1,920 of 2,000 prefix requests in each repeat | Both replicas hold the same prefix, but the last finisher gets all 100 new sessions | Four simultaneous requests split evenly when both copies are equally warm and healthy. |
+| At 32 workers median first text rose despite higher throughput | Local fixture timing cannot measure this | Compare p50 and p95, queue and per-replica session counts on real hardware. |
+
+## Global constraints
+
+- Keep health, model, context, terms and cache domains ahead of affinity. Preserve explicit destinations and isolation during fallback.
+- Keep the per-process LRU cap. Each replica copy costs one entry. Retain neither prompt text nor tokens in the index.
+- Use synthetic data, separate tenant credentials and loopback endpoints. Keep raw reports and credentials out of Git.
+- Keep all promotion gates unchanged. A smoke pass checks behavior only. A short GPU diagnostic cannot qualify a build.
+
+## Review focus
+
+1. Slow requests must not prevent metric refresh or hold the routing lock during HTTP.
+2. A stalled scrape must stop on shutdown. Expired samples must fall back to local pressure.
+3. Explicit requests must consume capacity only while in flight.
+4. An idle replica can learn a busy prefix without breaking an existing session pin.
+5. A restart, failed response or ineligible replica must not erase a valid peer or create a false spill.
+
+## 1. Fix and reproduce locally
+
+- [x] In `internal/proxy/kv_metrics.go` and `proxy.go`, sample each configured KV endpoint independently, cancel on shutdown and count explicit chat requests. Verify `TestKVSlowTurnRefreshesLoad`, `TestKVScrapeShutdown`, `TestKVPressureRefresh` and `TestKVExplicitLoadSpillsAndReleases`.
+- [x] In `internal/proxy/kv.go` and `kv_prefix.go`, score each replica's longest matching prefix. Preserve the latest successful placement for equal scores and one pin per session. Verify the three `TestKVSharedPrefix` cases, `TestKVSpillRefreshesPrefixOnlyOnSuccess` and `TestKVFilteredHintsFallBackToEligiblePrefix`.
+- [x] In `benchmarks/kv-cache/fixture.go`, delay the queued foreground response past the sample lifetime. Run the same fixture against the baseline and the candidate. Confirm the baseline fails the overload check and the candidate passes.
+- [ ] On each candidate run the following from the repository root. Require green builds and tests, complete simulated trials, successful stress checks and no recurrence of single-replica concentration at four workers. Inspect each prefix trial's `backends` in `report.json`.
+
+```sh
+make check
+go test -race ./...
+go test -race -tags kv_events ./internal/proxy -run '^TestKV' -count=10
+python3 -B -m unittest discover -s scripts -p test_kv_bench.py
+python3 -B -m unittest discover -s benchmarks/kv-cache
+./benchmarks/kv-cache/run.sh --smoke --validate --sessions 100 --turns 20 --workers 1 4 16 32
+```
+
+## 2. Diagnose on the next approved GPU host
+
+- [ ] Record the commit, binary checksum, driver, model snapshot, vLLM image digest and workload hash. Match the baseline and check that monitoring files are readable inside the containers. Confirm both GPUs are idle and all six published ports bind to loopback.
+- [ ] Run `./benchmarks/kv-cache/run.sh --gpu --validate --repeats 1 --workers 4 32`. This measures 20,000 requests plus probes. Stop for investigation if isolation fails, the foreground stays on A, or prefix traffic again collapses onto one replica.
+- [ ] Compare each profile to its paired round-robin trial and the sticky reference. Inspect `backends`, `by_reason`, client and server TTFT, and per-replica waiting requests and KV usage in Prometheus. Save the metrics before Compose cleanup. At 32 workers check whether active requests reflect queued work or ongoing decoding before changing queue weights.
+- [ ] If overload still fails, add a decision-time trace in `internal/proxy/kv_metrics.go` and `kv.go` for sample age, waiting count, in-flight count and selected replica. Cover missing and expired samples in `kv_balance_test.go`. Never record prompts, salts or fingerprints. Reproduce before tuning.
+
+## 3. Qualify or hold
+
+- [ ] If the diagnostic supports proceeding, run `./benchmarks/kv-cache/run.sh --gpu --validate` on the same build. Require 60 completed trials with three shuffled repeats at 1, 4, 16 and 32 workers. Compare the same candidate across all 12 pairs.
+- [ ] Require p50 TTFT at most 80% of round-robin, p95 no higher, throughput at least 95%, 100% timing and at least 95% cached-token reporting. Verify each replica's cold and warm tenant controls, overload and failover. Prefix and events must pass their own eviction checks. Events must demonstrate delivery on serving replicas.
+- [ ] Archive `report.json`, `report.md` and environment metadata privately. Confirm teardown and release rented GPUs. Record the commit and outcome here. If any required check fails, keep routing opt-in. Disable routing independently of isolation for rollback.

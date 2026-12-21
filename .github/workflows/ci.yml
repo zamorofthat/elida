@@ -199,6 +199,14 @@ jobs:
       - name: Download dependencies
         run: go mod download
 
+      - name: Test KV benchmark client and promotion checks
+        if: matrix.coverage
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_kv_bench.py
+          python3 -B -m unittest discover -s benchmarks/kv-cache
+          go test -tags kv_events ./internal/proxy -run '^TestKV'
+          ./benchmarks/kv-cache/run.sh --smoke --validate --repeats 1
+
       - name: Run unit tests
         # ./internal/... includes the in-package unit tests, which carry most
         # of the coverage; integration/chaos suites run in their own jobs.

@@ -184,7 +184,13 @@ func deriveWebSocketURL(httpURL *url.URL) *url.URL {
 
 // Select chooses the appropriate backend for a request
 func (r *Router) Select(req *http.Request, body []byte) (*Backend, error) {
-	// Extract model from request body for blocklist/strict checking
+	backend, _, err := r.SelectWithModel(req, body)
+	return backend, err
+}
+
+// SelectWithModel returns the client model checked by routing policy so the
+// proxy can reuse it for replica selection and accounting before any rewrites.
+func (r *Router) SelectWithModel(req *http.Request, body []byte) (*Backend, string, error) {
 	model := extractModel(body)
 
 	// Check blocklist first (LLM05 - Supply Chain)
@@ -193,7 +199,7 @@ func (r *Router) Select(req *http.Request, body []byte) (*Backend, error) {
 			"model", model,
 			"blocked_models", r.blockedModels,
 		)
-		return nil, ErrModelBlocked
+		return nil, "", ErrModelBlocked
 	}
 
 	var matchedByModel bool
@@ -204,7 +210,7 @@ func (r *Router) Select(req *http.Request, body []byte) (*Backend, error) {
 		case "header":
 			backend = r.matchByHeader(req)
 		case "model":
-			backend = r.matchByModel(body)
+			backend = r.matchByModel(model)
 			if backend != nil {
 				matchedByModel = true
 			}
@@ -216,7 +222,7 @@ func (r *Router) Select(req *http.Request, body []byte) (*Backend, error) {
 				slog.Warn("model not allowed in strict mode",
 					"model", model,
 				)
-				return nil, ErrModelNotAllowed
+				return nil, "", ErrModelNotAllowed
 			}
 			backend = r.defaultBackend
 		}
@@ -227,12 +233,12 @@ func (r *Router) Select(req *http.Request, body []byte) (*Backend, error) {
 				"backend", backend.Name,
 				"url", backend.URL.String(),
 			)
-			return backend, nil
+			return backend, model, nil
 		}
 	}
 
 	// Should never reach here if default is in methods
-	return r.defaultBackend, nil
+	return r.defaultBackend, model, nil
 }
 
 // isModelBlocked checks if a model matches any blocked pattern
@@ -286,13 +292,8 @@ func ModelMatches(patterns []string, model string) bool {
 	return false
 }
 
-// matchByModel extracts model from request body and matches against backend patterns
-func (r *Router) matchByModel(body []byte) *Backend {
-	if len(body) == 0 {
-		return nil
-	}
-
-	model := extractModel(body)
+// matchByModel matches the client model against backend patterns.
+func (r *Router) matchByModel(model string) *Backend {
 	if model == "" {
 		return nil
 	}
@@ -360,6 +361,9 @@ func (r *Router) matchByPath(req *http.Request) *Backend {
 
 // extractModel parses the request body JSON to extract the model field
 func extractModel(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
 	var payload struct {
 		Model string `json:"model"`
 	}

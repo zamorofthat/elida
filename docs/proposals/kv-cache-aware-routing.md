@@ -5,6 +5,7 @@ build supports session hints, message fingerprints and a local tokenizer
 interface. Build with `-tags kv_events` to consume vLLM events. The inference
 service owns all KV blocks. ELIDA keeps only short-lived routing hints.
 
+See the [H100 findings and validation plan](kv-routing-validation-plan.md).
 Local tests exercise simulated backends. Real GPU latency, production cache
 separation, tokenizer parity and offload-tier behavior remain release gates.
 Do not enable multi-tenant traffic on the strength of a successful HTTP response.
@@ -69,11 +70,14 @@ changing replicas preserves the session. Explicit session IDs keep their
 existing meaning. Session and prefix hints carry the order of routing
 decisions. A late completion cannot overwrite a newer successful hint.
 A cold request prefers the lowest load, breaking ties by backend name. Queue pressure uses
-the greater of local routed requests in flight and the largest reported
+the greater of in-flight chat requests (including explicit targets) and the largest reported
 `vllm:num_requests_waiting`. The score subtracts weighted queue depth
 divided by the spill threshold and weighted `vllm:kv_cache_usage_perc` from
 weighted affinity. At the threshold, the warm replica loses its bonus.
-Scrapes are asynchronous, on demand, without credentials or redirects.
+Each configured KV replica has a background sampler that runs immediately and
+then every `metrics_interval`, including idle periods. Scrapes for a replica
+never overlap and carry no credentials or redirects. Closing the proxy with
+`StopKV` cancels outstanding scrapes.
 Samples expire after three intervals. A missing configured sample uses local
 load and 50% usage. Omit metrics URLs for purely local load tracking.
 
@@ -142,7 +146,21 @@ tiers and prevent direct access to inference servers. See
 
 After verifying domains, enable `levels: [session, prefix]`. New sessions
 can inherit a hint from the longest matching message chain within the same
-domain, group and model. The keyed fingerprint includes tools and template
+domain, group and model. A hint for an ineligible replica cannot hide a
+shorter match on an eligible replica. A session that stays on its warm
+replica skips tokenization and prefix lookup. If scoring moves the session,
+the router computes the current prefix and updates its hint only after the
+new replica succeeds. The router records a spill only when queue pressure
+causes a change of replica.
+Enable prefix without session if every turn must contribute to the index.
+Each eligible replica gets credit for its own longest matching prefix. Each
+replica copy consumes one entry in the shared LRU. Equal warm scores prefer
+the latest successful placement. If a single copy is busy and another eligible
+replica has no queue or in-flight work, new sessions use load scoring to give
+the idle replica a chance to warm up. This rule requires a positive queue weight
+and leaves existing session pins alone.
+
+The keyed fingerprint includes tools and template
 options. It is an estimate. The process-local LRU shares a TTL and capacity
 across session and prefix keys. Restarts discard hints. No prompt
 fingerprints are exported. Compare fork-heavy workloads with stage 2.

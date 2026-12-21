@@ -191,6 +191,7 @@ type Handler struct {
 	// decisionProvider reports semantic detection status; nil means the
 	// feature is off.
 	decisionProvider DecisionProvider
+	kvEvents         func() map[string]map[string]uint64
 	// decisionConfigurer applies runtime decision settings; nil means
 	// decision changes are validated only by config rules and never applied.
 	decisionConfigurer DecisionConfigurer
@@ -390,6 +391,9 @@ func (h *Handler) SetFingerprinter(fp FingerprintProvider) {
 func (h *Handler) SetPanel(p PanelProvider) {
 	h.panelProvider = p
 }
+
+// SetKVEventCounts supplies per-backend counts for /control/stats.
+func (h *Handler) SetKVEventCounts(f func() map[string]map[string]uint64) { h.kvEvents = f }
 
 // SetDecisionProvider sets the provider used to report semantic decision
 // status. Call it before serving starts.
@@ -761,6 +765,9 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 		Stats:        h.manager.Stats(),
 		Capabilities: h.capabilities(),
 	}
+	if h.kvEvents != nil {
+		resp.KVEvents = h.kvEvents()
+	}
 	if h.instructionRegistry != nil {
 		ii := h.instructionRegistry.Stats()
 		resp.InstructionIntegrity = &ii
@@ -773,8 +780,9 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 // of the response and existing consumers are unaffected.
 type statsResponse struct {
 	session.Stats
-	Capabilities         capabilities       `json:"capabilities"`
-	InstructionIntegrity *instruction.Stats `json:"instruction_integrity,omitempty"`
+	KVEvents             map[string]map[string]uint64 `json:"kv_events,omitempty"`
+	Capabilities         capabilities                 `json:"capabilities"`
+	InstructionIntegrity *instruction.Stats           `json:"instruction_integrity,omitempty"`
 }
 
 // capabilities describes optional subsystems so a client can tell a feature

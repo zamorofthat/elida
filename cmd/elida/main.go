@@ -1511,6 +1511,7 @@ func (a *app) initControlAPI() {
 	// Always wired, so the status reports the configured mode and why the
 	// feature is or is not running (disabled, degraded, mode-disabled).
 	a.controlHandler.SetDecisionProvider(a)
+	a.controlHandler.SetKVEventCounts(a.proxyHandler.KVEventCounts)
 	// Always wired, so a settings save applies decision.mode and
 	// decision.preprocessing.* and re-caps the runner on a policy.mode
 	// change; with no runner it refuses decision changes as not running.

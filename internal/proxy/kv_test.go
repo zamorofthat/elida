@@ -67,7 +67,7 @@ func TestKVSpillAndAffinity(t *testing.T) {
 
 func TestKVLoad(t *testing.T) {
 	srv, _ := replyingBackend(t, 200, "text/plain", "vllm:num_requests_waiting{model_name=\"x y\"} 17\nvllm:kv_cache_usage_perc 0.75\n")
-	if q, u, ok := readLoad(srv.URL); !ok || q != 17 || u != .75 {
+	if q, u, ok := readLoad(t.Context(), srv.URL); !ok || q != 17 || u != .75 {
 		t.Fatalf("sample %v %v %v", q, u, ok)
 	}
 }
@@ -89,6 +89,74 @@ func TestKVPrefixDomain(t *testing.T) {
 		t.Fatal("backend reset retained affinity")
 	}
 }
+func TestKVSpillRefreshesPrefixOnlyOnSuccess(t *testing.T) {
+	for _, status := range []int{200, 503} {
+		edit := isolated(t, "tenant")
+		p, _, _ := kvFixture(t, func(c *config.Config) {
+			edit(c)
+			c.KV.Levels = []string{"session", "prefix"}
+		})
+		base, _ := p.router.GetBackend("a")
+		body := []byte(`{"messages":[{"content":"hello"}]}`)
+		s := session.NewSession("s", "a", "")
+		first := p.chooseKV(kvRequest("s"), s, base, body, "x", "domain")
+		first.finish(first.backend, 200)
+		first.release()
+		p.kv.active["a"] = 2
+		moved := p.chooseKV(kvRequest("s"), s, base, body, "x", "domain")
+		if moved.backend.Name != "b" || moved.reason != "spill" {
+			t.Fatalf("expected spill, got %s/%s", moved.backend.Name, moved.reason)
+		}
+		moved.finish(moved.backend, status)
+		moved.release()
+		p.kv.active["a"] = 0
+		next := p.chooseKV(kvRequest("new"), session.NewSession("new", "a", ""), base, body, "x", "domain")
+		next.release()
+		want := "a"
+		if status == 200 {
+			want = "b"
+		}
+		if next.backend.Name != want || next.reason != "prefix" {
+			t.Fatalf("after %d got %s/%s, want prefix on %s", status, next.backend.Name, next.reason, want)
+		}
+	}
+}
+
+func TestKVFilteredHintsFallBackToEligiblePrefix(t *testing.T) {
+	edit := isolated(t, "tenant")
+	p, _, _ := kvFixture(t, func(c *config.Config) {
+		edit(c)
+		c.KV.Levels = []string{"session", "prefix"}
+	})
+	base, _ := p.router.GetBackend("a")
+	s := session.NewSession("s", "a", "")
+	body := []byte(`{"messages":[{"content":"one"},{"content":"two"}]}`)
+	first := p.chooseKV(kvRequest("s"), s, base, body, "x", "domain")
+	first.release()
+	p.kv.remember(kvKey{first.prefix[0], "a"}, "a", 1)
+	p.kv.remember(kvKey{first.prefix[1], "b"}, "b", 1)
+	p.kv.remember(first.key, "b", 1)
+	b, _ := p.router.GetBackend("b")
+	b.ContextWindow = 1
+	next := p.chooseKV(kvRequest("s"), s, base, body, "x", "domain")
+	defer next.release()
+	if next.backend != base || next.reason != "prefix" || next.affinity != .4 {
+		t.Fatalf("expected shorter eligible prefix, got %s/%s/%v", next.backend.Name, next.reason, next.affinity)
+	}
+}
+
+func TestKVNoSpillWithoutMove(t *testing.T) {
+	p, _, _ := kvFixture(t, nil)
+	serve(p, kvRequest("s"))
+	p.kv.active["a"] = 2
+	p.kv.active["b"] = 3
+	serve(p, kvRequest("s"))
+	routes := p.manager.ListAll()[0].Snapshot().CacheByBackend["a"].Routes
+	if len(routes) != 2 || routes[1].Reason != "load" {
+		t.Fatalf("expected load selection on same replica, got %+v", routes)
+	}
+}
+
 func TestKVPrefixBounds(t *testing.T) {
 	k := newKV(config.KVConfig{MaxEntries: 2, FingerprintMessages: 3})
 	keys := k.prefixes("domain", "group", "model", []byte(`{"messages":[{"content":"one"},{"content":"two"},{"content":"three"}]}`))
@@ -97,9 +165,9 @@ func TestKVPrefixBounds(t *testing.T) {
 		t.Fatal("prefix chain lost fork boundary")
 	}
 	for _, key := range keys {
-		k.remember(key, "a", 1)
+		k.remember(kvKey{key, "a"}, "a", 1)
 	}
-	if k.lookup(keys[0]) != "" || len(k.hints) != 2 {
+	if k.lookup(kvKey{keys[0], "a"}).backend != "" || len(k.hints) != 2 {
 		t.Fatal("index cap")
 	}
 }
@@ -143,7 +211,7 @@ func TestKVLateCompletion(t *testing.T) {
 	p, _, _ := kvFixture(t, nil)
 	s := session.NewSession("s", "a", "")
 	base, _ := p.router.GetBackend("a")
-	pick := func() *kvRoute { return p.chooseKV(kvRequest("s"), s, base, []byte(`{"model":"x"}`), "") }
+	pick := func() *kvRoute { return p.chooseKV(kvRequest("s"), s, base, []byte(`{"model":"x"}`), "x", "") }
 	early, later := pick(), pick()
 	if early.backend == later.backend {
 		t.Fatal("fixture did not split overlapping requests")
@@ -175,7 +243,7 @@ func TestKVRecoveryProbe(t *testing.T) {
 	p, _, _ := kvFixture(t, nil)
 	s := session.NewSession("s", "a", "")
 	a, _ := p.router.GetBackend("a")
-	pick := func() *kvRoute { return p.chooseKV(kvRequest("s"), s, a, []byte(`{"model":"x"}`), "") }
+	pick := func() *kvRoute { return p.chooseKV(kvRequest("s"), s, a, []byte(`{"model":"x"}`), "x", "") }
 	p.kv.failed("a")
 	p.kv.failed("b")
 	if pick().backend != nil {
@@ -227,6 +295,8 @@ func TestKVPressureRefresh(t *testing.T) {
 	if q, u := sample(); q != 3 || u != .5 {
 		t.Fatalf("cold pressure %v %v", q, u)
 	}
+	k.startMetrics(map[string]config.BackendConfig{"a": {KVGroup: "replicas", MetricsURL: srv.URL}})
+	defer k.stopMetrics()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		q, u := sample()
@@ -254,7 +324,7 @@ func TestKVPressureRefresh(t *testing.T) {
 	}
 	unavailable, _ := replyingBackend(t, 503, "text/plain", "unavailable")
 	for _, endpoint := range []string{":invalid", "unsupported://metrics", unavailable.URL} {
-		if _, _, ok := readLoad(endpoint); ok {
+		if _, _, ok := readLoad(t.Context(), endpoint); ok {
 			t.Fatal("invalid metrics accepted")
 		}
 	}
@@ -317,5 +387,19 @@ func TestKVIsolatedLocalResponses(t *testing.T) {
 	}
 	if len(a())+len(b()) != 0 {
 		t.Fatal("local response reached a replica")
+	}
+}
+
+func TestKVRefreshPreservesNewestHintAndLRU(t *testing.T) {
+	k := newKV(config.KVConfig{MaxEntries: 2})
+	a, b, c := kvKey{digest: [32]byte{1}}, kvKey{digest: [32]byte{2}}, kvKey{digest: [32]byte{3}}
+	k.remember(a, "first", 1)
+	k.remember(b, "first", 2)
+	k.epoch["second"]++
+	k.remember(a, "second", 4)
+	k.remember(a, "first", 3)
+	k.remember(c, "third", 5)
+	if k.lookup(a).backend != "second" || k.lookup(b).backend != "" || k.lookup(c).backend != "third" {
+		t.Fatal("refresh lost generation, replica epoch or eviction order")
 	}
 }

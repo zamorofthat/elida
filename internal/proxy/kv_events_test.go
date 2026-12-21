@@ -26,19 +26,28 @@ func TestKVEvents(t *testing.T) {
 		}
 	}
 	send(1, "BlockStored")
-	key := [32]byte{1}
+	key := kvKey{digest: [32]byte{1}}
 	k.remember(key, "a", 1)
 	send(2, "BlockRemoved")
-	if k.lookup(key) != "a" || k.confidence("a") >= 1 {
+	if k.lookup(key).backend != "a" || k.confidence("a") >= 1 {
 		t.Fatal("eviction should discount, not erase unrelated hints")
 	}
 	send(4, "BlockStored")
-	if k.lookup(key) != "" {
+	if k.lookup(key).backend != "" {
 		t.Fatal("missed sequence gap")
 	}
 	k.remember(key, "a", 1)
 	send(5, "AllBlocksCleared")
-	if k.lookup(key) != "" {
+	proxy := &Proxy{kv: k}
+	view := proxy.KVEventCounts()
+	if view["a"]["BlockStored"] != 2 || view["a"]["BlockRemoved"] != 1 || view["a"]["AllBlocksCleared"] != 1 {
+		t.Fatalf("unexpected counts %v", view)
+	}
+	view["a"]["BlockStored"] = 0
+	if proxy.KVEventCounts()["a"]["BlockStored"] != 2 {
+		t.Fatal("snapshot shared mutable counts")
+	}
+	if k.lookup(key).backend != "" {
 		t.Fatal("clear did not invalidate")
 	}
 	if feed.apply(k, "a", [][]byte{{}}, time.Minute) {

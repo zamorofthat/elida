@@ -19,7 +19,6 @@ session:
   generate_if_missing: true
 storage: {enabled: false}
 logging: {level: warn}
-failover: {enabled: false}
 cache_isolation:
   enabled: true
   deployment: isolated-lab

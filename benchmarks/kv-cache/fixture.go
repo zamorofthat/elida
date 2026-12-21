@@ -6,14 +6,17 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-zeromq/zmq4"
@@ -21,6 +24,10 @@ import (
 )
 
 func main() {
+	stress := flag.Bool("stress", false, "limit cache and queue long requests")
+	flag.Parse()
+	var busy atomic.Int64
+	var order [][32]byte
 	pub := zmq4.NewPub(context.Background())
 	if err := pub.Listen("tcp://127.0.0.1:0"); err != nil {
 		log.Fatal(err)
@@ -31,37 +38,56 @@ func main() {
 	}
 	var mu sync.Mutex
 	var seq uint64
-	cache := map[string]bool{}
+	cache := map[[32]byte]bool{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintln(w, "vllm:num_requests_waiting 0\nvllm:kv_cache_usage_perc 0.1")
+		_, _ = fmt.Fprintf(w, "vllm:num_requests_waiting %d\nvllm:kv_cache_usage_perc 0.1\n", max(0, busy.Load()-8))
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Salt     string `json:"cache_salt"`
-			Messages []struct{ Role, Content string }
+			MaxTokens int    `json:"max_tokens"`
+			Salt      string `json:"cache_salt"`
+			Messages  []struct{ Role, Content string }
 		}
 		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Salt) != 64 {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
+		if *stress && req.MaxTokens == 256 {
+			busy.Add(1)
+			defer busy.Add(-1)
+			time.Sleep(250 * time.Millisecond)
+		} else if *stress && busy.Load() > 8 {
+			// The foreground can wait longer than three 100 ms samples.
+			// Instant replies hid stale metrics in the first GPU validation.
+			time.Sleep(400 * time.Millisecond)
+		}
 		mu.Lock()
-		key := req.Salt
+		removed := false
+		key := sha256.Sum256([]byte(req.Salt))
 		total, cached := 0, 0
 		for _, m := range req.Messages {
-			key += "\x00" + m.Role + "\x00" + m.Content
+			key = sha256.Sum256(append(key[:], m.Role+"\x00"+m.Content...))
 			total += len(strings.Fields(m.Content))
 			if cache[key] {
 				cached = total
 			}
+			if *stress && !cache[key] {
+				if len(order) >= 32 {
+					delete(cache, order[0])
+					order = order[1:]
+					removed = true
+				}
+				order = append(order, key)
+			}
 			cache[key] = true
 		}
 		seq++
-		kind := "BlockStored"
-		if seq%32 == 0 {
-			kind = "BlockRemoved"
+		events := []any{map[string]any{"type": "BlockStored", "block_hashes": []int{1}}}
+		if removed || (!*stress && seq%32 == 0) {
+			events = append(events, map[string]any{"type": "BlockRemoved", "block_hashes": []int{2}})
 		}
-		payload, sendErr := msgpack.Marshal([]any{float64(time.Now().Unix()), []any{map[string]any{"type": kind, "block_hashes": []int{1}}}, 0})
+		payload, sendErr := msgpack.Marshal([]any{float64(time.Now().Unix()), events, 0})
 		if sendErr == nil {
 			sendErr = pub.SendMulti(zmq4.NewMsgFrom([]byte("kv"), binary.BigEndian.AppendUint64(nil, seq), payload))
 		}
