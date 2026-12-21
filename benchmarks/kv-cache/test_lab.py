@@ -71,7 +71,8 @@ class LabTests(unittest.TestCase):
         rows[3]["events"] = {"gpu-a": {"BlockStored": 1}}
         lab.score(rows, False)
         self.assertTrue(lab.candidates(rows)["events"])
-        probes = dict(pressure=dict(passed=False), skew=dict(passed=True), recovery=dict(passed=True))
+        probes = dict(pressure=dict(prefix=dict(passed=True), events=dict(passed=False), passed=False),
+                      skew=dict(passed=True), recovery=dict(passed=True))
         self.assertFalse(lab.candidates(rows, probes)["events"])
         repeat = [dict(r) for r in rows]
         repeat[1]["p50_ms"], repeat[2]["p50_ms"] = 90, 75
@@ -79,6 +80,17 @@ class LabTests(unittest.TestCase):
         self.assertFalse(any(lab.candidates(rows + repeat, probes).values()))
         probes["recovery"]["passed"] = False
         self.assertFalse(any(lab.candidates(rows, probes).values()))
+
+    def test_pressure_is_scored_per_candidate(self):
+        rows = [dict(mode=name, checks={"timing": True}) for name in lab.MODES[2:]]
+        probes = dict(pressure=dict(prefix=dict(passed=False), events=dict(passed=True), passed=False),
+                      skew=dict(passed=True), recovery=dict(passed=True))
+        self.assertEqual(lab.candidates(rows, probes), {"affinity": True, "prefix": False, "events": True})
+
+    def test_queue_sample_ignores_timestamp(self):
+        metrics = b'vllm:num_requests_waiting{model_name="lab model"} 0 1700000000000\nvllm:num_requests_waiting 1 1700000000010\n'
+        with patch.object(stress, "read_local", return_value=metrics):
+            self.assertEqual(stress.waiting(8000), 1)
 
     def test_recovery_requires_failover_and_isolation(self):
         for reason, cold, expected in [("failover", 0, True), ("session", 0, False),
@@ -95,18 +107,28 @@ class LabTests(unittest.TestCase):
 
     def test_pressure_requires_removals_on_both_replicas(self):
         env = dict(KV_KEY_A="a")
-        for removed, score, expected in [(0, .25, False), (1, 1, False), (1, .25, True)]:
+        for stored, removed, score, expected in [(10, 1, .25, False), (11, 0, .25, False),
+                                                (11, 1, 1, False), (11, 1, .25, True)]:
+            sent = []
             records = {"gpu-a": [dict(route_reason="load", affinity_score=0),
                                  dict(route_reason="session", affinity_score=score)]}
             counts = {name: {"BlockStored": 10, "BlockRemoved": 1} for name in lab.REPLICAS}
-            counts["gpu-b"]["BlockRemoved"] = removed
+            counts["gpu-b"].update(BlockStored=stored, BlockRemoved=removed)
             hits = iter([0, 100] * 4)
 
             def send(url, key, session, body, replica=None):
+                sent.append(session)
                 return dict(backend=replica, ttft_ms=1, cached_prompt_tokens=next(hits) if session == "sentinel" else 0)
 
+            def snapshot(api, env):
+                if len(sent) == 5:
+                    return {"gpu-b": {"BlockStored": 10}}
+                self.assertEqual(sent[-1], "pressure-31", "replay polluted pressure evidence")
+                return counts
+
             with patch.object(lab.kv, "send", side_effect=send), \
-                    patch.object(stress, "event_counts", side_effect=[{}, counts]), \
+                    patch.object(stress, "event_counts", side_effect=snapshot), \
+                    patch.object(stress.time, "monotonic", side_effect=[0, 2]), \
                     patch.object(stress, "route_records", return_value=records), \
                     patch.object(stress, "verify"):
                 self.assertEqual(stress.pressure("local", "api", env)["passed"], expected)

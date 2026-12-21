@@ -32,8 +32,10 @@ def summarize(rows):
 
 
 def verdict(counts):
+    if any(type(n) is not int or n < 0 for n in counts):
+        return "inconclusive"
     cold, warm, other, control = counts
-    if cold != 0 or other is None or not warm or not control:
+    if cold != 0 or not warm or not control:
         return "inconclusive"
     return "fail" if other > 0 else "pass"
 
@@ -93,8 +95,11 @@ def send(url, key, session, body, backend=None):
                 row.setdefault("ttft_ms", round((time.monotonic() - start) * 1000, 2))
             usage = event.get("usage") or {}
             cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-            if isinstance(cached, int) and 0 <= cached <= usage.get("prompt_tokens", -1):
-                row.update(prompt_tokens=usage["prompt_tokens"], cached_prompt_tokens=cached)
+            prompt = usage.get("prompt_tokens")
+            if type(prompt) is int and prompt > 0 and type(cached) is int and 0 <= cached <= prompt:
+                row.update(prompt_tokens=prompt, cached_prompt_tokens=cached)
+        else:
+            raise RuntimeError("incomplete inference stream (missing [DONE])")
     return row
 
 

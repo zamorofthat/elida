@@ -5,7 +5,7 @@ import secrets
 import threading
 import time
 
-from lab import LOCAL, REPLICAS, delivered, event_counts, gateway, kv, read_local, verify
+from lab import LOCAL, REPLICAS, event_counts, event_delta, gateway, kv, read_local, verify
 
 
 def prompt(words=600):
@@ -42,28 +42,37 @@ def pressure(url, api, env, events=True):
     # Its different prompt cannot warm either explicit sentinel.
     conversation = prompt(1536)
     kv.send(url, key, "live", conversation)
-    before = event_counts(api, env)
+    before = event_counts(api, env) if events else {}
     for i in range(32):
         for replica in REPLICAS:
             row = kv.send(url, key, f"pressure-{i}", prompt(3072), replica)
             if row["backend"] != replica:
                 raise RuntimeError("pressure traffic reached the wrong replica")
+    # Wait briefly for asynchronous delivery before any replay or rewarming
+    # can generate the events we are trying to measure.
+    counts = {}
+    if events:
+        deadline = time.monotonic() + 1
+        while True:
+            counts = event_delta(before, event_counts(api, env))
+            delivered = all(counts.get(name, {}).get(kind, 0) > 0
+                            for name in REPLICAS for kind in ("BlockStored", "BlockRemoved"))
+            if delivered or time.monotonic() >= deadline:
+                break
+            time.sleep(.02)
     replay = kv.send(url, key, "live", conversation)
     observed = route_records(api, env, "live")
     affinity = [dict(backend=name, reason=r["route_reason"], score=r["affinity_score"])
                 for name, records in observed.items() for r in records]
     for name in REPLICAS:
         cached[name].extend(probe(name))
-    counts = event_counts(api, env)
-    removed = all(counts.get(name, {}).get("BlockRemoved", 0) >
-                  before.get(name, {}).get("BlockRemoved", 0) for name in REPLICAS)
     verify(url, env)
     passed = (all(kv.verdict(seq) == "pass" for seq in cached.values())
               and len(affinity) == 2 and "ttft_ms" in replay and "cached_prompt_tokens" in replay)
     if events:
         # A clear or a feed gap may have discarded the hint altogether.
         # Any surviving session hint must have its eviction discount.
-        passed &= (delivered(counts, "BlockStored") and removed and
+        passed &= (delivered and
                    all(r["score"] <= .25 for r in affinity if r["reason"] == "session"))
     return dict(pressure_requests=64, events=counts, cached=cached,
                 automatic_routes=affinity, replay=replay, passed=passed)
@@ -71,8 +80,16 @@ def pressure(url, api, env, events=True):
 
 def waiting(port):
     metrics = read_local(LOCAL + str(port) + "/metrics").decode()
-    return max((float(line.rsplit(None, 1)[-1]) for line in metrics.splitlines()
-                if line.startswith(("vllm:num_requests_waiting ", "vllm:num_requests_waiting{"))), default=0)
+    metric = "vllm:num_requests_waiting"
+    depth = 0
+    for line in metrics.splitlines():
+        if line.startswith((metric + " ", metric + "{")):
+            sample = line[len(metric):]
+            if sample.startswith("{"):
+                sample = sample.rsplit("}", 1)[-1]
+            # Prometheus permits a timestamp after the sample value.
+            depth = max(depth, float(sample.split()[0]))
+    return depth
 
 
 def skew(url, api, env, sticky, port):

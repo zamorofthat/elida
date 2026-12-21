@@ -121,7 +121,8 @@ server timings are missing, including when the bounded route history wraps.
 The promotion checks use the client measurements. Reports predating
 `client: urllib-opener-per-worker` include per-request client setup and
 should be rerun before comparing latency or throughput. Missing usage is
-excluded from token ratios. An interrupted report remains marked incomplete.
+excluded from token ratios. A stream that ends before `[DONE]` aborts the run
+and leaves the report marked incomplete.
 
 A GPU profile passes at a given worker count if median TTFT improves by at least
 20% over round-robin, p95 does not increase and requests per second drop by at
@@ -130,7 +131,9 @@ reporting. Each candidate must pass every repeat at
 every worker count against its paired round-robin trial. Sticky is a reference
 with timing and reporting requirements only. A performance miss by one
 candidate cannot disqualify another. Shared spillover and recovery checks
-apply to all candidates, and the eviction check applies to events. GPU mode
+apply to all candidates. Prefix and events must each pass their own eviction
+test. The events profile also requires fresh store and removal signals from both replicas
+during pressure, before replay begins. GPU mode
 returns nonzero if no candidate qualifies, mandatory data is missing, or an
 isolation or shared stress check fails. Smoke mode requires all functional
 checks and never grants a performance pass. Inspect the individual verdicts

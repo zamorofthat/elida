@@ -240,8 +240,9 @@ def event_counts(api, env):
     return json.loads(read_local(api + "stats", env["LAB_CONTROL"])).get("kv_events", {})
 
 
-def delivered(counts, kind):
-    return all(counts.get(name, {}).get(kind, 0) > 0 for name in REPLICAS)
+def event_delta(before, after):
+    return {name: {kind: n - before.get(name, {}).get(kind, 0) for kind, n in counts.items()}
+            for name, counts in after.items()}
 
 
 def trial(args, endpoints, mode, workers, sessions):
@@ -278,9 +279,7 @@ def trial(args, endpoints, mode, workers, sessions):
         result = kv.summarize(rows)
         if mode == "events":
             after = event_counts(api, env)
-            result["events"] = {name: {kind: n - before.get(name, {}).get(kind, 0)
-                                      for kind, n in counts.items()}
-                                for name, counts in after.items()}
+            result["events"] = event_delta(before, after)
         if not result["timed"]:
             raise RuntimeError("missing first-text timings")
         result.update(mode=mode, workers=workers, isolation=evidence, seconds=seconds,
@@ -316,7 +315,8 @@ def candidates(rows, stress=None):
     if stress is not None:
         for mode in results:
             results[mode] &= stress["skew"]["passed"] and stress["recovery"]["passed"]
-        results["events"] &= stress["pressure"]["passed"]
+        for mode in ("prefix", "events"):
+            results[mode] &= stress["pressure"][mode]["passed"]
     return results
 
 

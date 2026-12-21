@@ -61,6 +61,28 @@ class TestKV(unittest.TestCase):
             self.assertEqual(second.get_header("X-session-id"), "two")
         self.assertTrue(all("ttft_ms" in row for run in runs for row in run))
 
+    def stream(self, data):
+        resp = BytesIO(data)
+        resp.headers = {}
+        with patch.object(kv._worker, "opener", create=True) as opener:
+            opener.open.return_value = resp
+            return kv.send("http://localhost", None, "one", {})
+
+    def test_partial_response_is_not_a_timing_sample(self):
+        data = (b'data: {"choices":[{"delta":{"content":"OK"}}]}\n'
+                b'data: {"usage":{"prompt_tokens":8,"prompt_tokens_details":{"cached_tokens":2}}}\n')
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            self.stream(data)
+        self.assertEqual(self.stream(data + b"data: [DONE]\n")["cached_prompt_tokens"], 2)
+
+    def test_invalid_usage_cannot_prove_isolation(self):
+        for prompt, cached in [(b"true", b"0"), (b"8", b"false"), (b"0", b"0"), (b"8", b"9")]:
+            data = (b'data: {"usage":{"prompt_tokens":%s,"prompt_tokens_details":{"cached_tokens":%s}}}\n'
+                    b'data: [DONE]\n') % (prompt, cached)
+            self.assertNotIn("cached_prompt_tokens", self.stream(data))
+        for value in [False, -1, "0", 0.0]:
+            self.assertEqual(kv.verdict([0, 8, value, 8]), "inconclusive")
+
     def test_mixed(self):
         stats = kv.summarize([
             {"route_reason": "session", "ttft_ms": 10, "prompt_tokens": 10, "cached_prompt_tokens": 5},
