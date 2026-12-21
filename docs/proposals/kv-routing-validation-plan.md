@@ -1,8 +1,10 @@
 # KV routing validation implementation plan
 
+**Current follow-up** — [Benchmark reliability spec](kv-benchmark-reliability-spec.md) · [Implementation plan](kv-benchmark-reliability-plan.md). The local rehearsal checks the drivers. A matched GPU run still requires approval.
+
 **Goal** — Verify that shared prefixes use available replicas and slow turns spill under pressure. Keep KV routing experimental until one profile passes the full GPU benchmark.
 
-**Architecture** — ELIDA scores eligible replicas using session history, per-replica prefix hints and independent load samples. vLLM owns the cache. The [lab](../../benchmarks/kv-cache/README.md) runs real ELIDA against either two local fixtures or two GPU replicas.
+**Architecture** — ELIDA scores eligible replicas using session history, per-replica prefix hints and independent load samples. vLLM owns the cache. The [lab](https://github.com/zamorofthat/elida/blob/staging/benchmarks/kv-cache/README.md) runs real ELIDA against either two local fixtures or two GPU replicas.
 
 **Tech stack** — Go 1.27.5, Python 3.10+, Docker Compose, two H100 80 GB GPUs and vLLM v0.35.0 for hardware qualification.
 
@@ -67,13 +69,20 @@ trials reported 88,310 uncached tokens each. The one-worker pairs missed
 first-turn deadlines and were excluded. These results motivate the burst
 rule. They predate the routing change.
 
-- [ ] Run the original response-paced profiles on the same hardware and
+- [x] Run the original response-paced profiles on the same GPU type and
   model with `./benchmarks/kv-cache/run.sh --gpu --diagnose --sessions 32 --turns 20 --workers 32 --repeats 3`.
-  Compare `closed-prefix` with `closed-baseline` and the previous candidate.
+  Compare `closed-prefix` with `closed-baseline`. Use the previous host only as historical context.
   Compute gaps between successive `start_us + dispatch_us` values within
   each replica. Check spill counts, uncached tokens, p50, p95 and throughput.
   Forced destinations bypass the new rule. Keep the full qualification
   gates below even if the diagnostic improves.
+
+**Outcome on `1701537`** — All 11,520 requests reported timing and usage.
+The three response-paced pairs showed a median 0.77% p50 improvement vs
+round-robin. None reached 20%. All 12 fixed trials missed deadlines, so
+their comparisons were excluded. The [new spec](kv-benchmark-reliability-spec.md)
+defines the same-host test needed to distinguish build effects from changes
+in baseline performance. Routing remains experimental.
 
 ## 3. Qualify or hold
 
