@@ -68,18 +68,26 @@ def timed_replay(sessions, workers, play):
 
 
 def send(url, key, session, body, backend=None, *, origin=None):
+    origin_ns = None if origin is None else round(origin * 1e9)
+    return send_prepared(prepare(url, key, session, body, backend), origin_ns=origin_ns)
+
+
+def prepare(url, key, session, body, backend=None):
     data = json.dumps(dict(body, stream=True, stream_options={"include_usage": True})).encode()
     headers = {"Content-Type": "application/json", "X-Session-ID": session}
     if key:
         headers["X-Elida-API-Key"] = key
     if backend:
         headers["X-Backend"] = backend
-    req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", data, headers)
+    return urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", data, headers)
+
+
+def send_prepared(req, *, origin_ns=None):
     # Isolation probes can also run on the main thread, outside replay.
     if not hasattr(_worker, "opener"):
         _worker.opener = urllib.request.build_opener(NoRedirect)
-    start = time.monotonic()
-    row = {} if origin is None else {"sent_ms": round((start - origin) * 1000, 3)}
+    row = {}
+    start = time.monotonic_ns()
     with _worker.opener.open(req, timeout=120) as resp:
         row["backend"] = resp.headers.get("X-Elida-Serving-Backend")
         for line in resp:
@@ -91,8 +99,11 @@ def send(url, key, session, body, backend=None, *, origin=None):
             event = json.loads(data)
             if event.get("error"):
                 raise RuntimeError("inference error in stream")
-            if any(c.get("delta", {}).get("content") for c in event.get("choices", [])):
-                row.setdefault("ttft_ms", round((time.monotonic() - start) * 1000, 2))
+            if "ttft_ms" not in row and any(c.get("delta", {}).get("content") for c in event.get("choices", [])):
+                first = time.monotonic_ns()
+                row["ttft_ms"] = round((first - start) / 1e6, 2)
+                if origin_ns is not None:
+                    row["first_text_ns"] = first - origin_ns
             usage = event.get("usage") or {}
             cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
             prompt = usage.get("prompt_tokens")
@@ -100,6 +111,9 @@ def send(url, key, session, body, backend=None, *, origin=None):
                 row.update(prompt_tokens=prompt, cached_prompt_tokens=cached)
         else:
             raise RuntimeError("incomplete inference stream (missing [DONE])")
+    if origin_ns is not None:
+        row.update(done_ns=time.monotonic_ns() - origin_ns, send_ns=start - origin_ns,
+                   sent_ms=round((start - origin_ns) / 1e6, 3))
     return row
 
 
