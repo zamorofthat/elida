@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -105,11 +106,17 @@ func childNode(parent *yaml.Node, key string, kind yaml.Kind) (*yaml.Node, error
 
 func setupClients(h Home) (bool, error) {
 	path := h.ConfigPath()
-	info, err := os.Lstat(path)
+	root, err := os.OpenRoot(h.Dir)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = root.Close() }()
+	configName := filepath.Base(path)
+	info, err := root.Lstat(configName)
 	if err != nil || !info.Mode().IsRegular() {
 		return false, errors.New("expected a regular config.yaml")
 	}
-	original, err := os.ReadFile(path)
+	original, err := root.ReadFile(configName)
 	if err != nil {
 		return false, err
 	}
@@ -195,11 +202,11 @@ func setupClients(h Home) (bool, error) {
 	if err != nil || !next.Proxy.Auth.Enabled || namedKey(next, "claude-code") == "" || namedKey(next, "codex") == "" {
 		return false, errors.New("client configuration failed validation; original kept")
 	}
-	current, err := os.ReadFile(path)
+	current, err := root.ReadFile(configName)
 	if err != nil || !bytes.Equal(current, original) {
 		return false, errors.New("configuration changed during setup; retry")
 	}
-	if err = os.Rename(tmp.Name(), path); err != nil {
+	if err = root.Rename(filepath.Base(tmp.Name()), configName); err != nil {
 		return false, err
 	}
 	return true, nil

@@ -156,3 +156,126 @@ exit 7
 		}
 	}
 }
+
+func TestClientCommandErrors(t *testing.T) {
+	clearElidaEnv(t)
+	h := Home{Dir: t.TempDir()}
+	t.Setenv("ELIDA_HOME", h.Dir)
+	t.Setenv("PATH", h.Dir)
+	t.Setenv("OPENAI_API_KEY", "")
+	check := func(want int, message string, args ...string) {
+		t.Helper()
+		var out bytes.Buffer
+		if handled, code := Main(args, "test", &out, &out); !handled || code != want || !strings.Contains(out.String(), message) {
+			t.Fatalf("%v returned %d: %s", args, code, out.String())
+		}
+	}
+	check(2, "Usage:", "setup", "extra")
+	check(2, "Usage:", "run", "other")
+	check(1, "elida setup", "run", "claude")
+	write := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(h.ConfigPath(), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("listen: 0.0.0.0:8421\n")
+	check(1, "loopback", "setup", "--no-start")
+	write("invalid: [")
+	check(1, "doctor", "run", "claude")
+	check(1, "doctor", "setup", "--no-start")
+	write("listen: 127.0.0.1:8421\n")
+	check(0, "Named proxy keys", "setup", "--no-start")
+	check(1, "OPENAI_API_KEY", "run", "codex")
+	check(1, "PATH", "run", "claude")
+	cfg, err := config.Load(h.ConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientCommand(cfg, "other", nil); err == nil {
+		t.Fatal("accepted unknown client")
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(filepath.Join(h.Dir, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		check(0, "", "run", "claude")
+	}
+	cfg.Listen = "127.0.0.1:0"
+	if _, err := clientCommand(cfg, "claude", nil); err == nil {
+		t.Fatal("accepted zero port")
+	}
+	cfg.Listen = "0.0.0.0:8421"
+	if _, err := clientCommand(cfg, "claude", nil); err == nil {
+		t.Fatal("accepted remote listener")
+	}
+	t.Setenv("ELIDA_HOME", h.ConfigPath())
+	check(1, "initialize", "setup", "--no-start")
+	if runtime.GOOS != "windows" {
+		t.Setenv("ELIDA_HOME", "")
+		t.Setenv("HOME", "")
+		check(1, "home folder", "run", "claude")
+	}
+}
+
+func TestSetupRejectsUnsafeFiles(t *testing.T) {
+	clearElidaEnv(t)
+	h := Home{Dir: t.TempDir()}
+	if _, err := setupClients(h); err == nil {
+		t.Fatal("accepted missing config")
+	}
+	if _, err := setupClients(Home{Dir: filepath.Join(h.Dir, "missing")}); err == nil {
+		t.Fatal("accepted missing home")
+	}
+	for _, raw := range []string{
+		"proxy: null",
+		"proxy: {auth: null}",
+		"proxy: {auth: {keys: null}}",
+		"value: &flag true\nproxy: {auth: {enabled: *flag}}",
+		`proxy: {auth: {keys: [{name: codex, key: "one\ntwo"}]}}`,
+	} {
+		raw = "listen: 127.0.0.1:8421\n" + raw
+		if err := os.WriteFile(h.ConfigPath(), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := setupClients(h); changed || err == nil {
+			t.Fatalf("accepted %s", raw)
+		}
+		if b, err := os.ReadFile(h.ConfigPath()); err != nil || string(b) != raw {
+			t.Fatal("config changed")
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if err := os.WriteFile(h.ConfigPath(), []byte("listen: 127.0.0.1:8421\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setupClients(h); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(h.ConfigPath(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setupClients(h); err == nil || !strings.Contains(err.Error(), "chmod") {
+		t.Fatal("accepted readable keys")
+	}
+	link := Home{Dir: t.TempDir()}
+	if err := os.Symlink(h.ConfigPath(), link.ConfigPath()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setupClients(link); err == nil || !strings.Contains(err.Error(), "regular") {
+		t.Fatal("accepted symlink")
+	}
+}
+
+func TestSetupUnhealthyService(t *testing.T) {
+	_, runner := commandHome(t, false)
+	var out bytes.Buffer
+	for i := 0; i < 2; i++ {
+		before := len(runner.calls)
+		if code := runSetup(nil, "test", &out, &out); code == 0 || len(runner.calls) == before {
+			t.Fatalf("attempt %d: %s", i, out.String())
+		}
+	}
+}
