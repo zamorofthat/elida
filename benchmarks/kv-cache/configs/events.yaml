@@ -1,0 +1,9 @@
+kv_routing:
+  enabled: true
+  levels: [session, prefix, events]
+  events:
+    topic: kv
+    stale_after: 30s
+    endpoints:
+      gpu-a: tcp://127.0.0.1:@EVENT_A@
+      gpu-b: tcp://127.0.0.1:@EVENT_B@

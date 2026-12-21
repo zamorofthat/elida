@@ -1,0 +1,7 @@
+global:
+  scrape_interval: 2s
+  scrape_timeout: 1s
+scrape_configs:
+  - job_name: vllm
+    static_configs:
+      - targets: ["gpu-a:8000", "gpu-b:8000"]

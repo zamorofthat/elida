@@ -1,0 +1,54 @@
+x-replica: &replica
+  image: vllm/vllm-openai:v0.35.0
+  shm_size: 4gb
+  volumes:
+    - ${HOME}/.cache/elida-kv-lab:/root/.cache/huggingface
+  command:
+    - --model
+    - ${LAB_MODEL:-Qwen/Qwen2.5-7B-Instruct}
+    - --served-model-name
+    - lab-model
+    - --max-model-len
+    - "8192"
+    - --enable-prefix-caching
+    - --enable-prompt-tokens-details
+    - --kv-events-config
+    - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","topic":"kv"}'
+  healthcheck:
+    test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=4)"]
+    interval: 5s
+    timeout: 10s
+    retries: 6
+    start_period: 25m
+
+services:
+  gpu-a:
+    <<: *replica
+    ports: ["127.0.0.1:18000:8000", "127.0.0.1:15557:5557"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, device_ids: ["0"], capabilities: [gpu]}]
+  gpu-b:
+    <<: *replica
+    ports: ["127.0.0.1:18001:8000", "127.0.0.1:15558:5557"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, device_ids: ["1"], capabilities: [gpu]}]
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    ports: ["127.0.0.1:19090:9090"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+  grafana:
+    image: grafana/grafana:13.4.0
+    ports: ["127.0.0.1:13000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${LAB_GRAFANA_PASSWORD:?use run.sh}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./grafana/datasource.yaml:/etc/grafana/provisioning/datasources/lab.yaml:ro
+      - ./grafana/provider.yaml:/etc/grafana/provisioning/dashboards/lab.yaml:ro
+      - ./grafana/lab.json:/var/lib/grafana/dashboards/lab.json:ro

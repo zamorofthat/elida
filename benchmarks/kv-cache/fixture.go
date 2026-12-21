@@ -1,0 +1,90 @@
+//go:build kv_events
+
+// Synthetic loopback replica for exercising the real proxy and event sockets.
+// Counting words is only a fixture for testing accounting and salt separation.
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-zeromq/zmq4"
+	"github.com/vmihailenco/msgpack/v5"
+)
+
+func main() {
+	pub := zmq4.NewPub(context.Background())
+	if err := pub.Listen("tcp://127.0.0.1:0"); err != nil {
+		log.Fatal(err)
+	}
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatal(err)
+	}
+	var mu sync.Mutex
+	var seq uint64
+	cache := map[string]bool{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintln(w, "vllm:num_requests_waiting 0\nvllm:kv_cache_usage_perc 0.1")
+	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Salt     string `json:"cache_salt"`
+			Messages []struct{ Role, Content string }
+		}
+		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Salt) != 64 {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		key := req.Salt
+		total, cached := 0, 0
+		for _, m := range req.Messages {
+			key += "\x00" + m.Role + "\x00" + m.Content
+			total += len(strings.Fields(m.Content))
+			if cache[key] {
+				cached = total
+			}
+			cache[key] = true
+		}
+		seq++
+		kind := "BlockStored"
+		if seq%32 == 0 {
+			kind = "BlockRemoved"
+		}
+		payload, sendErr := msgpack.Marshal([]any{float64(time.Now().Unix()), []any{map[string]any{"type": kind, "block_hashes": []int{1}}}, 0})
+		if sendErr == nil {
+			sendErr = pub.SendMulti(zmq4.NewMsgFrom([]byte("kv"), binary.BigEndian.AppendUint64(nil, seq), payload))
+		}
+		mu.Unlock()
+		if sendErr != nil {
+			http.Error(w, "events unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n")
+		_, _ = fmt.Fprintf(w, "data: {\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n\ndata: [DONE]\n\n", total, cached)
+	})
+	_, httpPort, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		log.Fatal(err)
+	}
+	_, eventPort, err := net.SplitHostPort(pub.Addr().String())
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := fmt.Println(httpPort, eventPort); err != nil {
+		log.Fatal(err)
+	}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	log.Fatal(server.Serve(ln))
+}

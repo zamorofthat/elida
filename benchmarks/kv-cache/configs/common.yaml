@@ -1,0 +1,46 @@
+# The runner fills the loopback ports at startup. Secrets are resolved by ELIDA.
+listen: "127.0.0.1:@PROXY@"
+control:
+  enabled: true
+  listen: "127.0.0.1:@CONTROL@"
+  auth: {enabled: true, api_key: "${LAB_CONTROL}"}
+proxy:
+  auth:
+    enabled: true
+    keys:
+      - {name: alice, key: "${KV_KEY_A}"}
+      - {name: bob, key: "${KV_KEY_B}"}
+routing:
+  methods: [header, model, default]
+session:
+  header: X-Session-ID
+  timeout: 2h
+  store: memory
+  generate_if_missing: true
+storage: {enabled: false}
+logging: {level: warn}
+failover: {enabled: false}
+cache_isolation:
+  enabled: true
+  deployment: isolated-lab
+  mode: tenant
+  salt_secret_ref: env:ELIDA_CACHE_SALT_SECRET
+  clients:
+    alice: {tenant: a}
+    bob: {tenant: b}
+backends:
+  gpu-a:
+    type: openai
+    url: http://127.0.0.1:@A@
+    metrics_url: http://127.0.0.1:@A@/metrics
+    default: true
+    models: [lab-model]
+    kv_group: lab
+    cache_salt_verified: true
+  gpu-b:
+    type: openai
+    url: http://127.0.0.1:@B@
+    metrics_url: http://127.0.0.1:@B@/metrics
+    models: [lab-model]
+    kv_group: lab
+    cache_salt_verified: true
