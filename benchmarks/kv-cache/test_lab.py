@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import lab
@@ -33,6 +35,17 @@ class LabTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, "gpu-b"):
                         lab.verify("local", env)
+
+    def test_report_separates_client_and_partial_server_timings(self):
+        row = dict(workers=2, mode="affinity", requests=2, reported=2,
+                   token_hit_ratio=.5, uncached_tokens=10, p50_ms=40, p95_ms=50,
+                   rps=10, verdict="pass", server=dict(timed=2, p50_ms=7))
+        partial = dict(row, server=dict(timed=1, p50_ms=1))
+        with tempfile.TemporaryDirectory() as tmp:
+            lab.report(Path(tmp), dict(kind="GPU", status="complete", trials=[row, partial]))
+            rows = (Path(tmp) / "report.md").read_text().splitlines()
+        self.assertIn("| 40 | 50 | 7 |", rows[-2])
+        self.assertIn("| 40 | 50 | partial |", rows[-1])
 
     def test_gates(self):
         base = dict(requests=100, timed=100, reported=100, p50_ms=100, p95_ms=200, rps=10)

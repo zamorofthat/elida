@@ -1,6 +1,7 @@
 package router
 
 import (
+	"net/http/httptest"
 	"testing"
 
 	"elida/internal/config"
@@ -35,10 +36,40 @@ func TestModelMatchStableWithinKVGroup(t *testing.T) {
 			t.Fatal(err)
 		}
 		for range 100 {
-			b := r.matchByModel([]byte(`{"model":"x"}`))
+			b := r.matchByModel("x")
 			if b == nil || b.Name != tc.want {
 				t.Fatalf("want stable base %q, got %v", tc.want, b)
 			}
+		}
+	}
+}
+
+func TestSelectWithModelPreservesPolicy(t *testing.T) {
+	r, err := NewRouter(map[string]config.BackendConfig{
+		"primary": {URL: "http://localhost:8000", Default: true, Models: []string{"allowed-*"}, Model: "fallback-only"},
+	}, config.RoutingConfig{Methods: []string{"header", "model", "default"}, BlockedModels: []string{"blocked-*"}, StrictModelMatching: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		model, header string
+		wantErr       error
+	}{
+		{"allowed-x", "", nil},
+		{"blocked-x", "primary", ErrModelBlocked},
+		{"unknown", "", ErrModelNotAllowed},
+		{"other", "primary", nil},
+	} {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
+		if tc.header != "" {
+			req.Header.Set("X-Backend", tc.header)
+		}
+		backend, model, err := r.SelectWithModel(req, []byte(`{"model":"`+tc.model+`"}`))
+		if err != tc.wantErr {
+			t.Fatalf("model %q: got %v want %v", tc.model, err, tc.wantErr)
+		}
+		if err == nil && (model != tc.model || backend.Name != "primary") {
+			t.Fatalf("lost client model %q, got %q", tc.model, model)
 		}
 	}
 }

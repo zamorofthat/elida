@@ -418,7 +418,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r.Body = io.NopCloser(bytes.NewReader(requestBody))
 	}
-	backend, err := p.router.Select(r, requestBody)
+	backend, clientModel, err := p.router.SelectWithModel(r, requestBody)
 	if err != nil {
 		slog.Error("failed to select backend", "error", err)
 		http.Error(w, "Failed to select backend", http.StatusInternalServerError)
@@ -512,7 +512,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// backend of another API; once the session's gates below have passed,
 	// ELIDA answers it itself.
 	answeredFor := "" // the pinned backend, when ELIDA answers instead of it
-	if pinned, body, ok := p.pinnedBackend(sess, backend, r, requestBody); ok {
+	if pinned, body, ok := p.pinnedBackend(sess, backend, r, requestBody, clientModel); ok {
 		backend, forwardBody = pinned, body
 	} else if !isChatRequest(r, clientFormat) {
 		answeredFor = p.pinnedToAnotherFormat(sess, backend, requestBody)
@@ -758,7 +758,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var route *kvRoute
 	if p.kv != nil && backend == routedBackend {
-		route = p.chooseKV(r.WithContext(ctx), sess, backend, requestBody, domainKey)
+		route = p.chooseKV(r.WithContext(ctx), sess, backend, requestBody, clientModel, domainKey)
 		if route != nil {
 			if route.backend == nil {
 				http.Error(w, "No eligible replica", http.StatusServiceUnavailable)
@@ -861,7 +861,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route != nil {
 		routedBackend = backend
 	}
-	target := requestTarget{backend: backend, routed: routedBackend, model: extractModelFromBody(requestBody)}
+	target := requestTarget{backend: backend, routed: routedBackend, model: clientModel}
 	statusCode, bytesOut := p.handleBackend(w, backendReq, r, sess, &target, isStreaming)
 	backend = target.backend
 
@@ -2069,7 +2069,7 @@ func failoverRequest(backendReq, clientReq *http.Request) *http.Request {
 // A pin to the routed backend itself is dropped: the session is back where
 // routing puts it. A pin that cannot serve the request (the backend is gone,
 // speaks another API, or has no compatible model) is ignored for the request.
-func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *http.Request, body []byte) (*router.Backend, []byte, bool) {
+func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *http.Request, body []byte, model string) (*router.Backend, []byte, bool) {
 	name := sess.GetPinnedBackend()
 	if name == "" {
 		return nil, nil, false
@@ -2081,7 +2081,6 @@ func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *
 	if p.failover == nil || !p.failover.IsEnabled() {
 		return nil, nil, false
 	}
-	model := extractModelFromBody(body)
 	clientFormat := apiFormat(routed.Type)
 	chat := isChatRequest(r, clientFormat)
 	if other, found := p.router.GetBackend(name); found && apiFormat(other.Type) != clientFormat && !chat {

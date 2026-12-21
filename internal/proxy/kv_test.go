@@ -143,7 +143,7 @@ func TestKVLateCompletion(t *testing.T) {
 	p, _, _ := kvFixture(t, nil)
 	s := session.NewSession("s", "a", "")
 	base, _ := p.router.GetBackend("a")
-	pick := func() *kvRoute { return p.chooseKV(kvRequest("s"), s, base, []byte(`{"model":"x"}`), "") }
+	pick := func() *kvRoute { return p.chooseKV(kvRequest("s"), s, base, []byte(`{"model":"x"}`), "x", "") }
 	early, later := pick(), pick()
 	if early.backend == later.backend {
 		t.Fatal("fixture did not split overlapping requests")
@@ -175,7 +175,7 @@ func TestKVRecoveryProbe(t *testing.T) {
 	p, _, _ := kvFixture(t, nil)
 	s := session.NewSession("s", "a", "")
 	a, _ := p.router.GetBackend("a")
-	pick := func() *kvRoute { return p.chooseKV(kvRequest("s"), s, a, []byte(`{"model":"x"}`), "") }
+	pick := func() *kvRoute { return p.chooseKV(kvRequest("s"), s, a, []byte(`{"model":"x"}`), "x", "") }
 	p.kv.failed("a")
 	p.kv.failed("b")
 	if pick().backend != nil {
@@ -317,5 +317,19 @@ func TestKVIsolatedLocalResponses(t *testing.T) {
 	}
 	if len(a())+len(b()) != 0 {
 		t.Fatal("local response reached a replica")
+	}
+}
+
+func TestKVRefreshPreservesNewestHintAndLRU(t *testing.T) {
+	k := newKV(config.KVConfig{MaxEntries: 2})
+	a, b, c := [32]byte{1}, [32]byte{2}, [32]byte{3}
+	k.remember(a, "first", 1)
+	k.remember(b, "first", 2)
+	k.epoch["second"]++
+	k.remember(a, "second", 4)
+	k.remember(a, "first", 3)
+	k.remember(c, "third", 5)
+	if k.lookup(a) != "second" || k.lookup(b) != "" || k.lookup(c) != "third" {
+		t.Fatal("refresh lost generation, replica epoch or eviction order")
 	}
 }

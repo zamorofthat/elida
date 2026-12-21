@@ -1,6 +1,5 @@
 """Compare ELIDA routing profiles on local replicas or a two-GPU Compose host."""
 import argparse
-import concurrent.futures
 import contextlib
 import hashlib
 import itertools
@@ -197,10 +196,7 @@ def trial(args, endpoints, mode, workers, sessions):
                 rows.append(row)
             return rows
 
-        start = time.monotonic()
-        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-            runs = list(pool.map(replay, enumerate(sessions)))
-        seconds = time.monotonic() - start
+        runs, seconds = kv.timed_replay(sessions, workers, replay)
         rows = list(itertools.chain.from_iterable(runs))
         observed = json.loads(read_local(api + "sessions", env["LAB_CONTROL"]))
         reasons = {}
@@ -219,19 +215,22 @@ def trial(args, endpoints, mode, workers, sessions):
             raise RuntimeError("missing first-text timings")
         result.update(mode=mode, workers=workers, isolation=evidence, seconds=seconds,
                       rps=len(rows) / seconds, backends=distribution,
+                      server=kv.summarize(list(itertools.chain.from_iterable(reasons.values()))),
                       by_reason=kv.report(reasons), sessions=kv.report(dict(enumerate(runs))))
         return result
 
 
 def report(folder, data):
     lines = ["# KV routing lab", "", data["kind"] + " — " + data["status"], "",
-             "| Workers | Profile | Requests | Reported | Hit ratio | Uncached tokens | TTFT p50 ms | p95 ms | Req/s | Verdict |",
-             "|---:|---|---:|---:|---:|---:|---:|---:|---:|---|"]
+             "| Workers | Profile | Requests | Reported | Hit ratio | Uncached tokens | Client p50 ms | Client p95 ms | Server p50 ms | Req/s | Verdict |",
+             "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
     for r in data["trials"]:
         ratio = r["token_hit_ratio"]
         cells = [r["workers"], r["mode"], r["requests"], r["reported"],
                  f"{ratio:.2%}" if ratio is not None else "unknown", r["uncached_tokens"],
-                 round(r["p50_ms"], 2), round(r["p95_ms"], 2), round(r["rps"], 2), r["verdict"]]
+                 round(r["p50_ms"], 2), round(r["p95_ms"], 2),
+                 r["server"]["p50_ms"] if r["server"]["timed"] == r["requests"] else "partial",
+                 round(r["rps"], 2), r["verdict"]]
         lines.append("| " + " | ".join(map(str, cells)) + " |")
     (folder / "report.json").write_text(json.dumps(data, indent=2) + "\n")
     (folder / "report.md").write_text("\n".join(lines) + "\n")
@@ -266,6 +265,7 @@ def main():
     data = dict(kind="Simulation (unscored)" if args.smoke else "GPU",
                 model="fixture" if args.smoke else os.getenv("LAB_MODEL", "Qwen/Qwen2.5-7B-Instruct"),
                 commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                client="urllib-opener-per-worker",
                 workload_sha256=hashlib.sha256(json.dumps(sessions, sort_keys=True).encode()).hexdigest(),
                 workers=workers, trials=[], status="incomplete")
     report(folder, data)

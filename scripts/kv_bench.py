@@ -4,8 +4,10 @@ import concurrent.futures
 import json
 import math
 import os
+import queue
 import secrets
 import sys
+import threading
 import time
 import urllib.request
 from collections import defaultdict
@@ -41,6 +43,28 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_worker = threading.local()
+
+
+def timed_replay(sessions, workers, play):
+    """Build one redirect-blocking opener per worker before measuring throughput."""
+    if not sessions:
+        raise ValueError("empty workload")
+    count = min(workers, len(sessions))
+    clients = queue.SimpleQueue()
+    for _ in range(count):
+        clients.put(urllib.request.build_opener(NoRedirect))
+
+    def initialize():
+        _worker.opener = clients.get_nowait()
+
+    with concurrent.futures.ThreadPoolExecutor(count, initializer=initialize) as pool:
+        start = time.monotonic()
+        runs = list(pool.map(play, enumerate(sessions)))
+        elapsed = time.monotonic() - start
+    return runs, elapsed
+
+
 def send(url, key, session, body, backend=None):
     data = json.dumps(dict(body, stream=True, stream_options={"include_usage": True})).encode()
     headers = {"Content-Type": "application/json", "X-Session-ID": session}
@@ -49,9 +73,12 @@ def send(url, key, session, body, backend=None):
     if backend:
         headers["X-Backend"] = backend
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", data, headers)
+    # Isolation probes can also run on the main thread, outside replay.
+    if not hasattr(_worker, "opener"):
+        _worker.opener = urllib.request.build_opener(NoRedirect)
     start = time.monotonic()
     row = {}
-    with urllib.request.build_opener(NoRedirect).open(req, timeout=120) as resp:
+    with _worker.opener.open(req, timeout=120) as resp:
         row["backend"] = resp.headers.get("X-Elida-Serving-Backend")
         for line in resp:
             if not line.startswith(b"data:"):
@@ -107,12 +134,10 @@ def replay(args):
         index, turns = item
         return [send(args.url, key, f"{prefix}-{index}", body) for body in turns]
 
-    start = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
-        results = list(pool.map(run, enumerate(sessions.values())))
+    results, elapsed = timed_replay(sessions.values(), args.workers, run)
     rows = [row for group in results for row in group]
     print(json.dumps(dict(label=args.label, overall=summarize(rows),
-                          requests_per_second=len(rows) / (time.monotonic() - start),
+                          requests_per_second=len(rows) / elapsed,
                           sessions=report(dict(enumerate(results))))))
     return int(not rows or not any("ttft_ms" in r for r in rows))
 

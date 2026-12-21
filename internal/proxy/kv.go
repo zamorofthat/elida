@@ -8,7 +8,6 @@ import (
 	"math"
 	"net/http"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -86,10 +85,16 @@ func (k *kvRouter) lookup(key [32]byte) string {
 func (k *kvRouter) remember(key [32]byte, name string, generation uint64) {
 	if e := k.hints[key]; e != nil {
 		// Completions can arrive in reverse order, including after a spill.
-		if h, ok := e.Value.(kvHint); ok && h.generation > generation {
+		h, _ := e.Value.(kvHint)
+		if h.generation > generation {
 			return
 		}
-		k.lru.Remove(e)
+		// Most turns refresh the same session and prefix entries.
+		h.generation, h.backend, h.epoch = generation, name, k.epoch[name]
+		h.expires = time.Now().Add(k.cfg.TTL)
+		e.Value = h
+		k.lru.MoveToFront(e)
+		return
 	}
 	k.hints[key] = k.lru.PushFront(kvHint{generation, key, name, time.Now().Add(k.cfg.TTL), k.epoch[name]})
 	if k.lru.Len() > k.cfg.MaxEntries {
@@ -112,18 +117,18 @@ type kvRoute struct {
 	epoch      uint64
 }
 
-func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backend, body []byte, domain string) *kvRoute {
+func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backend, body []byte, model, domain string) *kvRoute {
 	group := p.config.Backends[base.Name].KVGroup
 	if group == "" || r.Method != "POST" || r.URL.Path != "/v1/chat/completions" || r.Header.Get("X-Backend") != "" {
 		return nil
 	}
-	model := extractModelFromBody(body)
 	if model == "" || !router.ModelMatches(base.Models, model) {
 		return nil
 	}
 	guard, _ := r.Context().Value(termsKey{}).(*termsGuard)
-	var options []*router.Backend
-	for name, b := range p.router.Backends() {
+	backends := p.router.Backends()
+	options := make([]*router.Backend, 0, len(backends))
+	for name, b := range backends {
 		if p.config.Backends[name].KVGroup != group || b.Type != base.Type || !router.ModelMatches(b.Models, model) {
 			continue
 		}
@@ -141,7 +146,6 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 		}
 		options = append(options, b)
 	}
-	sort.Slice(options, func(i, j int) bool { return options[i].Name < options[j].Name })
 	k := p.kv
 	key := sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%q/%q/%d", domain, group, model, s.ID, s.StartTime.UnixNano())))
 	k.Lock()
@@ -195,7 +199,8 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 		if recovering && warm == "" && queue < float64(k.cfg.SpillQueueDepth) {
 			score += 1
 		}
-		if score > best {
+		// Preserve the backend-name tie break without sorting every turn.
+		if score > best || (score == best && route.backend != nil && b.Name < route.backend.Name) {
 			route.probe = recovering
 			best = score
 			route.backend = b

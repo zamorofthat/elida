@@ -70,8 +70,19 @@ usage and replaces stream options.
 
 The runner prints an ignored `results/<run>/` directory. Read `report.md` for
 the comparison and `report.json` for per-session totals, replica counts,
-isolation controls and route reasons. Overall TTFT measures first text at the
-client. Route summaries use ELIDA's server-side timings. Missing usage is
+isolation controls and route reasons. Client TTFT runs from sending the prepared
+request to receiving the first text delta. Each worker reuses its own HTTP
+opener. Setup happens before both the throughput and TTFT timers. Each
+request still carries its own credentials, session ID and optional target.
+Redirects remain disabled.
+
+Compare the client median to the server median when investigating load
+generator overhead. ELIDA measures the latter from request arrival to first
+text at the proxy, in whole milliseconds. The report shows `partial` if some
+server timings are missing, including when the bounded route history wraps.
+The promotion checks use the client measurements. Reports predating
+`client: urllib-opener-per-worker` include per-request client setup and
+should be rerun before comparing latency or throughput. Missing usage is
 excluded from token ratios. An interrupted report remains marked incomplete.
 
 A GPU profile passes at a given worker count if median TTFT improves by at least
