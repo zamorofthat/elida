@@ -3,6 +3,7 @@ import argparse
 import collections
 import concurrent.futures
 import contextlib
+import gc
 import hashlib
 import json
 import math
@@ -242,8 +243,18 @@ def replay_workers(work, workers, closed, play, setup=None):
                 raise
         return play(item, origin)
 
-    runs, elapsed = kv.timed_replay(work, workers, run)
-    return runs, elapsed if closed else (time.monotonic_ns() - origin) / 1e9
+    # Cyclic collections can stall all lanes. Defer them only for the
+    # bounded fixed trial, outside its measured interval, even on errors.
+    defer_gc = not closed and gc.isenabled()
+    if defer_gc:
+        gc.disable()
+    try:
+        runs, elapsed = kv.timed_replay(work, workers, run)
+        return runs, elapsed if closed else (time.monotonic_ns() - origin) / 1e9
+    finally:
+        if defer_gc:
+            gc.enable()
+            gc.collect()
 
 
 def measure(args, endpoints, replay):

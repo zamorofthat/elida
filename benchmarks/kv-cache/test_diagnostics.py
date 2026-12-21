@@ -185,3 +185,13 @@ class DiagnosticsTests(unittest.TestCase):
               patch.object(d.kv, "send_prepared", return_value=dict(send_ns=200100000, done_ns=201000000))):
             rows = d.fixed_lane((0, [(200, 0, 0)], object(), -1), 0, None)
         self.assertGreaterEqual(rows[0]["wake_ns"], 200000000)
+
+    def test_fixed_gc_restored_on_failure(self):
+        import gc
+        for closed in (False, True):
+            def run(*args):
+                self.assertEqual(gc.isenabled(), closed)
+                raise RuntimeError("interrupted")
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                d.replay_workers([[]], 1, closed, run)
+            self.assertTrue(gc.isenabled())
