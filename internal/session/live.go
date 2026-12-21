@@ -12,14 +12,17 @@ import (
 // LiveEvent is deliberately independent of captures and audit payloads.
 // IDs are client-controlled, so expose a reference instead of the raw header.
 type LiveEvent struct {
-	Sequence   uint64    `json:"-"`
-	Timestamp  time.Time `json:"timestamp"`
-	Type       string    `json:"type"`
-	SessionRef string    `json:"session_ref"`
-	From       string    `json:"from,omitempty"`
-	To         string    `json:"to,omitempty"`
-	Translated bool      `json:"translated,omitempty"`
-	Risk       *float64  `json:"risk_score,omitempty"`
+	AgreementHash string    `json:"agreement_hash,omitempty"`
+	Finding       string    `json:"finding,omitempty"`
+	ToolRef       string    `json:"tool_ref,omitempty"`
+	Sequence      uint64    `json:"-"`
+	Timestamp     time.Time `json:"timestamp"`
+	Type          string    `json:"type"`
+	SessionRef    string    `json:"session_ref"`
+	From          string    `json:"from,omitempty"`
+	To            string    `json:"to,omitempty"`
+	Translated    bool      `json:"translated,omitempty"`
+	Risk          *float64  `json:"risk_score,omitempty"`
 }
 
 const livePageSize = 256

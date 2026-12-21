@@ -343,3 +343,52 @@ replica change, an expired or overwritten event, or a future cursor, a
 `gap` frame supplies a new cursor. Refresh from `GET /control/sessions`
 and reconcile incoming events with the snapshot. A slow reader can miss
 events or disconnect without blocking inference.
+
+## Session agreements in observation mode
+
+Observation is off by default. To enable it, merge the following example
+into the existing session configuration. Use authenticated control access
+to consume the live findings.
+
+```yaml
+session:
+  agreement:
+    observe: true
+    models: ["claude-*", "gpt-*"]
+    tools: ["Read", "Grep"]
+    max_output_tokens: 4096
+    disable_streaming: false
+```
+
+The first eligible Anthropic Messages or OpenAI Chat Completions request
+that passes admission establishes a version 1 agreement. The observer
+uses the original client offer and the initially routed backend. It does
+not rewrite, reject, retry or approve requests. Existing policy still
+applies. Destination checks after translation are outside observation.
+
+Model patterns use router glob matching. Optional backend declarations
+`supported_tools` and `no_streaming` further restrict the observed terms.
+An omitted tool list allows the offered tools. An empty list allows none.
+The tightest positive request, observation, backend output or context
+limit wins. Omitting an output limit after agreeing to a finite cap
+produces a finding. Streaming includes a request for SSE in Accept.
+
+Session detail and saved history include `agreement` when available.
+The agreement holds a version, model, streaming permission, output cap
+and tool names mapped to SHA-256 schema fingerprints. The hash covers the
+Go JSON encoding of the agreement with the hash field omitted. Object key
+order is normalized recursively. Array order and numeric spelling matter.
+The observer skips undecodable offers, missing models or messages, duplicate
+or missing tool names, names or models over 256 bytes and offers over 256 tools.
+
+The authenticated live stream emits `terms_agreed` once and
+`out_of_terms_call` for each observed expansion, including on the initial
+request if the offer exceeds configured limits. Both carry `agreement_hash`.
+The `finding` values are `tool_added`, `schema_changed`, `model_changed`,
+`streaming_added` and `output_limit_exceeded`. For tool findings,
+`tool_ref` is the hex SHA-256 digest of the tool name. Raw schemas, arguments
+and prompts are excluded. Findings use the stream's bounded replay window.
+
+The first writer is serialized within one ELIDA process. Redis persists
+the agreement across reads but provides no cross-replica arbitration.
+A new session instance with a reused ID negotiates fresh terms.

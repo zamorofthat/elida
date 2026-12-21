@@ -33,6 +33,7 @@ func wireTime(sec int) time.Time {
 func fullWireSession() *Session {
 	end := wireTime(59)
 	s := &Session{
+		Agreement:         &Agreement{Version: 1, Hash: "test", Terms: Terms{Model: "demo", Tools: map[string]string{"demo": "hash"}}},
 		ID:                "sess-wire",
 		State:             Killed,
 		StartTime:         wireTime(1),

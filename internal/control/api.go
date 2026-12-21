@@ -1057,6 +1057,7 @@ type SessionInfo struct {
 	FailedBackends []string       `json:"failed_backends,omitempty"`
 	PinnedBackend  string         `json:"pinned_backend,omitempty"`
 
+	Agreement          *session.Agreement      `json:"agreement,omitempty"`
 	FailoverEvents     []session.FailoverEvent `json:"failover_events,omitempty"`
 	TranslationDropped map[string]int          `json:"translation_dropped,omitempty"`
 
@@ -1117,6 +1118,7 @@ func (h *Handler) buildSessionInfo(snap *session.Session, sess *session.Session)
 		FailedBackends: snap.FailedBackends,
 		PinnedBackend:  snap.PinnedBackend,
 
+		Agreement:          snap.Agreement,
 		FailoverEvents:     snap.FailoverEvents,
 		TranslationDropped: snap.TranslationDropped,
 		Terminated:         snap.Terminated,

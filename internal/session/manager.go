@@ -36,10 +36,12 @@ type KillBlockConfig struct {
 
 // Manager handles session lifecycle, timeouts, and cleanup
 type Manager struct {
-	live     atomic.Pointer[LiveFeed]
-	liveOnce sync.Once
-	store    Store
-	timeout  time.Duration
+	termsLocks   [256]sync.Mutex
+	observeTerms atomic.Bool
+	live         atomic.Pointer[LiveFeed]
+	liveOnce     sync.Once
+	store        Store
+	timeout      time.Duration
 
 	// Cleanup interval for expired sessions
 	cleanupInterval time.Duration
@@ -378,6 +380,11 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 		id = m.generateID()
 	}
 
+	if m.observeTerms.Load() {
+		lock := m.termsLock(id)
+		lock.Lock()
+		defer lock.Unlock()
+	}
 	// Try to get existing session
 	if sess, ok := m.store.Get(id); ok {
 		// Acquiring the session is activity: the timeout pass must not end
@@ -424,6 +431,11 @@ func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string
 
 	// Generate the session ID (deterministic based on IP + backend + time window)
 	sessionID := m.generateClientSessionID(clientIP, backendName)
+	if m.observeTerms.Load() {
+		lock := m.termsLock(sessionID)
+		lock.Lock()
+		defer lock.Unlock()
+	}
 
 	// Atomic check-and-delete to prevent race between isKillBlockActive and Delete
 	var replaced *Session
@@ -648,6 +660,11 @@ func (m *Manager) Persist(sess *Session) {
 	if sess == nil {
 		return
 	}
+	if m.observeTerms.Load() {
+		lock := m.termsLock(sess.ID)
+		lock.Lock()
+		defer lock.Unlock()
+	}
 	dp, ok := m.store.(dataPutter)
 	if !ok {
 		return
@@ -657,6 +674,9 @@ func (m *Manager) Persist(sess *Session) {
 		return
 	}
 	sd := sessionToData(sess)
+	if sd.Agreement == nil {
+		sd.Agreement = cur.agreement()
+	}
 	l := cur.lifecycleState()
 	sd.State, sd.EndTime, sd.Terminated = l.State, l.EndTime, l.Terminated
 	sd.KillBlockMode, sd.KillBlockDuration = l.KillBlockMode, l.KillBlockDuration
