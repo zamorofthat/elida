@@ -24,6 +24,7 @@ def validate_export(entries, plan, assigned):
             if (meta["conversation_id"] != f"lab-{i}" or type(j) is not int or
                     any(type(x) is not int for x in (start, end)) or not 0 <= start < end or
                     t["unit"] != "ms" or not 0 < t["value"] < math.inf or
+                    round(t["value"] * 1e6) > end - start or
                     any(not float(x).is_integer() for x in (n, c)) or not (n > 0 and 0 <= c <= n)):
                 raise ValueError("invalid AIPerf identity, timing or token count")
         except (KeyError, TypeError, AttributeError) as exc:
@@ -63,7 +64,7 @@ def replay(url, env, sessions, plan, assigned, *, closed=False):
                 if assigned.get((i, j)):
                     item["extra"] = {"replica": assigned[i, j]}
                 print(json.dumps(item), file=out)
-        command = [ap / "venv/bin/aiperf", "profile", "--url", url, "--model", "lab-model",
+        command = [ap / "venv/bin/python", "-I", "-m", "aiperf", "profile", "--url", url, "--model", "lab-model",
                    "--tokenizer", "builtin", "--input-file", trace, "--custom-dataset-type",
                    "elida_trace", "--endpoint-type", "chat", "--streaming", "--no-gpu-telemetry",
                    "--no-server-metrics", "--ui-type", "simple", "--workers-max", "8",

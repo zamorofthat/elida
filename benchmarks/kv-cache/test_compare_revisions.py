@@ -107,9 +107,37 @@ class Runner(unittest.TestCase):
         trial.assert_not_called()
 
     def test_preflight_must_match(self):
+        from copy import deepcopy
         data = dict(stage="preflight", rate=160, host="here", manifest=self.manifest,
-                    status="complete", trials=synthetic("preflight", 160))
-        for change in [dict(rate=120), dict(host="other"), dict(manifest={}),
-                       dict(status="incomplete"), dict(trials=data["trials"][:-1])]:
-            with self.assertRaises(ValueError):
+                    kind="smoke", tolerance_ms=20, status="complete", trials=synthetic("preflight", 160))
+        for row in data["trials"]:
+            row.update(binary_sha256=self.manifest["builds"][row["build"]]["sha256"],
+                       workload_sha256="w", timed=640, reported=640, max_lag_ms=2,
+                       clock_origin="barrier" if row["driver"] == "native" else "first_send",
+                       controls={gpu: [0, 1, 0, 1] for gpu in c.lab.REPLICAS})
+        c.require_preflight(data, 160, "here", self.manifest)
+        for change in [dict(rate=120), dict(host="other"), dict(manifest={}), dict(kind="gpu"),
+                       dict(tolerance_ms=25), dict(status="incomplete"), dict(trials=data["trials"][:-1])]:
+            with self.subTest(field=list(change)), self.assertRaises(ValueError):
                 c.require_preflight(dict(data, **change), 160, "here", self.manifest)
+        for change in [dict(timed=639), dict(reported=639), dict(max_lag_ms=20.000001),
+                       dict(controls={}), dict(controls={g: [0, 1, 1, 1] for g in c.lab.REPLICAS}),
+                       dict(late=1), dict(clock_origin="first_send")]:
+            bad = deepcopy(data)
+            bad["trials"][0].update(change)
+            with self.subTest(field=list(change)), self.assertRaises(ValueError):
+                c.require_preflight(bad, 160, "here", self.manifest)
+
+    def test_installed_adapter_drift(self):
+        import shutil
+        from unittest.mock import patch
+        adapter = self.folder / "elida_replay"
+        shutil.copytree(c.lab.HERE/"aiperf-adapter"/"elida_replay", adapter)
+        with patch.object(c.build.subprocess, "check_output", return_value=f"0.15.0\n{adapter}\n"):
+            c.build.check_adapter(self.folder, "0.15.0")
+            for file in ("loader.py", "plugins.yaml"):
+                original = (adapter/file).read_bytes()
+                (adapter/file).write_bytes(b"stale")
+                with self.assertRaises(ValueError):
+                    c.build.check_adapter(self.folder, "0.15.0")
+                (adapter/file).write_bytes(original)

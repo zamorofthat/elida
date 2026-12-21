@@ -38,3 +38,9 @@ class ExportTests(unittest.TestCase):
         for row in [missing, bad, entry(0, 12000000), entry(1, 3000000)]:
             with self.assertRaises(ValueError):
                 ap.validate_export([entry(0, 2000000), row], self.plan, self.assigned)
+
+    def test_ttft_bound(self):
+        long = entry(1, 12000000)
+        long["metrics"]["time_to_first_token"]["value"] = 2.000001
+        with self.assertRaises(ValueError):
+            ap.validate_export([entry(0, 2000000), long], self.plan, self.assigned)

@@ -27,11 +27,24 @@ def marker(label):
     return "kv-lab-" + label + "-" + REVISIONS[label]
 
 
+ADAPTER = lab.HERE / "aiperf-adapter" / "elida_replay"
+ADAPTER_FILES = ("__init__.py", "loader.py", "plugins.yaml")
+
+
+def check_adapter(ap, version):
+    query = ("from importlib.metadata import version; from importlib.util import find_spec; "
+             "print(version('aiperf')); print(find_spec('elida_replay').submodule_search_locations[0])")
+    actual, folder = subprocess.check_output(
+        [ap/"venv/bin/python", "-I", "-c", query], text=True).splitlines()
+    if actual != version or any(sha(Path(folder)/f) != sha(ADAPTER/f) for f in ADAPTER_FILES):
+        raise ValueError("reinstall the pinned AIPerf adapter")
+
+
 def inputs(smoke):
     files = [lab.HERE / name for name in ("lab.py", "diagnostics.py", "compare_revisions.py",
              "pair_build.py", "aiperf_replay.py", "docker-compose.yml", "fixture.go",
-             "aiperf-adapter/elida_replay/loader.py", "aiperf-adapter/elida_replay/plugins.yaml",
              "aiperf-adapter/pyproject.toml", "../../scripts/kv_bench.py")]
+    files.extend(ADAPTER/f for f in ADAPTER_FILES)
     files.extend(sorted((lab.HERE / "configs").glob("*.yaml")))
     harness = hashlib.sha256("".join(map(sha, files)).encode()).hexdigest()
     if hashlib.sha256(json.dumps(lab.agents(32, 20), sort_keys=True).encode()).hexdigest() != WORKLOAD:

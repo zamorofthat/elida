@@ -159,13 +159,25 @@ def report(folder, data):
         tmp.replace(folder / name)
 
 
+def check_coverage(row):
+    if (row["requests"] != 640 or row["reported"] != 640 or row["timed"] != 640
+            or set(row["controls"]) != set(lab.REPLICAS)
+            or any(lab.kv.verdict(v) != "pass" for v in row["controls"].values())):
+        raise ValueError("incomplete coverage or isolation failure")
+
+
 def require_preflight(data, rate, host, manifest):
-    if (data["stage"] != "preflight" or data["status"] != "complete" or data["rate"] != rate
+    tolerance = 20 if manifest["kind"] == "smoke" else 5
+    if (data["kind"] != manifest["kind"] or data["tolerance_ms"] != tolerance
+            or data["stage"] != "preflight" or data["status"] != "complete" or data["rate"] != rate
             or data["host"] != host or data["manifest"] != manifest or len(data["trials"]) != 8
             or any(g["status"] != "complete" for g in compare(data["trials"]).values())):
         raise ValueError("need a passing preflight at the same rate on this host with these inputs")
     for row in data["trials"]:
-        if (row["stage"] != "preflight" or row["rate"] != rate or
+        check_coverage(row)
+        origin = "first_send" if row["driver"] == "aiperf" else "barrier"
+        if (row["clock_origin"] != origin or not 0 <= row["max_lag_ms"] <= tolerance
+                or row["stage"] != "preflight" or row["rate"] != rate or
                 row["binary_sha256"] != manifest["builds"][row["build"]]["sha256"] or
                 row["workload_sha256"] != manifest["workload_sha256"]):
             raise ValueError("preflight manifest mismatch")
@@ -218,10 +230,7 @@ def execute(args, manifest, folder, host):
             summary, _ = d.trial(args, endpoints, sessions, plan, mode, d.targets(plan, profile),
                                  path, False, driver=driver)
             check_stack(endpoints, args.smoke)
-            if (summary["requests"] != 640 or summary["reported"] != 640 or summary["timed"] != 640
-                    or set(summary["controls"]) != set(lab.REPLICAS)
-                    or any(lab.kv.verdict(v) != "pass" for v in summary["controls"].values())):
-                raise ValueError("incomplete coverage or isolation failure")
+            check_coverage(summary)
             trace = json.loads(path.read_text())
             counts = {(r["session"], r["turn"]): r["prompt_tokens"] for r in trace["requests"]}
             if len(counts) != 640 or (prompts is not None and prompts != counts):
@@ -247,10 +256,7 @@ def run(args):
             or (args.smoke and manifest["fixture_sha256"] != build.sha(folder/"fixture"))):
         raise ValueError("manifest mismatch")
     ap = Path(os.environ["AP"]).resolve()
-    version = subprocess.check_output([ap/"venv/bin/python", "-c",
-        "import importlib.metadata as m; print(m.version('aiperf'))"], text=True).strip()
-    if version != manifest["aiperf"]:
-        raise ValueError("unexpected AIPerf version")
+    build.check_adapter(ap, manifest["aiperf"])
     identity = [platform.node(), platform.platform()]
     if not args.smoke:
         if target != "linux/amd64" or os.environ.get("LAB_MODEL", build.MODEL) != build.MODEL:
