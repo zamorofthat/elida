@@ -108,8 +108,8 @@ func (k *kvRouter) loadCost(queue, usage float64) float64 {
 	return weights.Queue*queue/float64(k.cfg.SpillQueueDepth) + weights.Usage*usage
 }
 
-// Only break a session pin when a quieter eligible peer has capacity
-// and no greater weighted load. Never turn a warm turn into a recovery probe.
+// Reserve one slot for the incoming turn. Only break a warm pin if the
+// peer still has lower pressure and weighted load after that reservation.
 func (p *Proxy) burstPeer(warm string, options []*router.Backend) *router.Backend {
 	k := p.kv
 	now := time.Now()
@@ -125,11 +125,12 @@ func (p *Proxy) burstPeer(warm string, options []*router.Backend) *router.Backen
 			continue
 		}
 		q, used := k.pressure(b.Name, p.config.Backends[b.Name].MetricsURL)
-		if q >= limit || q > depth {
+		projected := q + 1
+		if projected >= limit || projected >= depth {
 			continue
 		}
-		cost := k.loadCost(q, used)
-		if cost < best || (cost == best && (peer == nil || b.Name < peer.Name)) {
+		cost := k.loadCost(projected, used)
+		if cost < best || (cost == best && peer != nil && b.Name < peer.Name) {
 			peer, best = b, cost
 		}
 	}

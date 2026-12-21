@@ -36,6 +36,17 @@ func TestKVResponsePacedBurst(t *testing.T) {
 		want  string
 	}{
 		{"headroom", func(*Proxy) {}, "b"},
+		{"equal depth", func(p *Proxy) { p.kv.active["b"] = 3 }, "a"},
+		{"one free slot", func(p *Proxy) { p.kv.active["b"] = 2 }, "a"},
+		{"near threshold", func(p *Proxy) {
+			p.kv.active["a"], p.kv.active["b"] = 15, 14
+		}, "a"},
+		{"usage consumes projected advantage", func(p *Proxy) {
+			b := p.config.Backends["b"]
+			b.MetricsURL = "http://localhost/metrics"
+			p.config.Backends["b"] = b
+			p.kv.load["b"] = kvLoad{expires: time.Now().Add(time.Minute), usage: .25}
+		}, "a"},
 		{"spaced", func(*Proxy) { time.Sleep(5 * time.Millisecond) }, "a"},
 		{"sticky only", func(p *Proxy) { p.kv.cfg.Levels = []string{"session"} }, "a"},
 		{"peer is busier", func(p *Proxy) { p.kv.active["b"] = 4 }, "a"},
@@ -78,8 +89,8 @@ func TestKVResponsePacedBurst(t *testing.T) {
 					seed.release()
 				}
 				time.Sleep(time.Second)
-				// Two older decodes on B leave room for a spill.
-				p.kv.active["b"] = 2
+				// One older decode leaves B quieter even after a spill.
+				p.kv.active["b"] = 1
 				for _, s := range sessions[:3] {
 					r := turn(s)
 					defer r.release()
@@ -114,8 +125,13 @@ func TestKVConcurrentBurstsAndRelease(t *testing.T) {
 		k := p.kv
 		options := p.router.Backends()
 		peers := []*router.Backend{options["a"], options["b"]}
-		// All start at identical timestamps. Releasing the oldest of four
-		// requests cannot erase any of the latest three reservations.
+		// Keep five live on A so B qualifies on load even with three
+		// active turns. Its own burst should be the only thing blocking it.
+		for range 2 {
+			defer k.trackExplicit("a")()
+		}
+		// All start together. Releasing an older request must preserve
+		// the latest three reservations.
 		oldest := k.trackExplicit("a")
 		for range 3 {
 			defer k.trackExplicit("a")()
