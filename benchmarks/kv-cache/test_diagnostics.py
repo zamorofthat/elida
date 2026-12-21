@@ -99,12 +99,14 @@ class DiagnosticsTests(unittest.TestCase):
                     for gpu in d.lab.REPLICAS}
 
         args = SimpleNamespace(smoke=False, tolerance_ms=5)
-        rows = [dict(session=0, turn=0, backend=None, ttft_ms=1, lag_ms=.2)]
+        rows = [dict(session=0, turn=0, backend=None, ttft_ms=1, prompt_tokens=1,
+                     cached_prompt_tokens=0, due_ns=0, ready_ns=-1, wake_ns=0, send_ns=1,
+                     first_text_ns=1000001, done_ns=1000002, lane=0)]
         batches = [dict(replica="gpu-a", context=1, generation=3)]
         with (TemporaryDirectory() as tmp, patch.object(d.lab, "gateway", proxy),
               patch.object(d.lab, "verify", return_value={}), patch.object(d.time, "sleep"),
               patch.object(d, "measure") as measure):
-            inputs = (args, {}, [[{}]], [[(0, 0, 0)]], "prefix", {}, Path(tmp) / "trace.json", False)
+            inputs = (args, {}, [[{}]], [[(0, 0, 0)]], "prefix", {(0, 0): None}, Path(tmp) / "trace.json", False)
             measure.return_value = rows, 1, counters(3), counters(4), [], batches
             summary, destinations = d.trial(*inputs)
             self.assertEqual(destinations, {(0, 0): "gpu-a"})
@@ -124,7 +126,7 @@ class DiagnosticsTests(unittest.TestCase):
             def slow(item):
                 if item[0] == 1:
                     time.sleep(.02)
-                ready.append(time.monotonic())
+                ready.append(time.monotonic_ns())
                 return work(item)
             return original(lanes, workers, slow)
 
@@ -132,3 +134,40 @@ class DiagnosticsTests(unittest.TestCase):
             starts, _ = d.replay_workers([[], []], 2, False, lambda item, origin: origin)
         self.assertEqual(starts[0], starts[1])
         self.assertGreaterEqual(starts[0], max(ready))
+
+    def test_deadline_boundary(self):
+        row = dict(due_ns=0, prior_done_ns=None, ready_ns=-1, wake_ns=0,
+                   send_ns=5000001, first_text_ns=8000000, done_ns=9000000)
+        for changes, cause in [({"send_ns": 5000000}, None), ({}, "dispatch"),
+                               ({"wake_ns": 5000001}, "wake"),
+                               ({"ready_ns": 5000001, "wake_ns": 5000001}, "prepare")]:
+            self.assertEqual(d.classify_send(dict(row, **changes), 5000000), cause)
+        for bad in [dict(send_ns=-1), dict(first_text_ns=10), dict(done_ns=None)]:
+            with self.assertRaises(ValueError):
+                d.classify_send(dict(row, **bad), 5000000)
+        self.assertEqual(d.classify_send({"lag_ms": 6}, 5000000), "unknown")
+
+    def test_lane_rollover(self):
+        plan = d.schedule([[1], [2]], 1, 200)
+        sends = [dict(send_ns=t, first_text_ns=t+1, done_ns=t+duration)
+                 for t, duration in [(6000000, 200000000), (207000000, 10)]]
+        with (patch.object(d.kv, "send_prepared", side_effect=sends),
+              patch.object(d.time, "monotonic_ns", side_effect=[1, 206000001, 206000002])):
+            rows = d.fixed_lane((0, plan[0], object(), -1), 0, lambda i, j: object())
+        summary = d.timing(rows, 5)
+        self.assertEqual(rows[1]["due_ns"], 200000000)
+        self.assertEqual(rows[1]["prior_lag_ns"], 6000000)
+        self.assertEqual(summary["causes"], {"dispatch": 1, "prior_response": 1})
+        offsets = [x[0] for x in d.schedule([[1]*3]*32, 32, 200)[1]]
+        self.assertEqual(offsets, [6.25, 200, 406.25])
+
+    def test_pair_exclusions(self):
+        a = dict(p50_ms=4, late=None)
+        self.assertEqual(d.pair_change(a, dict(a, p50_ms=5))["change_ms"], -1)
+        bad = d.pair_change(dict(a, late=0), dict(a, late=1))
+        self.assertIsNone(bad["change_ms"])
+        self.assertIn("late", bad["excluded"])
+
+    def test_setup_abort(self):
+        with self.assertRaises(Exception):
+            d.replay_workers([[], []], 2, False, lambda *_: None, setup=lambda _: 1 / 0)
