@@ -18,6 +18,7 @@ import (
 
 // Backend represents a configured backend with its routing rules
 type Backend struct {
+	kvGroup string
 	Name    string
 	URL     *url.URL
 	WSURL   *url.URL // Derived WebSocket URL: ws:// or wss://
@@ -75,6 +76,7 @@ func NewRouter(backends map[string]config.BackendConfig, routing config.RoutingC
 		wsURL := deriveWebSocketURL(backendURL)
 
 		backend := &Backend{
+			kvGroup: bcfg.KVGroup,
 			Name:    name,
 			URL:     backendURL,
 			WSURL:   wsURL,
@@ -295,7 +297,14 @@ func (r *Router) matchByModel(body []byte) *Backend {
 		return nil
 	}
 
+	// Session agreements bind to the logical destination before KV load
+	// balancing. Prefer the matching group default, then the lowest name,
+	// so map iteration cannot change that destination between turns.
+	var base *Backend
 	for _, backend := range r.backends {
+		if base != nil && backend.kvGroup != base.kvGroup {
+			continue
+		}
 		for _, pattern := range backend.Models {
 			matched, err := filepath.Match(pattern, model)
 			if err != nil {
@@ -308,12 +317,18 @@ func (r *Router) matchByModel(body []byte) *Backend {
 					"pattern", pattern,
 					"backend", backend.Name,
 				)
-				return backend
+				if backend.kvGroup == "" || backend.Default {
+					return backend
+				}
+				if base == nil || backend.Name < base.Name {
+					base = backend
+				}
+				break
 			}
 		}
 	}
 
-	return nil
+	return base
 }
 
 // matchByPath matches request path against backend types

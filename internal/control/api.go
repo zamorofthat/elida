@@ -1052,10 +1052,13 @@ type SessionInfo struct {
 	TokensIn       int64          `json:"tokens_in"`
 	TokensOut      int64          `json:"tokens_out"`
 	TokensCached   int64          `json:"tokens_cached"`
-	RiskScore      float64        `json:"risk_score,omitempty"`
-	CurrentAction  string         `json:"current_action,omitempty"`
-	FailedBackends []string       `json:"failed_backends,omitempty"`
-	PinnedBackend  string         `json:"pinned_backend,omitempty"`
+
+	CacheByBackend map[string]session.CacheStats `json:"cache_by_backend,omitempty"`
+
+	RiskScore      float64  `json:"risk_score,omitempty"`
+	CurrentAction  string   `json:"current_action,omitempty"`
+	FailedBackends []string `json:"failed_backends,omitempty"`
+	PinnedBackend  string   `json:"pinned_backend,omitempty"`
 
 	LastTermsFinding *session.TermsFinding `json:"last_terms_finding,omitempty"`
 
@@ -1117,6 +1120,7 @@ func (h *Handler) buildSessionInfo(snap *session.Session, sess *session.Session)
 		TokensIn:       snap.TokensIn,
 		TokensOut:      snap.TokensOut,
 		TokensCached:   snap.TokensCached,
+		CacheByBackend: snap.CacheByBackend,
 		FailedBackends: snap.FailedBackends,
 		PinnedBackend:  snap.PinnedBackend,
 

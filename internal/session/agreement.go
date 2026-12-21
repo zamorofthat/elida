@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"maps"
 	"slices"
 	"sync"
@@ -122,11 +123,17 @@ func (m *Manager) CheckTerms(s *Session, offer, permitted Terms, enforce bool) [
 		s.mu.Unlock()
 	}
 	if fresh && accepted {
-		if cur != s {
-			sd := sessionToData(cur)
-			sd.Agreement = a.clone()
-			if dp, ok := m.store.(dataPutter); ok {
-				dp.putData(sd)
+		if dp, ok := m.store.(dataPutter); ok && cur != s {
+			// A stale request must not overwrite accounting or a concurrent agreement.
+			err := dp.update(s.ID, func(latest *sessionData) *sessionData {
+				if latest == nil || !latest.StartTime.Equal(s.StartTime) || latest.Agreement != nil {
+					return nil
+				}
+				latest.Agreement = a.clone()
+				return latest
+			})
+			if err != nil {
+				slog.Error("agreement save failed", "session_id", s.ID, "error", err)
 			}
 		}
 		events = append(events, LiveEvent{Type: "terms_agreed", AgreementHash: a.Hash})

@@ -59,6 +59,9 @@ func autoBackendKey(name, typ string) (string, string) {
 
 // Config holds all configuration for ELIDA
 type Config struct {
+	Isolation IsolationConfig `yaml:"cache_isolation"`
+	KV        KVConfig        `yaml:"kv_routing"`
+
 	Listen          string                   `yaml:"listen"`
 	Backend         string                   `yaml:"backend"`  // Single backend (backward compat)
 	Backends        map[string]BackendConfig `yaml:"backends"` // Multi-backend configuration
@@ -541,6 +544,9 @@ type PolicyRule struct {
 
 // BackendConfig defines a single backend configuration
 type BackendConfig struct {
+	CacheSaltVerified bool   `yaml:"cache_salt_verified"`
+	KVGroup           string `yaml:"kv_group"`
+	MetricsURL        string `yaml:"metrics_url"`
 	// Optional capability declarations for session agreement observation.
 	SupportedTools []string `yaml:"supported_tools"`
 	NoStreaming    bool     `yaml:"no_streaming"`
@@ -1609,6 +1615,9 @@ func (c *Config) Validate() *ValidationResult {
 	var errors []ValidationError
 	var warnings []ValidationError
 
+	if err := c.ValidateKV(); err != nil {
+		errors = append(errors, ValidationError{Field: "kv_routing", Message: err.Error()})
+	}
 	switch c.Session.Agreement.EffectiveMode() {
 	case "disabled", "audit":
 	case "enforce":

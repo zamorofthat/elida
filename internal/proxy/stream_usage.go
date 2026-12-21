@@ -13,39 +13,61 @@ import (
 // Every count in a stream is a running total for that one reply, so the
 // largest value seen is the reply's usage.
 type streamUsage struct {
-	pending []byte
-	in, out int64
-	cached  int64
-	found   bool
+	pending  []byte
+	in, out  int64
+	cached   int64
+	found    bool
+	reported bool
 }
 
 // usageCounts is the usage object of every supported API. Anthropic reports
 // cached prompt tokens apart from input_tokens; OpenAI's prompt_tokens
 // already includes them.
 type usageCounts struct {
-	InputTokens         int64 `json:"input_tokens"`
-	OutputTokens        int64 `json:"output_tokens"`
-	CacheCreationTokens int64 `json:"cache_creation_input_tokens"`
-	CacheReadTokens     int64 `json:"cache_read_input_tokens"`
-	PromptTokens        int64 `json:"prompt_tokens"`
-	CompletionTokens    int64 `json:"completion_tokens"`
+	InputTokens         int64  `json:"input_tokens"`
+	OutputTokens        int64  `json:"output_tokens"`
+	CacheCreationTokens int64  `json:"cache_creation_input_tokens"`
+	CacheReadTokens     *int64 `json:"cache_read_input_tokens"`
+	PromptTokens        int64  `json:"prompt_tokens"`
+	CompletionTokens    int64  `json:"completion_tokens"`
 	// The OpenAI APIs report the cached part of the prompt in a details
 	// object: prompt_tokens_details (chat) or input_tokens_details (responses).
 	PromptDetails struct {
-		CachedTokens int64 `json:"cached_tokens"`
+		CachedTokens *int64 `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 	InputDetails struct {
-		CachedTokens int64 `json:"cached_tokens"`
+		CachedTokens *int64 `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
 }
 
-// cached is the part of prompt() served from the provider's prompt cache.
-func (u *usageCounts) cached() int64 {
-	return u.CacheReadTokens + u.PromptDetails.CachedTokens + u.InputDetails.CachedTokens
+// A missing or null field is unknown. Reject ambiguous and impossible
+// counts instead of turning them into measured misses or perfect hits.
+func (u *usageCounts) cached() (int64, bool) {
+	var value *int64
+	for _, v := range []*int64{u.CacheReadTokens, u.PromptDetails.CachedTokens, u.InputDetails.CachedTokens} {
+		if v == nil {
+			continue
+		}
+		if value != nil || *v < 0 || *v > u.prompt() {
+			return 0, false
+		}
+		value = v
+	}
+	if value == nil || u.prompt() <= 0 {
+		return 0, false
+	}
+	return *value, true
 }
 
 func (u *usageCounts) prompt() int64 {
-	return u.PromptTokens + u.InputTokens + u.CacheCreationTokens + u.CacheReadTokens
+	if u.PromptTokens > 0 {
+		return u.PromptTokens
+	}
+	in := u.InputTokens + u.CacheCreationTokens
+	if u.CacheReadTokens != nil && *u.CacheReadTokens > 0 {
+		in += *u.CacheReadTokens
+	}
+	return in
 }
 
 func (u *usageCounts) completion() int64 { return u.CompletionTokens + u.OutputTokens }
@@ -99,22 +121,26 @@ func (c *streamUsage) addLine(line []byte) {
 	if json.Unmarshal(line, &v) != nil {
 		return
 	}
-	c.see(v.PromptEvalCount, v.EvalCount, 0)
+	c.see(v.PromptEvalCount, v.EvalCount, 0, false)
 	for _, u := range []*usageCounts{v.Usage, v.Message.Usage, v.Response.Usage} {
 		if u != nil {
-			c.see(u.prompt(), u.completion(), u.cached())
+			cached, reported := u.cached()
+			c.see(u.prompt(), u.completion(), cached, reported)
 		}
 	}
 }
 
-func (c *streamUsage) see(in, out, cached int64) {
+func (c *streamUsage) see(in, out, cached int64, reported bool) {
 	if in <= 0 && out <= 0 {
 		return
 	}
 	c.found = true
 	c.in = max(c.in, in)
 	c.out = max(c.out, out)
-	c.cached = max(c.cached, cached)
+	if reported {
+		c.cached = max(c.cached, cached)
+		c.reported = true
+	}
 }
 
 // Usage returns the reply's token usage, or nil when the stream reported
@@ -127,7 +153,7 @@ func (c *streamUsage) Usage() *TokenUsage {
 	if !c.found {
 		return nil
 	}
-	return &TokenUsage{PromptTokens: c.in, CompletionTokens: c.out, TotalTokens: c.in + c.out, CachedTokens: min(c.cached, c.in)}
+	return &TokenUsage{PromptTokens: c.in, CompletionTokens: c.out, TotalTokens: c.in + c.out, CachedTokens: c.cached, CacheReported: c.reported}
 }
 
 // streamedTokenUsage reads the usage out of a stream held in full.

@@ -51,9 +51,12 @@ type sessionData struct {
 	TextFrames   int64 `json:"text_frames,omitempty"`
 	BinaryFrames int64 `json:"binary_frames,omitempty"`
 
-	TokensIn        int64          `json:"tokens_in,omitempty"`
-	TokensOut       int64          `json:"tokens_out,omitempty"`
-	TokensCached    int64          `json:"tokens_cached,omitempty"`
+	TokensIn     int64 `json:"tokens_in,omitempty"`
+	TokensOut    int64 `json:"tokens_out,omitempty"`
+	TokensCached int64 `json:"tokens_cached,omitempty"`
+
+	CacheByBackend map[string]CacheStats `json:"cache_by_backend,omitempty"`
+
 	ToolCalls       int            `json:"tool_calls,omitempty"`
 	ToolCallCounts  map[string]int `json:"tool_call_counts,omitempty"`
 	ToolCallHistory []toolCallWire `json:"tool_call_history,omitempty"`
@@ -123,6 +126,7 @@ func sessionToData(sess *Session) *sessionData {
 		TokensIn:          sess.TokensIn,
 		TokensOut:         sess.TokensOut,
 		TokensCached:      sess.TokensCached,
+		CacheByBackend:    maps.Clone(sess.CacheByBackend),
 		ToolCalls:         sess.ToolCalls,
 		ToolCallCounts:    maps.Clone(sess.ToolCallCounts),
 		FailedBackends:    slices.Clone(sess.FailedBackends),
@@ -162,6 +166,7 @@ func sessionToData(sess *Session) *sessionData {
 // first (keep the head), the tool history is oldest first (keep the tail).
 func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 	sess := &Session{
+		saved:             accountingBaseline(sd),
 		ID:                sd.ID,
 		State:             sd.State,
 		StartTime:         sd.StartTime,
@@ -185,6 +190,7 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 		TokensIn:          sd.TokensIn,
 		TokensOut:         sd.TokensOut,
 		TokensCached:      sd.TokensCached,
+		CacheByBackend:    maps.Clone(sd.CacheByBackend),
 		ToolCalls:         sd.ToolCalls,
 		ToolCallCounts:    sd.ToolCallCounts,
 		FailedBackends:    sd.FailedBackends,

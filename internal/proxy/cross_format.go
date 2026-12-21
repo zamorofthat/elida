@@ -87,6 +87,8 @@ type crossFormatKey struct{}
 // crossFormat travels with a translated request, on its context, so its
 // reply can be translated back the same way.
 type crossFormat struct {
+	nativeUsage  *TokenUsage
+	nativeStream *streamUsage
 	clientFormat string
 	model        string // the model the client asked for
 	includeUsage bool
@@ -273,6 +275,7 @@ func translateReply(resp *http.Response) (ok bool) {
 		header.Set("Cache-Control", "no-cache")
 		resp.Header, resp.ContentLength = header, -1
 		stream := &translatedStream{src: resp.Body, conv: conv, sess: cf.sess}
+		cf.nativeStream = &stream.usage
 		resp.Body = stream
 		// Whether this is a reply at all shows in its first event. A
 		// backend that sends its headers and then nothing would hold the
@@ -315,6 +318,7 @@ func translateReply(resp *http.Response) (ok bool) {
 			setClientError(resp, toAnthropic, header)
 			return false
 		}
+		cf.nativeUsage = ExtractTokenUsage(raw)
 		cf.sess.AddTranslationDropped(dropped)
 	}
 	header.Set("Content-Type", "application/json")
@@ -348,6 +352,7 @@ type streamConverter interface {
 // translatedStream reads a backend's stream and yields it in the client's
 // format.
 type translatedStream struct {
+	usage streamUsage
 	src   io.ReadCloser
 	conv  streamConverter
 	sess  *session.Session
@@ -389,6 +394,7 @@ func (t *translatedStream) fill() {
 	for len(t.ready) == 0 && !t.ended {
 		n, err := t.src.Read(t.chunk)
 		if n > 0 {
+			t.usage.Write(t.chunk[:n])
 			t.ready = t.conv.Convert(t.chunk[:n])
 		}
 		if err != nil {

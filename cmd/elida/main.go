@@ -458,6 +458,8 @@ func (a *app) initSessionEndCallback() {
 			Backend:      snap.Backend,
 			ClientAddr:   snap.ClientAddr,
 			Metadata:     snap.Metadata,
+
+			CacheByBackend: snap.CacheByBackend,
 			// Shadow decisions carry no content, so redaction does not
 			// apply to them.
 			SemanticShadow: storage.SemanticShadowFromSession(snap.SemanticShadow),
@@ -883,6 +885,8 @@ func telemetryRecordFrom(record *storage.SessionRecord, snap *session.Session, e
 		CaptureCount: len(record.CapturedContent),
 		TokensIn:     snap.TokensIn,
 		TokensOut:    snap.TokensOut,
+
+		CacheByBackend: snap.CacheByBackend,
 	}
 	if integrity != nil {
 		telemRecord.SDRRootHash = integrity.RootHash
@@ -1577,6 +1581,9 @@ func (a *app) startServers() chan error {
 }
 
 func (a *app) shutdown(cancel context.CancelFunc) {
+	if a.proxyHandler != nil {
+		a.proxyHandler.StopKV()
+	}
 	slog.Info("shutting down gracefully", "timeout", a.cfg.ShutdownTimeout)
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), a.cfg.ShutdownTimeout)

@@ -125,17 +125,20 @@ type TTSRequest struct {
 }
 
 type SessionRecord struct {
-	ID              string            `json:"id"`
-	State           string            `json:"state"`
-	StartTime       time.Time         `json:"start_time"`
-	EndTime         time.Time         `json:"end_time"`
-	DurationMs      int64             `json:"duration_ms"`
-	RequestCount    int               `json:"request_count"`
-	BytesIn         int64             `json:"bytes_in"`
-	BytesOut        int64             `json:"bytes_out"`
-	TokensIn        int64             `json:"tokens_in"`
-	TokensOut       int64             `json:"tokens_out"`
-	TokensCached    int64             `json:"tokens_cached"`
+	ID           string    `json:"id"`
+	State        string    `json:"state"`
+	StartTime    time.Time `json:"start_time"`
+	EndTime      time.Time `json:"end_time"`
+	DurationMs   int64     `json:"duration_ms"`
+	RequestCount int       `json:"request_count"`
+	BytesIn      int64     `json:"bytes_in"`
+	BytesOut     int64     `json:"bytes_out"`
+	TokensIn     int64     `json:"tokens_in"`
+	TokensOut    int64     `json:"tokens_out"`
+	TokensCached int64     `json:"tokens_cached"`
+
+	CacheByBackend map[string]session.CacheStats `json:"cache_by_backend,omitempty"`
+
 	Backend         string            `json:"backend"`
 	ClientAddr      string            `json:"client_addr"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
@@ -484,6 +487,7 @@ func (s *SQLiteStore) migrate() error {
 		tokens_in INTEGER NOT NULL DEFAULT 0,
 		tokens_out INTEGER NOT NULL DEFAULT 0,
 		tokens_cached INTEGER NOT NULL DEFAULT 0,
+		cache_by_backend TEXT,
 		backend TEXT NOT NULL,
 		client_addr TEXT NOT NULL,
 		metadata TEXT,
@@ -666,6 +670,9 @@ func (s *SQLiteStore) migrate() error {
 	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN tokens_in INTEGER NOT NULL DEFAULT 0")
 	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN tokens_out INTEGER NOT NULL DEFAULT 0")
 	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN tokens_cached INTEGER NOT NULL DEFAULT 0")
+	if _, err := s.db.Exec("ALTER TABLE sessions ADD COLUMN cache_by_backend TEXT"); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		return fmt.Errorf("adding cache coverage: %w", err)
+	}
 
 	return nil
 }
@@ -708,6 +715,10 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 		priorJSON = []byte("{}")
 	}
 
+	cacheJSON, err := json.Marshal(record.CacheByBackend)
+	if err != nil {
+		return fmt.Errorf("encoding cache coverage: %w", err)
+	}
 	metadata, err := json.Marshal(record.Metadata)
 	if err != nil {
 		metadata = []byte("{}")
@@ -762,8 +773,8 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 
 	_, err = tx.Exec(`
 		INSERT OR REPLACE INTO sessions
-		(id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, prior_history, tokens_in, tokens_out, tokens_cached, failover)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, prior_history, tokens_in, tokens_out, tokens_cached, cache_by_backend, failover)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		record.ID,
 		record.State,
 		record.StartTime,
@@ -788,6 +799,7 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 		record.TokensIn,
 		record.TokensOut,
 		record.TokensCached,
+		string(cacheJSON),
 		failover,
 	)
 	if err != nil {
@@ -814,11 +826,11 @@ func (s *SQLiteStore) GetSession(id string) (*SessionRecord, error) {
 // GetSessionCtx retrieves a session by ID using the provided context.
 func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, tokens_in, tokens_out, tokens_cached, failover
+		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, tokens_in, tokens_out, tokens_cached, cache_by_backend, failover
 		FROM sessions WHERE id = ?`, id)
 
 	var record SessionRecord
-	var metadataStr, capturedStr, violationsStr sql.NullString
+	var metadataStr, capturedStr, violationsStr, cacheStr sql.NullString
 	var fingerprintDistance sql.NullFloat64
 	var fingerprintBucket, fingerprintClass sql.NullString
 	var semanticShadowStr, semanticDecisionsStr, correlationShadowStr, panelOpinionsStr, failoverStr sql.NullString
@@ -846,6 +858,7 @@ func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRec
 		&record.TokensIn,
 		&record.TokensOut,
 		&record.TokensCached,
+		&cacheStr,
 		&failoverStr,
 	)
 	if err == sql.ErrNoRows {
@@ -864,6 +877,7 @@ func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRec
 		record.FingerprintClass = fingerprintClass.String
 	}
 
+	unmarshalJSON(cacheStr, &record.CacheByBackend, "cache_by_backend", record.ID)
 	unmarshalJSON(metadataStr, &record.Metadata, "metadata", record.ID)
 	unmarshalJSON(capturedStr, &record.CapturedContent, "captured_content", record.ID)
 	unmarshalJSON(violationsStr, &record.Violations, "violations", record.ID)
@@ -946,7 +960,7 @@ func (s *SQLiteStore) CountSessions(opts ListSessionsOptions) (int, error) {
 // ListSessions retrieves sessions with filtering and pagination
 func (s *SQLiteStore) ListSessions(opts ListSessionsOptions) ([]SessionRecord, error) {
 	query := `
-		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, tokens_in, tokens_out, tokens_cached
+		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, tokens_in, tokens_out, tokens_cached, cache_by_backend
 		FROM sessions WHERE 1=1`
 
 	args := []interface{}{}
@@ -991,7 +1005,7 @@ func (s *SQLiteStore) ListSessions(opts ListSessionsOptions) ([]SessionRecord, e
 	var records []SessionRecord
 	for rows.Next() {
 		var record SessionRecord
-		var metadataStr, capturedStr, violationsStr sql.NullString
+		var metadataStr, capturedStr, violationsStr, cacheStr sql.NullString
 		var fingerprintDistance sql.NullFloat64
 		var fingerprintBucket, fingerprintClass sql.NullString
 		err := rows.Scan(
@@ -1014,11 +1028,13 @@ func (s *SQLiteStore) ListSessions(opts ListSessionsOptions) ([]SessionRecord, e
 			&record.TokensIn,
 			&record.TokensOut,
 			&record.TokensCached,
+			&cacheStr,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan session: %w", err)
 		}
 
+		unmarshalJSON(cacheStr, &record.CacheByBackend, "cache_by_backend", record.ID)
 		unmarshalJSON(metadataStr, &record.Metadata, "metadata", record.ID)
 		unmarshalJSON(capturedStr, &record.CapturedContent, "captured_content", record.ID)
 		unmarshalJSON(violationsStr, &record.Violations, "violations", record.ID)

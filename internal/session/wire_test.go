@@ -60,6 +60,7 @@ func fullWireSession() *Session {
 		TokensIn:          31,
 		TokensOut:         32,
 		TokensCached:      16,
+		CacheByBackend:    map[string]CacheStats{"b1": {Responses: 2, ReportedResponses: 1, ReportedPromptTokens: 20, CachedPromptTokens: new(int64(16))}},
 		ToolCalls:         2,
 		ToolCallCounts:    map[string]int{"bash": 2},
 		Messages:          []Message{{Role: "user", Content: "hi", Timestamp: wireTime(4)}},

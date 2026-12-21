@@ -12,9 +12,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/google/uuid"
 
@@ -54,6 +58,9 @@ type WebSocketHandler interface {
 
 // Proxy handles proxying requests to the backend
 type Proxy struct {
+	cacheSecret []byte
+	kv          *kvRouter
+
 	config                  *config.Config
 	store                   session.Store
 	manager                 *session.Manager
@@ -131,6 +138,18 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 		manager: manager,
 	}
 
+	if err := cfg.ValidateKV(); err != nil {
+		return nil, err
+	}
+	if cfg.Isolation.Enabled {
+		p.cacheSecret = []byte(os.Getenv(strings.TrimPrefix(cfg.Isolation.SaltSecretRef, "env:")))
+		if len(p.cacheSecret) < 32 {
+			return nil, fmt.Errorf("cache secret unavailable")
+		}
+	}
+	if cfg.KV.Enabled {
+		p.kv = newKV(cfg.KV)
+	}
 	nets, err := parseTrustedNetworks(cfg.Proxy.Auth.TrustedNetworks)
 	if err != nil {
 		return nil, fmt.Errorf("parsing proxy.auth.trusted_networks: %w", err)
@@ -189,6 +208,11 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 		)
 	}
 
+	if p.kv != nil && slices.Contains(cfg.KV.Levels, "events") {
+		if err := p.kv.startEvents(); err != nil {
+			return nil, err
+		}
+	}
 	return p, nil
 }
 
@@ -316,7 +340,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// shared key and a trusted network carry no client name.
 	authClient := ""
 	if p.config.Proxy.Auth.Enabled && !isHealthEndpoint(r.URL.Path) {
-		if p.isTrustedClient(r) {
+		if p.isTrustedClient(r) && !(p.config.Isolation.Enabled && (p.config.Isolation.Mode != "shared" || p.config.Isolation.SessionRisk > 0)) {
 			slog.Debug("proxy auth bypassed for trusted network client", "remote_addr", r.RemoteAddr)
 		} else {
 			client, ok := p.authenticateClient(r)
@@ -332,6 +356,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if p.config.Isolation.Enabled {
+		i := p.config.Isolation
+		if (i.Mode != "shared" || i.SessionRisk > 0) && authClient == "" {
+			http.Error(w, "Named client required", http.StatusForbidden)
+			return
+		}
+		if r.Method == "GET" && r.URL.Path == "/v1/models" {
+			writeModelList(w, p.router.AggregatedModels())
+			return
+		}
+		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" || r.URL.RawQuery != "" || r.URL.RawPath != "" || r.Header.Get("Content-Encoding") != "" || r.Header.Get("Upgrade") != "" {
+			http.Error(w, "Unsupported isolated endpoint", http.StatusForbidden)
+			return
+		}
+	}
 	// Check for WebSocket upgrade BEFORE reading body
 	// Body cannot be read during WebSocket handshake. After the auth check
 	// above: an upgrade is a request like any other, and proxy.auth guards it.
@@ -366,6 +405,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = io.NopCloser(bytes.NewReader(requestBody))
 	}
 
+	if p.config.Isolation.Enabled {
+		var cleanErr error
+		if len(requestBody) >= maxRequestBodySize {
+			http.Error(w, "Request too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		requestBody, cleanErr = cacheBody(requestBody, "")
+		if cleanErr != nil {
+			http.Error(w, "Invalid JSON", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(requestBody))
+	}
 	backend, err := p.router.Select(r, requestBody)
 	if err != nil {
 		slog.Error("failed to select backend", "error", err)
@@ -389,6 +441,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// field / configured path; backend-independent so failover doesn't split
 	// a conversation) -> per-(client,backend) IP-hash fallback.
 	sessionID := p.resolveSessionID(r, requestBody)
+	identityBackend := backend.Name
+	if group := p.config.Backends[backend.Name].KVGroup; p.kv != nil && group != "" && r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
+		// Replica selection can change between turns. Implicit identities must
+		// be stable even before the policy and load checks select a replica.
+		identityBackend = "kv-group:" + group
+	}
+	if p.config.Isolation.Enabled && sessionID == "" && (p.config.Isolation.Mode == "session" || p.config.Isolation.SessionRisk > 0) {
+		http.Error(w, "Session identity required", http.StatusForbidden)
+		return
+	}
 	termsMode := p.agreementMode()
 	if termsMode == "enforce" && (isChatRequest(r, formatAnthropic) || isChatRequest(r, "openai")) {
 		if !isChatRequest(r, apiFormat(backend.Type)) {
@@ -406,7 +468,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// per-address fallback.
 	if authClient != "" {
 		if sessionID == "" && p.config.Session.GenerateIfMissing {
-			sessionID = "default-" + backend.Name
+			sessionID = "default-" + identityBackend
 		}
 		if sessionID != "" {
 			sessionID = authClient + ":" + sessionID
@@ -418,7 +480,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sess = p.manager.GetOrCreate(sessionID, backend.URL.String(), r.RemoteAddr)
 	} else if p.config.Session.GenerateIfMissing {
 		// No derivable identity - use client IP + backend based session tracking
-		sess = p.manager.GetOrCreateByClient(session.RealClientAddr(r), backend.Name, backend.URL.String())
+		sess = p.manager.GetOrCreateByClient(session.RealClientAddr(r), identityBackend, backend.URL.String())
 	}
 
 	if sess == nil {
@@ -668,6 +730,48 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	domainKey := authClient
+	var domain cacheDomain
+	if p.config.Isolation.Enabled {
+		if p.config.Isolation.SessionRisk > 0 && p.policy == nil {
+			http.Error(w, "Cache policy unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var domainErr error
+		domain, domainErr = p.domain(authClient, sess)
+		if domainErr != nil {
+			http.Error(w, "Cache policy unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		domainKey = domain.fingerprint
+		ctx = context.WithValue(ctx, cacheDomainKey{}, domain)
+	}
+	isStreaming := p.isStreamingRequest(r, requestBody)
+	if termsMode != "disabled" && isChatRequest(r, clientFormat) {
+		guard, ok := p.admitTerms(w, r, sess, routedBackend, requestBody, authClient, termsMode, isStreaming)
+		if !ok {
+			return
+		}
+		if guard != nil {
+			ctx = context.WithValue(ctx, termsKey{}, guard)
+		}
+	}
+	var route *kvRoute
+	if p.kv != nil && backend == routedBackend {
+		route = p.chooseKV(r.WithContext(ctx), sess, backend, requestBody, domainKey)
+		if route != nil {
+			if route.backend == nil {
+				http.Error(w, "No eligible replica", http.StatusServiceUnavailable)
+				return
+			}
+			if route.backend != backend {
+				sess.MoveRequest(backend.Name, route.backend.Name)
+			}
+			backend = route.backend
+			defer route.release()
+		}
+	}
+
 	// Record the calls the request carries, parsed once above. Tools the
 	// request only offers the model are not calls; calls re-sent in the
 	// conversation are counted once by ID in RecordToolCallOnce.
@@ -689,20 +793,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.recordUserTurn(sess, requestBody, backend.Name)
 	}
 
-	// Determine if this is a streaming request
-	isStreaming := p.isStreamingRequest(r, requestBody)
-
 	ctx, span := p.telemetry.StartRequestSpan(ctx, sess.ID, r.Method, r.URL.Path, isStreaming)
 	defer span.End()
+	if domain.mode != "" {
+		span.SetAttributes(attribute.String("elida.isolation_mode", domain.mode), attribute.String("elida.isolation_domain", domain.fingerprint))
+	}
 
-	if termsMode != "disabled" && isChatRequest(r, clientFormat) {
-		guard, ok := p.admitTerms(w, r, sess, routedBackend, requestBody, authClient, termsMode, isStreaming)
-		if !ok {
-			return
+	var obs *kvObservation
+	if route != nil || domain.mode != "" || (p.kv != nil && p.config.Backends[backend.Name].KVGroup != "" && r.URL.Path == "/v1/chat/completions") {
+		obs = &kvObservation{start: startTime, turn: session.CacheRoute{Mode: domain.mode, Domain: domain.fingerprint}}
+		if backend != routedBackend && route == nil {
+			obs.turn.Reason = "failover"
 		}
-		if guard != nil {
-			ctx = context.WithValue(ctx, termsKey{}, guard)
-		}
+		ctx = context.WithValue(ctx, kvObservationKey{}, obs)
 	}
 	// Create the backend request with context
 	var backendReq *http.Request
@@ -755,10 +858,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Snapshot token counts before request for per-request delta
 	tokInBefore, tokOutBefore := sess.GetTokens()
 
+	if route != nil {
+		routedBackend = backend
+	}
 	target := requestTarget{backend: backend, routed: routedBackend, model: extractModelFromBody(requestBody)}
 	statusCode, bytesOut := p.handleBackend(w, backendReq, r, sess, &target, isStreaming)
 	backend = target.backend
 
+	if route != nil {
+		route.finish(backend, statusCode)
+	}
+	if obs != nil {
+		if backend != routedBackend {
+			obs.turn.Reason = "failover"
+		}
+		obs.record(sess, span, route, backend.Name, statusCode)
+	}
 	p.telemetry.EndRequestSpan(span, statusCode, int64(len(requestBody)), bytesOut, nil)
 
 	// Record per-request GenAI metrics (token usage + operation duration)
@@ -774,7 +889,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		p.telemetry.RecordTokenUsage(ctx, tokInAfter-tokInBefore, tokOutAfter-tokOutBefore, reqModel, backend.Name)
+		in, out := tokInAfter-tokInBefore, tokOutAfter-tokOutBefore
+		if obs != nil {
+			in, out = obs.turn.PromptTokens, obs.output
+		}
+		p.telemetry.RecordTokenUsage(ctx, in, out, reqModel, backend.Name)
 		p.telemetry.RecordOperationDurationWithError(ctx, durationSec, reqModel, backend.Name, errorType)
 	}
 
@@ -1019,7 +1138,7 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	if streaming && p.failover != nil && p.failover.IsEnabled() {
 		req = withFirstByteLimit(req, p.failover.FirstByteTimeout())
 	}
-	resp, err := roundTripWithin(backend.Transport, req)
+	resp, err := p.sendAttempt(backend, req)
 
 	// Nothing has reached the client yet, so a failed backend can still be
 	// swapped for a fallback before policy evaluation.
@@ -1063,7 +1182,17 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// Only confirm an explicitly requested, isolated replica. Never trust
+	// an upstream header or attest to the primary after a fallback.
+	const confirmation = "X-Elida-Serving-Backend"
+	resp.Header.Del(confirmation)
+	if p.config.Isolation.Enabled && clientReq.Header.Get("X-Backend") == backend.Name {
+		resp.Header.Set(confirmation, backend.Name)
+	}
 	if streaming {
+		if obs, _ := req.Context().Value(kvObservationKey{}).(*kvObservation); obs != nil && resp.StatusCode == 200 {
+			resp.Body = &timedStream{resp.Body, obs}
+		}
 		return p.writeStream(w, resp, sess, backend)
 	}
 	return p.writeStandard(w, resp, sess, backend)
@@ -1110,7 +1239,7 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 
 	sess.AddBytes(0, int64(len(responseBody)))
 
-	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp)
+	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp, backend.Name)
 
 	// Extract tool calls from response (when model decides to call tools)
 	if toolCalls := ExtractToolCallsFromResponse(responseBody); len(toolCalls) > 0 {
@@ -1236,7 +1365,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	if tokenUsage == nil {
 		tokenUsage = ExtractTokenUsage(buffer.Bytes())
 	}
-	addTokenUsage(sess, tokenUsage, resp)
+	addTokenUsage(sess, tokenUsage, resp, backend.Name)
 
 	// Scan accumulated response against policy rules
 	if p.policy != nil && len(responseBody) > 0 {
@@ -1349,7 +1478,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// Count the reply's tokens however the stream ends: a reply cut short by
 	// a block, a kill or the client leaving was still paid for.
 	var usage streamUsage
-	defer func() { addTokenUsage(sess, usage.Usage(), resp) }()
+	defer func() { addTokenUsage(sess, usage.Usage(), resp, backend.Name) }()
 	buf := make([]byte, streamReadBufSize)
 
 	for {
@@ -1512,7 +1641,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Count the reply's tokens however the stream ends: a reply cut short by
 	// a block, a kill or the client leaving was still paid for.
 	var usage streamUsage
-	defer func() { addTokenUsage(sess, usage.Usage(), resp) }()
+	defer func() { addTokenUsage(sess, usage.Usage(), resp, backend.Name) }()
 	var totalBytes int64
 
 	// Read and forward chunks
@@ -2190,7 +2319,7 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 	sess.RecordBackend(fallbackInfo.Name)
 
 	// Execute request on new backend
-	resp, err = roundTripWithin(fallbackBackend.Transport, newReq)
+	resp, err = p.sendAttempt(fallbackBackend, newReq)
 	if err != nil {
 		// Failover also failed - check if we should try another
 		failureType := p.detectFailure(resp, err)
@@ -2245,7 +2374,7 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 // of the backend's own, and a request that can be translated.
 func (p *Proxy) canFailOverTo(sess *session.Session, name, clientFormat, originalModel string, bodyBytes int64, chat bool) bool {
 	backend, ok := p.router.GetBackend(name)
-	if !ok {
+	if !ok || (p.kv != nil && p.kv.unavailable(name)) {
 		return false
 	}
 	if format := apiFormat(backend.Type); format != clientFormat {
@@ -2442,6 +2571,8 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		TokensCached: snap.TokensCached,
 		Backend:      backendName,
 		ClientAddr:   snap.ClientAddr,
+
+		CacheByBackend: snap.CacheByBackend,
 		// Shadow decisions carry no content, so they need no redaction.
 		SemanticShadow: storage.SemanticShadowFromSession(snap.SemanticShadow),
 		// Shadow correlation matches carry no content either. This is a

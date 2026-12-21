@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"elida/internal/session"
+
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
@@ -1062,6 +1064,8 @@ type SessionRecord struct {
 	TokensIn  int64
 	TokensOut int64
 
+	CacheByBackend map[string]session.CacheStats
+
 	// SDR integrity metadata
 	SDRRootHash                string
 	SDRAlgorithm               string
@@ -1239,6 +1243,19 @@ func (p *Provider) ExportSessionRecord(ctx context.Context, record SessionRecord
 			attrs = append(attrs, correlationAttributes("correlation.", *v.Correlation)...)
 		}
 		span.AddEvent("policy.violation", trace.WithAttributes(attrs...))
+	}
+
+	// Preserve the serving backend even when the session failed over.
+	for backend, c := range record.CacheByBackend {
+		attrs := []attribute.KeyValue{
+			attribute.String(AttrBackend, backend),
+			attribute.Int64("cache.responses", c.Responses),
+			attribute.Int64("cache.reported_responses", c.ReportedResponses),
+		}
+		if c.CachedPromptTokens != nil {
+			attrs = append(attrs, attribute.Int64("cache.reported_prompt_tokens", c.ReportedPromptTokens), attribute.Int64("cache.cached_prompt_tokens", *c.CachedPromptTokens))
+		}
+		span.AddEvent("cache.usage", trace.WithAttributes(attrs...))
 	}
 
 	// Add captured request/response events
