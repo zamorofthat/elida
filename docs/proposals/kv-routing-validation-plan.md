@@ -56,6 +56,25 @@ python3 -B -m unittest discover -s benchmarks/kv-cache
 - [ ] Compare each profile to its paired round-robin trial and the sticky reference. Inspect `backends`, `by_reason`, client and server TTFT, and per-replica waiting requests and KV usage in Prometheus. Save the metrics before Compose cleanup. At 32 workers check whether active requests reflect queued work or ongoing decoding before changing queue weights.
 - [ ] If overload still fails, add a decision-time trace in `internal/proxy/kv_metrics.go` and `kv.go` for sample age, waiting count, in-flight count and selected replica. Cover missing and expired samples in `kv_balance_test.go`. Never record prompts, salts or fingerprints. Reproduce before tuning.
 
+### Follow-up on synchronized session turns
+
+On `142ec39`, the 32-worker prefix trace sent all 608 follow-up turns to
+their session pins. Replaying its synthetic prompts and fixed destinations
+on two H100s at 120 requests/s isolated arrival spacing. With eight AIPerf
+workers and no missed deadlines, median first token was 52.85 vs 26.59 ms
+and 49.32 vs 26.70 ms for clustered vs evenly spaced arrivals. All four
+trials reported 88,310 uncached tokens each. The one-worker pairs missed
+first-turn deadlines and were excluded. These results motivate the burst
+rule. They predate the routing change.
+
+- [ ] Run the original response-paced profiles on the same hardware and
+  model with `./benchmarks/kv-cache/run.sh --gpu --diagnose --sessions 32 --turns 20 --workers 32 --repeats 3`.
+  Compare `closed-prefix` with `closed-baseline` and the previous candidate.
+  Compute gaps between successive `start_us + dispatch_us` values within
+  each replica. Check spill counts, uncached tokens, p50, p95 and throughput.
+  Forced destinations bypass the new rule. Keep the full qualification
+  gates below even if the diagnostic improves.
+
 ## 3. Qualify or hold
 
 - [ ] If the diagnostic supports proceeding, run `./benchmarks/kv-cache/run.sh --gpu --validate` on the same build. Require 60 completed trials with three shuffled repeats at 1, 4, 16 and 32 workers. Compare the same candidate across all 12 pairs.

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"elida/internal/config"
+	"elida/internal/router"
 )
 
 type kvLoad struct {
@@ -67,14 +68,83 @@ func (k *kvRouter) pressure(name, endpoint string) (float64, float64) {
 	return max(local, m.queue), m.usage
 }
 
+// Keep only the three newest starts per replica. Clearing the exact
+// reservation on release also handles simultaneous starts and late finishes.
+// All reads and updates run under the same lock as candidate selection.
+type kvStarts [3]*time.Time
+
+func (k *kvRouter) admit(name string, started *time.Time) {
+	k.active[name]++
+	*started = time.Now()
+	recent := k.recent[name]
+	copy(recent[:], recent[1:])
+	recent[len(recent)-1] = started
+	k.recent[name] = recent
+}
+
+func (k *kvRouter) done(name string, started *time.Time) {
+	k.active[name]--
+	recent := k.recent[name]
+	for i, t := range recent {
+		if t == started {
+			recent[i] = nil
+			k.recent[name] = recent
+			return
+		}
+	}
+}
+
+func (starts kvStarts) burst(now time.Time) bool {
+	for _, t := range starts {
+		if t == nil || now.Sub(*t) >= 5*time.Millisecond {
+			return false
+		}
+	}
+	return true
+}
+
+func (k *kvRouter) loadCost(queue, usage float64) float64 {
+	weights := k.cfg.Weights
+	return weights.Queue*queue/float64(k.cfg.SpillQueueDepth) + weights.Usage*usage
+}
+
+// Only break a session pin when a quieter eligible peer has capacity
+// and no greater weighted load. Never turn a warm turn into a recovery probe.
+func (p *Proxy) burstPeer(warm string, options []*router.Backend) *router.Backend {
+	k := p.kv
+	now := time.Now()
+	if !k.recent[warm].burst(now) {
+		return nil
+	}
+	limit := float64(k.cfg.SpillQueueDepth)
+	depth, usage := k.pressure(warm, p.config.Backends[warm].MetricsURL)
+	best := k.loadCost(depth, usage)
+	var peer *router.Backend
+	for _, b := range options {
+		if _, recovering := k.retryAfter[b.Name]; recovering || k.probing[b.Name] || b.Name == warm || k.recent[b.Name].burst(now) {
+			continue
+		}
+		q, used := k.pressure(b.Name, p.config.Backends[b.Name].MetricsURL)
+		if q >= limit || q > depth {
+			continue
+		}
+		cost := k.loadCost(q, used)
+		if cost < best || (cost == best && (peer == nil || b.Name < peer.Name)) {
+			peer, best = b, cost
+		}
+	}
+	return peer
+}
+
 // Explicit destinations bypass scoring but still consume replica capacity.
 func (k *kvRouter) trackExplicit(name string) func() {
+	var started time.Time
 	k.Lock()
-	k.active[name]++
+	k.admit(name, &started)
 	k.Unlock()
 	return func() {
 		k.Lock()
-		k.active[name]--
+		k.done(name, &started)
 		k.Unlock()
 	}
 }
