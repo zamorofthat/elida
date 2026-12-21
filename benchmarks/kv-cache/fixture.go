@@ -57,6 +57,10 @@ func main() {
 			busy.Add(1)
 			defer busy.Add(-1)
 			time.Sleep(250 * time.Millisecond)
+		} else if *stress && busy.Load() > 8 {
+			// The foreground can wait longer than three 100 ms samples.
+			// Instant replies hid stale metrics in the first GPU validation.
+			time.Sleep(400 * time.Millisecond)
 		}
 		mu.Lock()
 		removed := false

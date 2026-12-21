@@ -8,51 +8,79 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"elida/internal/config"
 )
 
 type kvLoad struct {
-	next, expires time.Time
-	queue, usage  float64
-	pending       bool
+	expires      time.Time
+	queue, usage float64
 }
 
 var kvHTTP = &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-// pressure runs under the router lock. Scrapes run outside the request path.
+// Keep sampling even when a queued turn lasts longer than the sample TTL.
+// Each configured replica has at most one scrape in flight, independent of
+// traffic and other replicas. Never hold the routing lock across HTTP.
+func (k *kvRouter) startMetrics(backends map[string]config.BackendConfig) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var workers sync.WaitGroup
+	k.stopMetrics = func() {
+		cancel()
+		workers.Wait()
+	}
+	for name, b := range backends {
+		if b.KVGroup == "" || b.MetricsURL == "" {
+			continue
+		}
+		workers.Go(func() {
+			ticker := time.NewTicker(k.cfg.MetricsInterval)
+			defer ticker.Stop()
+			for {
+				if q, u, ok := readLoad(ctx, b.MetricsURL); ok {
+					k.Lock()
+					k.load[name] = kvLoad{queue: q, usage: u, expires: time.Now().Add(3 * k.cfg.MetricsInterval)}
+					k.Unlock()
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		})
+	}
+}
+
+// pressure runs under the router lock.
 func (k *kvRouter) pressure(name, endpoint string) (float64, float64) {
 	local := float64(k.active[name])
 	if endpoint == "" {
 		return local, 0
 	}
 	m := k.load[name]
-	now := time.Now()
-	if !m.pending && now.After(m.next) {
-		m.pending = true
-		k.load[name] = m
-		go func() {
-			q, u, ok := readLoad(endpoint)
-			k.Lock()
-			defer k.Unlock()
-			sample := k.load[name]
-			sample.pending = false
-			sample.next = time.Now().Add(k.cfg.MetricsInterval)
-			if ok {
-				sample.queue = q
-				sample.usage = u
-				sample.expires = time.Now().Add(3 * k.cfg.MetricsInterval)
-			}
-			k.load[name] = sample
-		}()
-	}
-	if now.After(m.expires) {
+	if time.Now().After(m.expires) {
 		return local, 0.5
 	}
 	return max(local, m.queue), m.usage
 }
 
-func readLoad(endpoint string) (float64, float64, bool) {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, endpoint, nil)
+// Explicit destinations bypass scoring but still consume replica capacity.
+func (k *kvRouter) trackExplicit(name string) func() {
+	k.Lock()
+	k.active[name]++
+	k.Unlock()
+	return func() {
+		k.Lock()
+		k.active[name]--
+		k.Unlock()
+	}
+}
+
+func readLoad(ctx context.Context, endpoint string) (float64, float64, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, 0, false
 	}

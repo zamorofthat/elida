@@ -67,7 +67,7 @@ func TestKVSpillAndAffinity(t *testing.T) {
 
 func TestKVLoad(t *testing.T) {
 	srv, _ := replyingBackend(t, 200, "text/plain", "vllm:num_requests_waiting{model_name=\"x y\"} 17\nvllm:kv_cache_usage_perc 0.75\n")
-	if q, u, ok := readLoad(srv.URL); !ok || q != 17 || u != .75 {
+	if q, u, ok := readLoad(t.Context(), srv.URL); !ok || q != 17 || u != .75 {
 		t.Fatalf("sample %v %v %v", q, u, ok)
 	}
 }
@@ -133,8 +133,8 @@ func TestKVFilteredHintsFallBackToEligiblePrefix(t *testing.T) {
 	body := []byte(`{"messages":[{"content":"one"},{"content":"two"}]}`)
 	first := p.chooseKV(kvRequest("s"), s, base, body, "x", "domain")
 	first.release()
-	p.kv.remember(first.prefix[0], "a", 1)
-	p.kv.remember(first.prefix[1], "b", 1)
+	p.kv.remember(kvKey{first.prefix[0], "a"}, "a", 1)
+	p.kv.remember(kvKey{first.prefix[1], "b"}, "b", 1)
 	p.kv.remember(first.key, "b", 1)
 	b, _ := p.router.GetBackend("b")
 	b.ContextWindow = 1
@@ -165,9 +165,9 @@ func TestKVPrefixBounds(t *testing.T) {
 		t.Fatal("prefix chain lost fork boundary")
 	}
 	for _, key := range keys {
-		k.remember(key, "a", 1)
+		k.remember(kvKey{key, "a"}, "a", 1)
 	}
-	if k.lookup(keys[0]) != "" || len(k.hints) != 2 {
+	if k.lookup(kvKey{keys[0], "a"}).backend != "" || len(k.hints) != 2 {
 		t.Fatal("index cap")
 	}
 }
@@ -295,6 +295,8 @@ func TestKVPressureRefresh(t *testing.T) {
 	if q, u := sample(); q != 3 || u != .5 {
 		t.Fatalf("cold pressure %v %v", q, u)
 	}
+	k.startMetrics(map[string]config.BackendConfig{"a": {KVGroup: "replicas", MetricsURL: srv.URL}})
+	defer k.stopMetrics()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		q, u := sample()
@@ -322,7 +324,7 @@ func TestKVPressureRefresh(t *testing.T) {
 	}
 	unavailable, _ := replyingBackend(t, 503, "text/plain", "unavailable")
 	for _, endpoint := range []string{":invalid", "unsupported://metrics", unavailable.URL} {
-		if _, _, ok := readLoad(endpoint); ok {
+		if _, _, ok := readLoad(t.Context(), endpoint); ok {
 			t.Fatal("invalid metrics accepted")
 		}
 	}
@@ -390,14 +392,14 @@ func TestKVIsolatedLocalResponses(t *testing.T) {
 
 func TestKVRefreshPreservesNewestHintAndLRU(t *testing.T) {
 	k := newKV(config.KVConfig{MaxEntries: 2})
-	a, b, c := [32]byte{1}, [32]byte{2}, [32]byte{3}
+	a, b, c := kvKey{digest: [32]byte{1}}, kvKey{digest: [32]byte{2}}, kvKey{digest: [32]byte{3}}
 	k.remember(a, "first", 1)
 	k.remember(b, "first", 2)
 	k.epoch["second"]++
 	k.remember(a, "second", 4)
 	k.remember(a, "first", 3)
 	k.remember(c, "third", 5)
-	if k.lookup(a) != "second" || k.lookup(b) != "" || k.lookup(c) != "third" {
+	if k.lookup(a).backend != "second" || k.lookup(b).backend != "" || k.lookup(c).backend != "third" {
 		t.Fatal("refresh lost generation, replica epoch or eviction order")
 	}
 }

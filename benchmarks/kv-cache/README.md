@@ -82,6 +82,8 @@ concurrent sequences. These settings only apply to this second stack.
 2. Generate 16 concurrent background clients on gpu-a. Confirm a queue of at
    least two requests. Record the sticky and affinity foreground timings and
    verify the warm session spills to gpu-b at a test threshold of two.
+   The local fixture delays a foreground response on a busy replica by
+   400 ms, longer than the 300 ms sample lifetime in this profile.
 3. **The runner kills gpu-a in its own Compose project** between two turns of
    the same conversation. It requires a transparent retry on gpu-b, another
    successful turn, and separate cold and warm controls for the second tenant.

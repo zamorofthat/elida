@@ -118,7 +118,7 @@ def skew(url, api, env, sticky, port):
                 depth = waiting(port)
             if depth < 2:
                 raise RuntimeError("could not establish queue pressure on gpu-a")
-            # The first turn triggers an asynchronous metrics refresh.
+            # Observe the first routing decision, then allow another sampling interval.
             kv.send(url, key, "foreground", body, target)
             time.sleep(.15)
             samples = [kv.send(url, key, "foreground", body, target) for _ in range(6)]

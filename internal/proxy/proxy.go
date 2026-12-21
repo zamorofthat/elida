@@ -213,6 +213,9 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 			return nil, err
 		}
 	}
+	if p.kv != nil {
+		p.kv.startMetrics(cfg.Backends)
+	}
 	return p, nil
 }
 
@@ -860,6 +863,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if route != nil {
 		routedBackend = backend
+	} else if p.kv != nil && r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" &&
+		r.Header.Get("X-Backend") != "" && p.config.Backends[backend.Name].KVGroup != "" {
+		defer p.kv.trackExplicit(backend.Name)()
 	}
 	target := requestTarget{backend: backend, routed: routedBackend, model: clientModel}
 	statusCode, bytesOut := p.handleBackend(w, backendReq, r, sess, &target, isStreaming)
