@@ -1,0 +1,134 @@
+import unittest
+from unittest.mock import patch
+
+import diagnostics as d
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def test_schedule_has_fixed_offsets_and_ordered_turns(self):
+        plan = d.schedule([[1, 2], [3, 4], [5, 6]], 2, 100)
+        self.assertEqual(plan, [[(0, 0, 0), (150, 0, 1), (200, 2, 0), (350, 2, 1)],
+                                [(50, 1, 0), (100, 1, 1)]])
+        self.assertEqual(d.targets(plan, "baseline"),
+                         {(0, 0): "gpu-a", (1, 0): "gpu-b", (0, 1): "gpu-b",
+                          (1, 1): "gpu-a", (2, 0): "gpu-a", (2, 1): "gpu-b"})
+
+    def test_assignments_follow_request_identity_and_reject_failover(self):
+        rows = [dict(session=0, turn=0, backend="gpu-b"),
+                dict(session=0, turn=1, backend="gpu-a")]
+        traces = [dict(session=0, start_us=t, replica=gpu, attempts=1, dispatch_us=5,
+                       first_us=10, decision_us=2, end_us=20, reason="explicit")
+                  for t, gpu in [(200, "gpu-a"), (100, "gpu-b")]]
+        joined = d.join(rows, traces)
+        self.assertEqual([r["start_us"] for r in joined], [100, 200])
+        for invalid in [traces[:1], traces * 2, [traces[0], dict(traces[1], attempts=2)],
+                        [traces[0], dict(traces[1], first_us=0)],
+                        [traces[0], dict(traces[1], replica="gpu-a")]]:
+            with self.assertRaises(ValueError):
+                d.join(rows, invalid)
+
+    def test_parse_only_numeric_iteration_data(self):
+        line = ("2026-12-21T14:20:01.100Z INFO Iteration(12): 3 context requests, "
+                "55 context tokens, 4 generation requests, 4 generation tokens, "
+                "iteration elapsed time: 4.57 ms, GPU KV cache usage: 10%")
+        batch = d.iteration(line)
+        self.assertEqual((batch["context"], batch["generation"], batch["elapsed_ms"]), (3, 4, 4.57))
+        self.assertIsNone(d.iteration("unrelated private data"))
+        self.assertIsNone(d.iteration(line + " (dummy)"))
+        self.assertIsNone(d.iteration(line.split(", iteration elapsed")[0])["elapsed_ms"])
+
+    def test_metrics_use_deltas_and_detect_resets_or_missing_samples(self):
+        def sample(n, seconds):
+            return d.metrics(('vllm:request_queue_time_seconds_count{engine="0"} %d\n'
+                              'vllm:request_queue_time_seconds_sum{engine="0"} %s\n'
+                              'vllm:num_requests_running{engine="0"} 6\n'
+                              'vllm:request_queue_time_seconds_bucket{le="1"} 42\n'
+                              % (n, seconds)).encode())
+        before, after = sample(8, .20), sample(10, .26)
+        self.assertEqual(after["num_requests_running"], 6)
+        self.assertAlmostEqual(d.mean_ms(before, after, "request_queue_time_seconds", 2), 30)
+        for a, b in [(after, before), (before, before), ({}, after), (before, sample(9, .26))]:
+            self.assertIsNone(d.mean_ms(a, b, "request_queue_time_seconds", 2))
+
+    def test_cache_off_keeps_isolation_and_requires_zero(self):
+        for counts in ([0] * 4, [0, None, 0, 0], [0, 1, 0, 1], [False] * 4):
+            replies = [dict(backend=gpu, cached_prompt_tokens=n)
+                       for gpu in d.lab.REPLICAS for n in counts]
+            with patch.object(d.kv, "send", side_effect=replies):
+                env = dict(KV_KEY_A="a", KV_KEY_B="b")
+                if counts[0] is not False and counts == [0] * 4:
+                    d.lab.verify("local", env, cache_off=True)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        d.lab.verify("local", env, cache_off=True)
+
+    def test_late_fixed_trials_excluded(self):
+        self.assertFalse(d.comparable({"late": 1}, {"late": 0}))
+        self.assertTrue(d.comparable({"late": 0}, {"late": 0}))
+
+    def test_peak_concurrency_uses_overlapping_dispatches(self):
+        rows = [dict(start_us=start, dispatch_us=10, end_us=100, replica=gpu)
+                for start, gpu in [(0, "gpu-a"), (50, "gpu-a"), (90, "gpu-a"), (30, "gpu-b")]]
+        self.assertEqual(d.peak_inflight(rows, "gpu-a"), 2)
+        self.assertEqual(d.peak_inflight(rows, "gpu-b"), 1)
+        self.assertEqual(d.peak_inflight([], "gpu-b"), 0)
+
+    def test_cache_override_is_confined_to_diagnostic_stack(self):
+        cmd = ["--model", "test", "--enable-prefix-caching"]
+        for off in (True, False):
+            result = d.lab.diagnostic_command(cmd, off)
+            self.assertEqual(result[2], "--disable-prefix-caching" if off else "--enable-prefix-caching")
+            self.assertEqual(result[-1], "--enable-logging-iteration-details")
+            self.assertEqual(cmd, ["--model", "test", "--enable-prefix-caching"])
+
+    def test_gpu_measurement_requires_complete_phase_and_batch_evidence(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from contextlib import contextmanager
+
+        @contextmanager
+        def proxy(args, endpoints, config, output):
+            output.write(b'KV_TRACE {"session":0,"replica":"gpu-a","attempts":1,"reason":"load",'
+                         b'"start_us":42,"dispatch_us":30,"decision_us":1,"first_us":40,"end_us":50}\n')
+            yield "url", None, {}
+
+        def counters(n):
+            return {gpu: {phase + suffix: val for phase in d.PHASES
+                          for suffix, val in [("_count", n), ("_sum", .005 * n)]}
+                    for gpu in d.lab.REPLICAS}
+
+        args = SimpleNamespace(smoke=False, tolerance_ms=5)
+        rows = [dict(session=0, turn=0, backend=None, ttft_ms=1, lag_ms=.2)]
+        batches = [dict(replica="gpu-a", context=1, generation=3)]
+        with (TemporaryDirectory() as tmp, patch.object(d.lab, "gateway", proxy),
+              patch.object(d.lab, "verify", return_value={}), patch.object(d.time, "sleep"),
+              patch.object(d, "measure") as measure):
+            inputs = (args, {}, [[{}]], [[(0, 0, 0)]], "prefix", {}, Path(tmp) / "trace.json", False)
+            measure.return_value = rows, 1, counters(3), counters(4), [], batches
+            summary, destinations = d.trial(*inputs)
+            self.assertEqual(destinations, {(0, 0): "gpu-a"})
+            self.assertEqual(summary["replicas"]["gpu-a"]["request_prefill_time_mean_ms"], 5)
+            self.assertEqual(summary["replicas"]["gpu-a"]["batch_p50"], 4)
+            for after, steps in [(counters(5), batches), (counters(4), [])]:
+                measure.return_value = rows, 1, counters(3), after, [], steps
+                with self.assertRaisesRegex(RuntimeError, "incomplete vLLM"):
+                    d.trial(*inputs)
+
+    def test_fixed_clock_starts_after_workers_ready(self):
+        import time
+        original = d.kv.timed_replay
+        ready = []
+
+        def delayed(lanes, workers, work):
+            def slow(item):
+                if item[0] == 1:
+                    time.sleep(.02)
+                ready.append(time.monotonic())
+                return work(item)
+            return original(lanes, workers, slow)
+
+        with patch.object(d.kv, "timed_replay", delayed):
+            starts, _ = d.replay_workers([[], []], 2, False, lambda item, origin: origin)
+        self.assertEqual(starts[0], starts[1])
+        self.assertGreaterEqual(starts[0], max(ready))

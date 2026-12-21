@@ -1,0 +1,11 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "elida-replay"
+version = "0.1.0"
+dependencies = ["aiperf==0.15.0"]
+
+[project.entry-points."aiperf.plugins"]
+elida_replay = "elida_replay:plugins.yaml"

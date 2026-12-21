@@ -67,7 +67,7 @@ def timed_replay(sessions, workers, play):
     return runs, elapsed
 
 
-def send(url, key, session, body, backend=None):
+def send(url, key, session, body, backend=None, *, origin=None):
     data = json.dumps(dict(body, stream=True, stream_options={"include_usage": True})).encode()
     headers = {"Content-Type": "application/json", "X-Session-ID": session}
     if key:
@@ -79,7 +79,7 @@ def send(url, key, session, body, backend=None):
     if not hasattr(_worker, "opener"):
         _worker.opener = urllib.request.build_opener(NoRedirect)
     start = time.monotonic()
-    row = {}
+    row = {} if origin is None else {"sent_ms": round((start - origin) * 1000, 3)}
     with _worker.opener.open(req, timeout=120) as resp:
         row["backend"] = resp.headers.get("X-Elida-Serving-Backend")
         for line in resp:

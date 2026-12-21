@@ -98,6 +98,7 @@ func (p *Proxy) sendAttempt(b *router.Backend, req *http.Request) (*http.Respons
 		out.Header.Del("Authorization")
 	}
 	out.Header.Set("Content-Type", "application/json")
+	kvLabDispatch(req)
 	resp, err := p.replicaRoundTrip(b, out)
 	if resp != nil {
 		// Validation errors may echo the full input including the server salt.

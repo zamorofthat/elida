@@ -14,6 +14,7 @@ import (
 
 type kvObservationKey struct{}
 type kvObservation struct {
+	lab     kvLabTrace
 	start   time.Time
 	pending []byte
 	turn    session.CacheRoute
@@ -62,6 +63,7 @@ func (o *kvObservation) observe(chunk []byte) {
 		}
 		for _, choice := range v.Choices {
 			if choice.Delta.Content != "" {
+				o.lab.firstText(o.start)
 				ms := time.Since(o.start).Milliseconds()
 				o.turn.TTFT = &ms
 				o.pending = nil
@@ -81,6 +83,7 @@ func (o *kvObservation) record(s *session.Session, span trace.Span, route *kvRou
 	if turn.Reason == "" {
 		turn.Reason = "explicit"
 	}
+	o.lab.finish(o.start, s.ID, backend, turn.Reason)
 	s.RecordCacheRoute(turn)
 	span.SetAttributes(attribute.String("elida.backend", backend), attribute.String("elida.route_reason", turn.Reason), attribute.Float64("elida.affinity_score", turn.Affinity), attribute.Int64("elida.prompt_tokens", turn.PromptTokens))
 	if turn.TTFT != nil {

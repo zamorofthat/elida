@@ -143,14 +143,23 @@ def read_local(url, key=None):
         return resp.read()
 
 
+def diagnostic_command(command, cache_off):
+    result = command + ["--enable-logging-iteration-details"]
+    if cache_off:
+        result[result.index("--enable-prefix-caching")] = "--disable-prefix-caching"
+    return result
+
+
 @contextlib.contextmanager
-def replicas(args, stress=False):
+def replicas(args, stress=False, *, diagnostic=False, cache_off=False):
     if args.smoke:
         with contextlib.ExitStack() as stack:
             endpoints = {}
             fixtures = []
             for letter in ("A", "B"):
                 cmd = [args.bin_dir / "fixture"] + (["--stress"] if stress else [])
+                if cache_off:
+                    cmd.append("--cache-off")
                 proc = stack.enter_context(child(cmd, stdout=subprocess.PIPE))
                 fixtures.append(proc)
                 endpoints[letter], endpoints["EVENT_" + letter] = map(int, proc.stdout.readline().split())
@@ -160,18 +169,26 @@ def replicas(args, stress=False):
     compose = ["docker", "compose", "-p", project, "-f", str(HERE / "docker-compose.yml")]
     env = dict(os.environ, LAB_GRAFANA_PASSWORD=secrets.token_hex(24))
     with tempfile.TemporaryDirectory() as tmp:
-        if stress:
-            # Restrict only the second, disposable stack. Keep normal timings intact.
+        if diagnostic or stress:
             config = json.loads(subprocess.check_output(compose + ["config", "--format", "json"], env=env))
-            override = Path(tmp) / "pressure.json"
-            limits = ["--kv-cache-memory-bytes", "2147483648", "--max-num-seqs", "8"]
-            override.write_text(json.dumps({"services": {
-                name: {"command": config["services"][name]["command"] + limits}
-                for name in REPLICAS}}))
+            override = Path(tmp) / "override.json"
+            services = {}
+            for name in REPLICAS:
+                command = config["services"][name]["command"]
+                if diagnostic:
+                    command = diagnostic_command(command, cache_off)
+                else:
+                    # Restrict only the disposable stress stack.
+                    command += ["--kv-cache-memory-bytes", "2147483648", "--max-num-seqs", "8"]
+                services[name] = {"command": command}
+            override.write_text(json.dumps({"services": services}))
             compose += ["-f", str(override)]
         with running_stack(compose, env) as endpoints:
             def kill_primary():
                 subprocess.run(compose + ["kill", "-s", "SIGKILL", "gpu-a"], check=True, env=env)
+            if diagnostic:
+                endpoints["containers"] = {name: subprocess.check_output(
+                    compose + ["ps", "-q", name], env=env, text=True).strip() for name in REPLICAS}
             yield endpoints, kill_primary
 
 
@@ -192,7 +209,7 @@ def running_stack(compose, env):
 
 
 @contextlib.contextmanager
-def gateway(args, endpoints, mode):
+def gateway(args, endpoints, mode, *, output=subprocess.DEVNULL):
     proxy, control = ports()
     config = HERE / "configs"
     text = (config / "common.yaml").read_text() + (config / f"{mode}.yaml").read_text()
@@ -206,7 +223,7 @@ def gateway(args, endpoints, mode):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "lab.yaml"
         path.write_text(text)
-        with child([args.bin_dir / "elida", "--config", path], cwd=tmp, env=env, stdout=subprocess.DEVNULL) as proc:
+        with child([args.bin_dir / "elida", "--config", path], cwd=tmp, env=env, stdout=output) as proc:
             api = LOCAL + str(control) + "/control/"
             for _ in range(200):
                 if proc.poll() is not None:
@@ -222,7 +239,7 @@ def gateway(args, endpoints, mode):
             yield LOCAL + str(proxy), api, env
 
 
-def verify(url, env):
+def verify(url, env, *, cache_off=False):
     evidence = {}
     for target in REPLICAS:
         nonce = secrets.token_hex(32)
@@ -230,7 +247,10 @@ def verify(url, env):
                     messages=[dict(role="user", content=nonce + " repeat this phrase" * 500)])
         rows = [kv.send(url, env["KV_KEY_" + key], nonce, body, target) for key in "AABB"]
         counts = [row.get("cached_prompt_tokens") for row in rows]
-        if any(r.get("backend") != target for r in rows) or kv.verdict(counts) != "pass":
+        valid = kv.verdict(counts) == "pass"
+        if cache_off:
+            valid = all(type(n) is int and n == 0 for n in counts)
+        if any(r.get("backend") != target for r in rows) or not valid:
             raise RuntimeError(f"Isolation failed or inconclusive on {target}: {counts}")
         evidence[target] = counts
     return evidence
