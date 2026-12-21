@@ -584,6 +584,7 @@ type CompiledToolRule struct {
 
 // Engine evaluates sessions against policy rules
 type Engine struct {
+	onRiskChange      func(string, float64)
 	mu                sync.RWMutex
 	rules             []Rule
 	compiledRules     []CompiledRule     // Rules with compiled regex
@@ -2076,7 +2077,9 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 	// that "contributes no risk" could step the session down the ladder. A
 	// newly flagged session is computed once so it gets its initial action.
 	if e.riskLadderEnabled && (contributed || !exists) {
+		previous := flagged.RiskScore
 		flagged.RiskScore = e.calculateRiskScore(flagged)
+		e.notifyRiskChange(flagged, previous)
 		flagged.CurrentAction, flagged.ThrottleRate = e.determineRiskAction(flagged.RiskScore)
 
 		slog.Info("risk score updated",
@@ -2797,6 +2800,7 @@ func (e *Engine) AddExternalRiskPoints(sessionID string, points int, source stri
 		e.flaggedSessions[sessionID] = flagged
 	}
 	flagged.LastFlagged = time.Now()
+	previous := flagged.RiskScore
 	flagged.RiskScore += float64(points)
 	if flagged.RiskScore > MaxRiskScore {
 		flagged.RiskScore = MaxRiskScore
@@ -2806,6 +2810,7 @@ func (e *Engine) AddExternalRiskPoints(sessionID string, points int, source stri
 		flagged.CurrentAction, flagged.ThrottleRate = e.determineRiskAction(flagged.RiskScore)
 	}
 
+	e.notifyRiskChange(flagged, previous)
 	slog.Info("external risk points added",
 		"session_id", sessionID,
 		"points", points,
@@ -3259,4 +3264,18 @@ func frameworkRefFromDescription(desc string) string {
 		return "ELIDA-FIREWALL"
 	}
 	return ""
+}
+
+// SetRiskObserver installs a synchronous observer under the engine lock.
+// It must not perform I/O or call back into the engine.
+func (e *Engine) SetRiskObserver(fn func(string, float64)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onRiskChange = fn
+}
+
+func (e *Engine) notifyRiskChange(s *FlaggedSession, previous float64) {
+	if e.onRiskChange != nil && s.RiskScore != previous {
+		e.onRiskChange(s.SessionID, s.RiskScore)
+	}
 }

@@ -2139,7 +2139,7 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 	// The session stays on the backend that answered: its later requests go
 	// straight there.
 	sess.SetPinnedBackend(fallbackBackend.Name)
-	sess.AddFailoverEvent(session.FailoverEvent{
+	p.manager.RecordSwitch(sess, session.FailoverEvent{
 		Time: time.Now(), From: left, To: fallbackBackend.Name, Reason: leftBecause.String(), Translated: translated,
 	})
 	return resp, fallbackBackend, true
