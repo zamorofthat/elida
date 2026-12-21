@@ -142,9 +142,12 @@ tiers and prevent direct access to inference servers. See
 
 After verifying domains, enable `levels: [session, prefix]`. New sessions
 can inherit a hint from the longest matching message chain within the same
-domain, group and model. When a session hint exists, the router skips the
-tokenizer and prefix lookup, while keeping eligibility, queue, eviction and
-health checks. Only turns that perform prefix lookup can teach new prefixes.
+domain, group and model. A hint for an ineligible replica cannot hide a
+shorter match on an eligible replica. A session that stays on its warm
+replica skips tokenization and prefix lookup. If scoring moves the session,
+the router computes the current prefix and updates its hint only after the
+new replica succeeds. The router records a spill only when queue pressure
+causes a change of replica.
 Enable prefix without session if every turn must contribute to the index.
 The keyed fingerprint includes tools and template
 options. It is an estimate. The process-local LRU shares a TTL and capacity

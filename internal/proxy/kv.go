@@ -153,35 +153,44 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	k.Lock()
 	k.generation++
 	route := &kvRoute{k: k, key: key, reason: "load", generation: k.generation}
-	// An existing session outranks every prefix match. Avoid decoding
-	// the conversation or contacting a sidecar on this path. Still score
-	// every eligible replica below, including pressure and recovery.
+	// A hint for an excluded replica must not hide a usable shorter match.
+	eligibleHint := func(key [32]byte) string {
+		name := k.lookup(key)
+		if name != "" && !k.unavailableLocked(name) && slices.Contains(options, backends[name]) {
+			return name
+		}
+		return ""
+	}
 	sessionHints := len(k.cfg.Levels) == 0 || slices.Contains(k.cfg.Levels, "session")
 	warm := ""
 	if sessionHints {
-		warm = k.lookup(key)
+		warm = eligibleHint(key)
 	}
 	tokens, prefix := slices.Contains(k.cfg.Levels, "tokens"), slices.Contains(k.cfg.Levels, "prefix")
-	if warm == "" && (tokens || prefix) {
-		k.Unlock()
+	computePrefixes := func() {
 		if tokens {
 			route.prefix = k.tokenPrefixes(r.Context(), domain, group, model, body)
 		}
 		if len(route.prefix) == 0 && prefix {
 			route.prefix = k.prefixes(domain, group, model, body)
 		}
+	}
+	// Stable warm turns need neither prompt decoding nor a tokenizer call.
+	skippedPrefixes := warm != "" && (tokens || prefix)
+	if warm == "" && (tokens || prefix) {
+		k.Unlock()
+		computePrefixes()
 		k.Lock()
 		// A concurrent turn may have completed during the lookup.
 		if sessionHints {
-			warm = k.lookup(key)
+			warm = eligibleHint(key)
 		}
 	}
-	defer k.Unlock()
 	kind := "session"
 	strength := 1.0
 	if warm == "" {
 		for i := len(route.prefix) - 1; i >= 0; i-- {
-			if name := k.lookup(route.prefix[i]); name != "" {
+			if name := eligibleHint(route.prefix[i]); name != "" {
 				warm = name
 				kind = "prefix"
 				strength = .8 * float64(i+1) / float64(len(route.prefix))
@@ -191,17 +200,17 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	}
 	weights := k.cfg.Weights
 	best := math.Inf(-1)
-	now := time.Now()
+	overloaded := false
 	for _, b := range options {
-		retry, recovering := k.retryAfter[b.Name]
-		if recovering && (now.Before(retry) || k.probing[b.Name]) {
+		_, recovering := k.retryAfter[b.Name]
+		if recovering && k.unavailableLocked(b.Name) {
 			continue
 		}
 		queue, used := k.pressure(b.Name, p.config.Backends[b.Name].MetricsURL)
 		affinity := 0.0
 		if b.Name == warm {
 			if queue >= float64(k.cfg.SpillQueueDepth) {
-				route.reason = "spill"
+				overloaded = true
 			} else {
 				affinity = strength * k.confidence(b.Name)
 			}
@@ -224,11 +233,19 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	if route.backend != nil {
 		if route.affinity > 0 {
 			route.reason = kind
+		} else if overloaded && route.backend.Name != warm {
+			route.reason = "spill"
 		}
 		if route.probe {
 			k.probing[route.backend.Name] = true
 		}
 		k.active[route.backend.Name]++
+	}
+	k.Unlock()
+	// A move gives the new replica a chance to learn this prefix. Only
+	// finish publishes the hint, after a successful response in this epoch.
+	if skippedPrefixes && route.backend != nil && route.backend.Name != warm {
+		computePrefixes()
 	}
 	return route
 }
@@ -288,6 +305,10 @@ func (k *kvRouter) failed(name string) {
 func (k *kvRouter) unavailable(name string) bool {
 	k.Lock()
 	defer k.Unlock()
+	return k.unavailableLocked(name)
+}
+
+func (k *kvRouter) unavailableLocked(name string) bool {
 	return k.probing[name] || time.Now().Before(k.retryAfter[name])
 }
 

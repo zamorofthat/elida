@@ -84,16 +84,19 @@ func TestKVWarmTurnSkipsPrefixWorkButStillSpills(t *testing.T) {
 	}
 	send()
 	send()
+	if calls.Load() != 1 {
+		t.Fatal("stable warm turn contacted tokenizer")
+	}
 	p.kv.active["a"] = 2
 	send()
 	p.kv.active["a"] = 0
 	send()
-	if calls.Load() != 1 || len(a()) != 2 || len(b()) != 2 {
+	if calls.Load() != 2 || len(a()) != 2 || len(b()) != 2 {
 		t.Fatalf("tokenizer=%d a=%d b=%d", calls.Load(), len(a()), len(b()))
 	}
 	p.kv.failed("b")
 	send()
-	if calls.Load() != 2 || len(a()) != 3 {
+	if calls.Load() != 3 || len(a()) != 3 {
 		t.Fatal("failed replica retained its session hint")
 	}
 }
