@@ -181,7 +181,7 @@ def fixed_lane(item, origin_ns, prepare):
             if left <= 0:
                 break
             # Leave room for coalescing of long sleeps without busy waiting.
-            time.sleep((left * .9 if left > 5000000 else left) / 1e9)
+            time.sleep(min(.030, left / 1e9))
         row = kv.send_prepared(req, origin_ns=origin_ns)
         row.update(session=i, turn=j, lane=lane, due_ms=due, due_ns=deadline,
                    ready_ns=ready - origin_ns, wake_ns=wake, prior_done_ns=prior, prior_lag_ns=lag)
@@ -190,23 +190,27 @@ def fixed_lane(item, origin_ns, prepare):
     return rows
 
 
-def timing(rows, tolerance_ms):
+def timing(rows, tolerance_ms, *, independent=False):
     limit = round(tolerance_ms * 1e6)
     delays = []
     for r in rows:
         lag = r["send_ns"] - r["due_ns"]
         r["lag_ms"] = lag / 1e6
-        r["late_reason"] = classify_send(r, limit)
-        delays.append((r["first_text_ns"] - r["due_ns"]) / 1e6)
+        if independent:
+            r["late_reason"] = "relative_error" if abs(lag) > limit else None
+            delays.append(r["lag_ms"] + r["ttft_ms"])
+        else:
+            r["late_reason"] = classify_send(r, limit)
+            delays.append((r["first_text_ns"] - r["due_ns"]) / 1e6)
     delays.sort()
     misses = [r for r in rows if r["late_reason"]]
     last = max(r["due_ns"] for r in rows)
-    return dict(late=len(misses), clock_origin="barrier",
+    return dict(late=len(misses), clock_origin="first_send" if independent else "barrier",
                 planned_rps=round((len(rows)-1)*1e9/last, 4) if last else None,
                 causes=dict(collections.Counter(r["late_reason"] for r in misses)),
                 late_by_lane=dict(collections.Counter(r["lane"] for r in misses)),
                 late_by_turn=dict(collections.Counter(r["turn"] for r in misses)),
-                max_lag_ms=max(r["lag_ms"] for r in rows),
+                max_lag_ms=max(abs(r["lag_ms"]) for r in rows),
                 due_to_first_p50_ms=delays[math.ceil(.5*len(rows))-1],
                 due_to_first_p95_ms=delays[math.ceil(.95*len(rows))-1])
 
@@ -267,7 +271,7 @@ def measure(args, endpoints, replay):
     return rows, elapsed, before, after, samples, steps
 
 
-def trial(args, endpoints, sessions, plan, mode, assigned, path, cache_off):
+def trial(args, endpoints, sessions, plan, mode, assigned, path, cache_off, *, driver=None):
     closed = mode.startswith("closed-")
     policy = mode.removeprefix("closed-")
     config = "prefix" if policy == "prefix" else "baseline"
@@ -299,6 +303,10 @@ def trial(args, endpoints, sessions, plan, mode, assigned, path, cache_off):
             return lane, work, req, time.monotonic_ns()
 
         def replay():
+            if driver:
+                if closed:
+                    raise ValueError("independent replay requires a fixed schedule")
+                return driver(url, env, sessions, plan, assigned)
             if closed:
                 return replay_workers(sessions, workers, True, play)
             return replay_workers(plan, workers, False,
@@ -313,7 +321,8 @@ def trial(args, endpoints, sessions, plan, mode, assigned, path, cache_off):
                 raise ValueError("missing first text or token usage")
             if cache_off and row["cached_prompt_tokens"] != 0:
                 raise ValueError("cache-off control reported reuse")
-        schedule_stats = dict(late=None, max_lag_ms=None) if closed else timing(raw, args.tolerance_ms)
+        schedule_stats = dict(late=None, max_lag_ms=None) if closed else timing(
+            raw, args.tolerance_ms, independent=driver is not None)
         # The final SSE chunk can reach the client before the proxy writes its trace.
         stack.close()
         output.seek(0)

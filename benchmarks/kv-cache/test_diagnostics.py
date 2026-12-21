@@ -171,3 +171,17 @@ class DiagnosticsTests(unittest.TestCase):
     def test_setup_abort(self):
         with self.assertRaises(Exception):
             d.replay_workers([[], []], 2, False, lambda *_: None, setup=lambda _: 1 / 0)
+
+    def test_sleep_is_bounded_and_rechecks_deadline(self):
+        now = 0
+
+        def sleep(seconds):
+            nonlocal now
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, .030)
+            now += round(seconds * 1e9) + 100000
+
+        with (patch.object(d.time, "sleep", sleep), patch.object(d.time, "monotonic_ns", lambda: now),
+              patch.object(d.kv, "send_prepared", return_value=dict(send_ns=200100000, done_ns=201000000))):
+            rows = d.fixed_lane((0, [(200, 0, 0)], object(), -1), 0, None)
+        self.assertGreaterEqual(rows[0]["wake_ns"], 200000000)
