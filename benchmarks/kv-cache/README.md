@@ -67,6 +67,109 @@ count, unexpected serving replica, cross-tenant hit or failed positive control
 stops the run. The verified-backend flags in this isolated configuration are
 only for running those probes. Keep them out of production configuration.
 
+## Diagnosing the 32-worker latency regression
+
+Run the controls on local fixtures before renting hardware. This mode builds
+ELIDA with the additional `kv_diagnostics` tag and can never grant promotion.
+The normal and `kv_events` binaries omit the diagnostic clocks and trace output.
+
+```sh
+./benchmarks/kv-cache/run.sh --smoke --diagnose --cache-control
+```
+
+For a first GPU test use the same two H100 replicas as the original run.
+Check a short pilot before running the matrix. These commands require a
+dedicated GPU host and consume paid GPU time on a rented instance.
+
+```sh
+# 6,400 requests, one repeat, including two additional stack starts
+./benchmarks/kv-cache/run.sh --gpu --diagnose --cache-control --workers 32 --sessions 32 --turns 20 --repeats 1
+# 300,000 requests across 4, 8, 16, 32 and 64 workers, three repeats each
+./benchmarks/kv-cache/run.sh --gpu --diagnose --cache-control
+```
+
+The diagnostic uses the generated agent workload and randomizes trial order
+within each worker count and repeat. Every trial has a fresh gateway and salt.
+The prefix trial always precedes its forced replay. Replicas stay up within
+a phase, so capacity and warm-up can drift. Keep the image, model revision,
+hardware and settings fixed. Reproduce the result at two replicas before
+changing the replica count.
+
+| Comparison | What it tests |
+|---|---|
+| closed-prefix vs closed-baseline | Reproduce the original response-paced experiment. Each worker immediately starts its next turn after the stream ends. |
+| prefix vs baseline | Repeat with the same planned arrival times across profiles. Baseline alternates destinations in scheduled order. |
+| sticky vs baseline | Check whether session pinning alone changes latency with KV routing disabled. |
+| prefix vs forced | Force the recorded destination of each session and turn via X-Backend with KV routing disabled. Check decision and dispatch times for proxy cost. |
+| forced vs baseline | Compare the two placement patterns with KV routing disabled for both. |
+| cache on, off, restored | With `--cache-control`, repeat baseline and forced placement on two fresh stacks. Look for the gap to disappear with caching disabled and return after restoration. |
+
+A worker sends one request per cycle on average, staggering workers and
+alternating adjacent slots to avoid turning round-robin into sticky routing.
+At the GPU default `--interval-ms 200`, 32 busy workers offer 160 requests/s.
+This is a target rate. Sessions are serial and the final wave can be partial.
+Compare actual dispatch rates and peak concurrency with the closed trials.
+Use the same interval for every profile in a comparison. If the host cannot
+keep up, increase the interval and repeat the entire group. Any request
+over `--tolerance-ms` late (5 ms GPU, 20 ms smoke) excludes that trial from
+fixed comparisons and makes the run exit nonzero. Inspect actual send times
+before attributing a gap to pacing. A lower offered load alone can reduce it.
+
+The output folder contains `diagnostic.md`, `diagnostic.json` and a JSON
+trace per trial. Request records contain numeric session and turn indices,
+planned and actual send offsets, client time to first text and timings in
+microseconds from the proxy's request timer. Decision measures chooseKV.
+Dispatch includes earlier proxy work and cache salting. Upstream includes
+the transport and stream parsing until the first text delta. Peak in-flight
+counts overlapping dispatch-to-completion intervals. The report omits bodies,
+keys, salts, prefix hashes and raw logs.
+
+On GPUs, the runner samples per-replica running and waiting requests and KV
+usage about every 100 ms. It computes mean queue, prefill and first-token
+times from [vLLM histogram deltas](https://docs.vllm.ai/en/v0.35.0/usage/metrics/)
+and collects [iteration details](https://docs.vllm.ai/en/v0.35.0/configuration/engine_args/)
+from timestamped Docker logs. Batch size counts context and generation
+requests. GPU elapsed time is optional. These backend measurements apply
+to a trial and replica. They cannot identify a single request's GPU time.
+Keep the extra logging consistent across profiles. Validate any fix again
+with the regular `--gpu --validate` gate.
+
+A missing proxy trace, retry, destination mismatch, missing usage or
+incomplete backend measurement aborts the run. Cache-off probes require
+explicit zero hits for both tenants. Enabled phases retain the full cold,
+warm and cross-tenant checks. A slower median by itself cannot establish
+cause. Look for the same change in the relevant stage across repeats,
+then reverse the intervention and reproduce the original behavior.
+
+## Independent AIPerf replay on local fixtures
+
+The optional [AIPerf adapter](aiperf-adapter/) exercises the real ELIDA proxy
+and two loopback fixtures. Run it from the repository root on a private
+development host with uv, Python 3.12 and the Go toolchain. It installs the
+pinned AIPerf version in a disposable environment. The CLI receives a fresh
+lab-only key in its process arguments. Never substitute production credentials.
+
+```sh
+cd benchmarks/kv-cache
+export AP="$(mktemp -d)"
+uv venv --python 3.12 "$AP/venv"
+uv pip install --python "$AP/venv/bin/python" ./aiperf-adapter
+go build -tags kv_events,kv_diagnostics -o "$AP/elida" ../../cmd/elida
+go build -tags kv_events -o "$AP/fixture" fixture.go
+PYTHONPATH="$PWD" "$AP/venv/bin/python" -B aiperf-adapter/check.py
+```
+
+The check prints aggregate JSON for 32 four-turn sessions under four profiles.
+It compares response-paced and fixed-schedule prefix routing, forces the
+recorded fixed destinations, then verifies round-robin placement. Compare
+peak in-flight requests and actual send offsets before interpreting latency.
+The fixtures count words and this check cannot qualify a GPU profile.
+
+The loader uses structured messages and tools. AIPerf 0.15.0's raw-payload
+path dropped per-turn headers in local tests. Recheck the loader hook,
+session IDs and X-Backend assignments before upgrading. Remove the temporary
+directory named by `$AP` after testing.
+
 ## Stress and recovery checks
 
 After the timed trials, `--validate` starts a separate disposable pair.

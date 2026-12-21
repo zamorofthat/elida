@@ -760,8 +760,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var route *kvRoute
+	var lab kvLabTrace
 	if p.kv != nil && backend == routedBackend {
+		lab.begin()
 		route = p.chooseKV(r.WithContext(ctx), sess, backend, requestBody, clientModel, domainKey)
+		lab.decided()
 		if route != nil {
 			if route.backend == nil {
 				http.Error(w, "No eligible replica", http.StatusServiceUnavailable)
@@ -804,7 +807,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var obs *kvObservation
 	if route != nil || domain.mode != "" || (p.kv != nil && p.config.Backends[backend.Name].KVGroup != "" && r.URL.Path == "/v1/chat/completions") {
-		obs = &kvObservation{start: startTime, turn: session.CacheRoute{Mode: domain.mode, Domain: domain.fingerprint}}
+		obs = &kvObservation{lab: lab, start: startTime, turn: session.CacheRoute{Mode: domain.mode, Domain: domain.fingerprint}}
 		if backend != routedBackend && route == nil {
 			obs.turn.Reason = "failover"
 		}

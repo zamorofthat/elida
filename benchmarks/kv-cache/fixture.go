@@ -25,6 +25,7 @@ import (
 
 func main() {
 	stress := flag.Bool("stress", false, "limit cache and queue long requests")
+	cacheOff := flag.Bool("cache-off", false, "disable prefix reuse for diagnostic controls")
 	flag.Parse()
 	var busy atomic.Int64
 	var order [][32]byte
@@ -69,7 +70,7 @@ func main() {
 		for _, m := range req.Messages {
 			key = sha256.Sum256(append(key[:], m.Role+"\x00"+m.Content...))
 			total += len(strings.Fields(m.Content))
-			if cache[key] {
+			if !*cacheOff && cache[key] {
 				cached = total
 			}
 			if *stress && !cache[key] {
@@ -97,8 +98,8 @@ func main() {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n")
-		_, _ = fmt.Fprintf(w, "data: {\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n\ndata: [DONE]\n\n", total, cached)
+		_, _ = fmt.Fprint(w, "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n")
+		_, _ = fmt.Fprintf(w, "data: {\"object\":\"chat.completion.chunk\",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n\ndata: [DONE]\n\n", total, cached)
 	})
 	_, httpPort, err := net.SplitHostPort(ln.Addr().String())
 	if err != nil {
