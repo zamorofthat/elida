@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"elida/internal/config"
+	"elida/internal/policy"
 )
 
 type sentRequest struct {
@@ -924,6 +926,192 @@ func TestCrossFormatWholeReplyCountsWhatItLeavesOut(t *testing.T) {
 	if got := sess.Snapshot().TranslationDropped["reasoning"]; got != 1 {
 		t.Errorf("dropped = %v, want the reply's reasoning counted once", sess.Snapshot().TranslationDropped)
 	}
+}
+
+// TestCrossFormatTurnTen uses synthetic Claude Code traffic, not a captured
+// session. Only turn ten fails at the primary. Turn eleven tests the pin.
+func TestCrossFormatTurnTen(t *testing.T) {
+	for _, scenario := range []string{"messages", "stream", "unapproved", "reload"} {
+		t.Run(scenario, func(t *testing.T) {
+			allow := allowCrossFormat("fallback")
+			if scenario == "unapproved" {
+				allow = allowCrossFormat("other")
+			}
+			contentType, response := "application/json", openAIReply
+			if scenario == "stream" {
+				contentType, response = "text/event-stream", openAIToolStreamReply
+			}
+			p, primary, sent := crossPair(t, http.StatusOK, contentType, response, allow, approvedFallback)
+			if scenario == "reload" {
+				p.policy = policy.NewEngine(continuityRule("unrelated_marker"))
+			}
+			type message struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			}
+			var history []message
+			for turn := 1; turn <= 11; turn++ {
+				primary.down.Store(turn == 10)
+				if turn == 11 && scenario == "reload" {
+					p.policy.ReloadConfig(continuityRule("from the fallback"))
+				}
+				stream := scenario == "stream" && turn >= 10
+				req := claudeRequest(stream)
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				if turn == 1 {
+					if err := json.Unmarshal(body["messages"], &history); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var err error
+				body["messages"], err = json.Marshal(history)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := json.Marshal(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Body = io.NopCloser(bytes.NewReader(raw))
+				req.ContentLength = int64(len(raw))
+				w := serve(p, req)
+				if turn == 10 && scenario == "unapproved" {
+					s, _ := p.manager.Get("s1")
+					if w.Code != 529 || len(sent()) != 0 || len(s.Snapshot().FailoverEvents) != 0 {
+						t.Fatalf("unapproved destination: status %d, fallback calls %d", w.Code, len(sent()))
+					}
+					return
+				}
+				if turn == 11 && scenario == "reload" {
+					if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), "from the fallback") {
+						t.Fatalf("reloaded policy did not block pinned response: %d %s", w.Code, w.Body.String())
+					}
+					break
+				}
+				if w.Code != http.StatusOK {
+					t.Fatalf("turn %d: %d %s", turn, w.Code, w.Body.String())
+				}
+				if stream {
+					blocks := turnTenStreamBlocks(t, w.Body.String())
+					history = append(history, message{"assistant", blocks},
+						message{"user", json.RawMessage(`[{"type":"tool_result","tool_use_id":"call_1","content":"b.txt"}]`)})
+					continue
+				}
+				var reply struct {
+					Type, Role, Model string
+					Content           json.RawMessage
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil || reply.Type != "message" || reply.Role != "assistant" || len(reply.Content) == 0 || (turn >= 10 && (reply.Model != "claude-test" || !bytes.Contains(reply.Content, []byte("from the fallback")))) {
+					t.Fatalf("turn %d: invalid Anthropic message %s", turn, w.Body.String())
+				}
+				history = append(history, message{reply.Role, reply.Content}, message{"user", json.RawMessage(fmt.Sprintf(`"follow-up %d"`, turn))})
+			}
+			got := sent()
+			if len(primary.seen()) != 10 || len(got) != 2 {
+				t.Fatalf("primary calls %d, fallback calls %d", len(primary.seen()), len(got))
+			}
+			for i, r := range got {
+				checkTurnTenHistory(t, r, 10+i, scenario == "stream")
+			}
+			s, _ := p.manager.Get("s1")
+			events := s.Snapshot().FailoverEvents
+			if len(events) != 1 || !events[0].Translated || events[0].From != "primary" || events[0].To != "fallback" || events[0].Reason != "server_error" {
+				t.Fatalf("want one translated switch, got %+v", events)
+			}
+		})
+	}
+}
+
+func checkTurnTenHistory(t *testing.T, r sentRequest, turn int, stream bool) {
+	t.Helper()
+	var chat struct {
+		Messages []struct {
+			Role       string
+			Content    json.RawMessage
+			ToolCallID string `json:"tool_call_id"`
+			Calls      []struct {
+				ID       string
+				Function struct{ Name, Arguments string }
+			} `json:"tool_calls"`
+		}
+	}
+	if err := json.Unmarshal([]byte(r.body), &chat); err != nil {
+		t.Fatal(err)
+	}
+	m := chat.Messages
+	if len(m) != 4+2*(turn-1) {
+		t.Fatalf("turn %d: unexpected history %s", turn, r.body)
+	}
+	checkPair := func(i int, id, result string) {
+		t.Helper()
+		calls := m[i].Calls
+		if m[i].Role != "assistant" || len(calls) != 1 || calls[0].ID != id || calls[0].Function.Name != "Bash" || calls[0].Function.Arguments != `{"command":"ls"}` ||
+			m[i+1].Role != "tool" || m[i+1].ToolCallID != id || string(m[i+1].Content) != result {
+			t.Fatalf("turn %d: broken tool pair %s in %s", turn, id, r.body)
+		}
+	}
+	checkPair(2, "toolu_1", `"a.txt"`)
+	for n := 1; n < turn; n++ {
+		i := 4 + 2*(n-1)
+		if n == 10 && stream {
+			checkPair(i, "call_1", `"b.txt"`)
+			continue
+		}
+		if m[i].Role != "assistant" || string(m[i].Content) != `"from the fallback"` || m[i+1].Role != "user" || string(m[i+1].Content) != fmt.Sprintf(`"follow-up %d"`, n) {
+			t.Fatalf("turn %d: lost exchange %d in %s", turn, n, r.body)
+		}
+	}
+}
+
+// Reassemble the fixture's text and tool deltas just as a client would.
+func turnTenStreamBlocks(t *testing.T, body string) json.RawMessage {
+	t.Helper()
+	var text, args strings.Builder
+	var id, name, model, stop string
+	for line := range strings.SplitSeq(body, "\n") {
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		var event struct {
+			Message struct{ Model string }
+			Block   struct{ ID, Name, Type string } `json:"content_block"`
+			Delta   struct {
+				Text    string
+				Partial string `json:"partial_json"`
+				Stop    string `json:"stop_reason"`
+			}
+		}
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Message.Model != "" {
+			model = event.Message.Model
+		}
+		if event.Block.Type == "tool_use" {
+			id, name = event.Block.ID, event.Block.Name
+		}
+		if event.Delta.Stop != "" {
+			stop = event.Delta.Stop
+		}
+		text.WriteString(event.Delta.Text)
+		args.WriteString(event.Delta.Partial)
+	}
+	if model != "claude-test" || id != "call_1" || name != "Bash" || text.String() != "Looking." || args.String() != `{"command":"ls"}` ||
+		stop != "tool_use" || !strings.Contains(body, "event: message_stop") {
+		t.Fatalf("invalid Anthropic stream: %s", body)
+	}
+	blocks, err := json.Marshal([]map[string]any{
+		{"type": "text", "text": text.String()},
+		{"type": "tool_use", "id": id, "name": name, "input": json.RawMessage(args.String())},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return blocks
 }
 
 func TestLiveEventsCrossFormatFailover(t *testing.T) {
