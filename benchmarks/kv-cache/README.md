@@ -214,11 +214,12 @@ and salting. Requests retain their destinations. In-flight counts include
 waiting requests, so later decisions may differ between profiles.
 Production builds have no pacer. No delay is enabled in qualification.
 
-A replica passes the first two requests immediately. When two previous
-releases fall within 5 ms of entry, target a gap of 2 ms from the last
+At queue entry, count prior requests released on this replica that have
+yet to finish. Only plan a delay if at least four are still active and
+two recent releases fall within the 5 ms window. Keep every arrival in
+FIFO order even if it skips the timer. Target a gap of 2 ms from the last
 release. The planned wait is capped at 3.5 ms from queue entry, leaving
-1.5 ms for scheduling. Recent releases estimate arrival pressure even if
-a response has already completed. Canceled
+1.5 ms for scheduling. Queued requests do not count as active. Canceled
 waiters leave the FIFO without consuming a slot. Timer wake-up and scheduler
 delays can exceed 5 ms. Inspect actual waits and overshoot counts separately
 from client deadline misses. A completed run can contain overshoots.
@@ -228,9 +229,18 @@ Read `pacing.md` and `pacing.json` in the printed directory. Trace offsets
 the proxy request origin. `pace_wait_ns` measures actual wait and
 `pace_order` identifies release order per replica. Bursts count follow-ups
 behind at least three still-active dispatches to the same replica within
-5 ms. Context is the mean group size experienced by a prefill. Client
+5 ms. This outcome uses a different threshold from the timer decision. Context is the mean group size experienced by a prefill. Client
 time to first text includes the entire delay. The report keeps both
 controls separate and excludes comparisons affected by late sends.
+
+The diagnostic records `pace_active` at entry, `pace_head_us` on FIFO
+handoff, `pace_arm_us` immediately before creating the timer and
+`pace_wake_us` when the goroutine observes the timer. Arm and wake are
+zero for a skipped timer. The JSON counters `queue_over_5ms` and
+`timer_over_5ms` count waits already over 5 ms at handoff and waits
+that cross 5 ms between arm and wake, respectively. Other overhead and
+microsecond rounding can leave some nanosecond overshoots unattributed.
+A late wake alone cannot distinguish scheduler, timer or runtime delays.
 
 The [experiment plan](../../docs/proposals/kv-adaptive-pacing-plan.md)
 sets exploratory targets against round-robin per load. Each summary uses
@@ -238,7 +248,8 @@ the median of six paired percentage changes. Inspect the unpaced prefix
 comparisons and the separate fixed control for regressions. A completed
 run can miss performance targets. The ordinary qualification suite does
 not activate this diagnostic and cannot qualify adaptive pacing as shipped.
-The earlier constant-spacing experiment is reproducible at `040bf20`.
+The earlier constant-spacing and adaptive experiments are reproducible at
+`040bf20` and `7b92b76`, respectively.
 
 ## Matched revisions on one host
 

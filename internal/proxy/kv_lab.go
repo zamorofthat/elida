@@ -16,6 +16,10 @@ import (
 type kvLabTrace struct {
 	decisionStart time.Time
 	pacer         *labPacer
+	PaceActive    int64  `json:"pace_active"`
+	PaceHead      int64  `json:"pace_head_us"`
+	PaceArm       int64  `json:"pace_arm_us"`
+	PaceWake      int64  `json:"pace_wake_us"`
 	PaceEntry     int64  `json:"pace_entry_us"`
 	PaceTarget    int64  `json:"pace_target_us"`
 	PaceRelease   int64  `json:"pace_release_us"`
@@ -54,6 +58,9 @@ func kvLabDispatch(req *http.Request) error {
 func (t *kvLabTrace) firstText(start time.Time) { t.First = time.Since(start).Microseconds() }
 
 func (t *kvLabTrace) finish(start time.Time, id, replica, reason string) {
+	if t.pacer != nil && t.PaceOrder > 0 {
+		t.pacer.active.Add(-1)
+	}
 	suffix, ok := strings.CutPrefix(id, "alice:lab-")
 	if !ok {
 		return

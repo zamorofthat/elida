@@ -6,6 +6,7 @@ import pacing as p
 
 def row(order=1):
     return dict(replica="gpu-a", pace_entry_us=10, pace_target_us=3510,
+                pace_active=4, pace_head_us=20, pace_arm_us=23, pace_wake_us=5009,
                 pace_release_us=5011, pace_wait_ns=5001000, pace_order=order, dispatch_us=5020)
 
 
@@ -73,3 +74,13 @@ class PacingTests(unittest.TestCase):
             self.assertFalse(p.screen([dict(good, **{key: value})] * 6)["meets_targets"])
         for pairs in ([good] * 5, [good] * 5 + [None], [dict(good, rps=None)] * 6):
             self.assertIsNone(p.screen(pairs))
+
+    def test_pressure_and_timer_evidence(self):
+        for bad in (dict(pace_active=3), dict(pace_head_us=9), dict(pace_arm_us=19),
+                    dict(pace_wake_us=3509), dict(pace_wake_us=5012)):
+            with self.assertRaises(ValueError):
+                p.pacing_stats([dict(row(), **bad)], True)
+        queued = dict(row(), pace_head_us=5011, pace_arm_us=0, pace_wake_us=0)
+        stats = p.pacing_stats([dict(row(), pace_wake_us=5011), dict(queued, pace_order=2)], True)
+        self.assertEqual(stats["queue_over_5ms"], 1)
+        self.assertEqual(stats["timer_over_5ms"], 1)

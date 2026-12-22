@@ -32,6 +32,64 @@ All three loads missed the throughput target against round-robin. The fixed-dela
 
 ## 3. GPU decision and rollout
 
-- [ ] On a newly confirmed idle pair of H100 80 GB GPUs, verify hashes, pinned vLLM and Qwen snapshot and loopback bindings. Run the same matrix with `--gpu --pacing`. Save numeric traces, utilization and checksums locally. Exclude raw container logs and secrets. Verify teardown.
+- [x] On a newly confirmed idle pair of H100 80 GB GPUs, verify hashes, pinned vLLM and Qwen snapshot and loopback bindings. Run the same matrix with `--gpu --pacing`. Save numeric traces, utilization and checksums locally. Exclude raw container logs and secrets. Verify teardown.
 - [ ] Require zero cross-tenant hits with positive same-tenant controls, complete telemetry and no late fixed sends. At each concurrency require paired median changes versus round-robin of at least 30% fewer uncached tokens, at least 10% higher throughput, lower median TTFT and no p95 regression. Inspect individual rounds, actual waits above 5 ms, comparison with prefix and the fixed control before deciding. A simulation cannot qualify.
 - [ ] If the screen supports further work, port the candidate behind a disabled-by-default configuration in a separate change. Add metrics, dashboard, rollback and failover/isolation tests. Verify the qualification runner actually enables that candidate. Freeze it and run the [existing qualification gates](kv-routing-validation-plan.md#3-qualify-or-hold) before recommending promotion. Otherwise retain diagnostics and document failed criteria.
+
+
+## GPU result and next experiment
+
+On December 22, commit `7b92b76` completed 57 trials on two H100 80 GB
+GPUs. All 456 isolation probes passed, with no late fixed sends.
+The table gives the median of six paired changes against round-robin.
+Negative latency and token changes are improvements.
+
+| Workers | Median TTFT | P95 TTFT | Throughput | Uncached tokens | Screen |
+|---|---:|---:|---:|---:|---|
+| 8 | −1.09% | −22.71% | +6.38% | −37.18% | Missed throughput |
+| 16 | −7.93% | −10.97% | +10.49% | −37.80% | Met |
+| 32 | +0.28% | −14.62% | +7.56% | −31.67% | Missed median and throughput |
+
+**Hold promotion.** At 32 workers, pacing reduced bursts relative to
+ordinary prefix routing from 1,727 to 1,127, while round-robin saw 844.
+At 8 workers both prefix profiles saw just two bursts. Adding pacing
+increased median and p95 latency in all six low-load comparisons with
+unpaced prefix. Removing this cost alone may still miss the throughput goal.
+
+### Two long waits
+
+Both occurred in round 16, on first turns in different replica queues.
+Both planned 3.5 ms waits. Actual waits were 15.243 and 15.967 ms,
+with releases 93 µs apart on the proxy clock. Five other first turns
+spent 13.58–15.04 ms before entering pacing, during the same interval.
+This is consistent with a shared proxy delay. There is no runtime trace
+to identify its cause. Both overruns happened before upstream dispatch.
+
+### Candidate for local testing
+
+For each timed request, reconstruct earlier dispatches on its replica
+that had not finished at queue entry, using proxy timestamps. Among the
+165 planned waits at 8 workers, 164 had fewer than four such requests.
+The same filter would have excluded 74 of 926 at 16 workers and 59 of
+2,059 at 32 workers on those recorded arrivals. This retrospective count
+cannot predict changed arrival times.
+
+Test a minimum of four active prior releases at entry, preserving the
+existing FIFO, 2 ms spacing and 3.5 ms planned cap. Measure queue
+handoff, timer arm and wake separately. Check cancellation, completion
+and retry accounting before another hardware test. Keep the diagnostic
+disabled in production and report fixed-rate results separately.
+
+### Four-active-request rehearsal
+
+Two local simulations each completed 36,480 requests and 456 isolation
+probes. At 32 workers, follow-up bursts fell from 2,331 to 1,686 in
+the delayed fixture and from 533 to 352 in the fast fixture versus
+unpaced prefix. Neither simulation met the throughput target at any load.
+
+One delayed-fixture request took 8.118 ms to release. It reached the
+head in 1 µs and the timer was observed 6.567 ms after its target.
+The Go test suite ran concurrently during the early delayed trials.
+No fast-fixture waits exceeded 5 ms. Neither observation explains the
+earlier GPU event. Keep the candidate diagnostic-only. Repeat on the
+same hardware class before drawing conclusions about inference latency.

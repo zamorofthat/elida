@@ -47,19 +47,26 @@ def screen(changes):
 def pacing_stats(rows, enabled):
     orders = {}
     waits = []
-    caps = delayed = 0
+    caps = delayed = queue_over = timer_over = 0
     for r in rows:
-        fields = ("pace_entry_us", "pace_target_us", "pace_release_us", "pace_wait_ns", "pace_order")
+        fields = ("pace_entry_us", "pace_target_us", "pace_release_us", "pace_wait_ns", "pace_order",
+                  "pace_active", "pace_head_us", "pace_arm_us", "pace_wake_us")
         if any(type(r.get(k)) is not int for k in fields):
             raise ValueError("missing diagnostic pacing evidence")
-        entry, target, release, wait, order = (r[k] for k in fields)
+        entry, target, release, wait, order, active, head, arm, wake = (r[k] for k in fields)
         if not enabled:
-            if any((entry, target, release, wait, order)):
+            if any(r[k] for k in fields):
                 raise ValueError("pacing leaked into control")
             continue
         if (not 0 <= entry <= target <= release <= r["dispatch_us"] or target-entry > CAP_US
                 or wait < 0 or abs(wait-(release-entry)*1000) >= 1000 or order <= 0):
             raise ValueError("invalid pacing timeline")
+        if (active < 0 or (active < 4 and target > entry) or not entry <= head <= release
+                or (wake and not head <= arm <= target <= wake <= release)
+                or (not wake and arm)):
+            raise ValueError("invalid pressure or timer evidence")
+        queue_over += head-entry > 5000
+        timer_over += bool(wake and arm-entry <= 5000 < wake-entry)
         orders.setdefault(r["replica"], []).append(order)
         waits.append(wait)
         caps += target-entry == CAP_US
@@ -69,6 +76,7 @@ def pacing_stats(rows, enabled):
             raise ValueError("missing or duplicate pacing release")
     return dict(mean_wait_ms=statistics.mean(waits)/1e6 if waits else 0,
                 max_wait_ms=max(waits, default=0)/1e6, cap_hits=caps, delayed=delayed,
+                queue_over_5ms=queue_over, timer_over_5ms=timer_over,
                 overshoots=sum(w > 5000000 for w in waits))
 
 
@@ -95,7 +103,7 @@ def change(paced, control):
 
 def report(folder, data):
     pairs = []
-    lines = [f"# Adaptive KV pacing diagnostic · {data['kind']}", "", data["status"], "",
+    lines = [f"# Pressure-gated KV pacing diagnostic · {data['kind']}", "", data["status"], "",
              "Client time to first text includes the wait. Times in milliseconds.", "",
              "| Trace | Workers | p50 | p95 | req/s | Uncached | Switches | Bursts | Gap | Context | Wait mean | Wait max | >5 ms | Late |",
              "|---|" + "---:|"*13]
@@ -144,7 +152,7 @@ def run(args):
     binary = args.bin_dir/"elida"
     data = dict(status="incomplete", kind="simulation" if args.smoke else "GPU",
                 native=platform.python_version(), binary_sha256=build.sha(binary),
-                workload_sha256=build.WORKLOAD, gap_us=2000, cap_us=CAP_US, window_us=5000, recent_releases=2,
+                workload_sha256=build.WORKLOAD, gap_us=2000, cap_us=CAP_US, window_us=5000, recent_releases=2, min_active=4,
                 tolerance_ms=args.tolerance_ms, order=matrix(), trials=[])
     if hashlib.sha256(json.dumps(sessions, sort_keys=True).encode()).hexdigest() != build.WORKLOAD:
         raise ValueError("unexpected workload")

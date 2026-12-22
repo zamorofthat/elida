@@ -15,7 +15,7 @@ func TestLabPacingFIFO(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var p labPacer
 		start := time.Now()
-		var traces [5]kvLabTrace
+		var traces [7]kvLabTrace
 		for i := range traces {
 			go func() {
 				if err := p.wait(context.Background(), start, &traces[i]); err != nil {
@@ -26,8 +26,17 @@ func TestLabPacingFIFO(t *testing.T) {
 		}
 		time.Sleep(6 * time.Millisecond)
 		synctest.Wait()
-		for i, want := range []int64{0, 0, 2000, 3500, 3500} {
+		for i, want := range []int64{0, 0, 0, 0, 2000, 3500, 3500} {
 			tr := traces[i]
+			if i == 5 && (tr.PaceHead != 2000 || tr.PaceArm != 2000 || tr.PaceWake != 3500) {
+				t.Fatalf("FIFO handoff and timer not separated: %+v", tr)
+			}
+			if i == 6 && (tr.PaceHead != 3500 || tr.PaceWake != 0) {
+				t.Fatalf("expired target started another timer: %+v", tr)
+			}
+			if tr.PaceActive != int64(min(i, 4)) || (i < 4 && tr.PaceWake != 0) {
+				t.Fatalf("turn %d: queued requests counted as active or sparse turn timed: %+v", i, tr)
+			}
 			if tr.PaceEntry != 0 || tr.PaceTarget != want || tr.PaceRelease != want || tr.PaceOrder != i+1 {
 				t.Fatalf("turn %d: %+v", i, tr)
 			}
@@ -40,7 +49,7 @@ func TestLabPacingCancellation(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var p labPacer
 			start := time.Now()
-			for range 2 {
+			for range 4 {
 				if err := p.wait(t.Context(), start, &kvLabTrace{}); err != nil {
 					t.Fatal(err)
 				}
@@ -64,7 +73,7 @@ func TestLabPacingCancellation(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 			synctest.Wait()
-			if turns[cancelIndex].PaceOrder != 0 || turns[1-cancelIndex].PaceRelease != 2000 || turns[2].PaceRelease != 3500 {
+			if p.active.Load() != 6 || turns[cancelIndex].PaceOrder != 0 || turns[1-cancelIndex].PaceRelease != 2000 || turns[2].PaceRelease != 3500 {
 				t.Fatalf("canceled reservation consumed a slot: %+v", turns)
 			}
 		})
@@ -121,6 +130,11 @@ func TestLabPacingSparse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var p labPacer
 		start := time.Now()
+		for range 2 {
+			if err := p.wait(t.Context(), start, &kvLabTrace{}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		for i, step := range []time.Duration{0, 4 * time.Millisecond, time.Millisecond, 0} {
 			time.Sleep(step)
 			var tr kvLabTrace
@@ -129,6 +143,23 @@ func TestLabPacingSparse(t *testing.T) {
 			}
 			if want := []int64{0, 4000, 5000, 7000}[i]; tr.PaceRelease != want {
 				t.Fatalf("release %d at %d, want %d", i, tr.PaceRelease, want)
+			}
+		}
+	})
+}
+
+func TestLabPacingCompletionsClearPressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var p labPacer
+		start := time.Now()
+		for range 6 {
+			tr := kvLabTrace{pacer: &p}
+			if err := p.wait(t.Context(), start, &tr); err != nil {
+				t.Fatal(err)
+			}
+			tr.finish(start, "probe", "a", "load")
+			if tr.PaceRelease != 0 {
+				t.Fatalf("completed requests triggered a delay: %d", tr.PaceRelease)
 			}
 		}
 	})
