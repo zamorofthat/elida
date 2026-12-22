@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// OutcomeReporter grants access only to the named client's outcomes for
+// OutcomeReporter grants access only to the named client's outcomes and experiments for
 // this evaluator. Keys are independent of proxy and control credentials.
 type OutcomeReporter struct {
 	Client string `yaml:"client"`

@@ -48,9 +48,9 @@ func (b outcomeRequestBody) valid() bool {
 	return false
 }
 
-// This exact route uses a separate credential. Neither client nor evaluator
+// Reporting routes use a separate credential. Neither client nor evaluator
 // can be selected from the request. Never grant a reporter general control.
-func (h *Handler) handleOutcomes(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleReporter(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !h.authEnabled || h.apiKey == "" || len(h.outcomeReporters) == 0 {
 		http.Error(w, "Outcome reporting disabled", http.StatusForbidden)
@@ -73,6 +73,14 @@ func (h *Handler) handleOutcomes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Path == "/control/experiments" {
+		h.handleExperiments(w, r, reporter)
+		return
+	}
+	h.handleOutcomes(w, r, reporter)
+}
+
+func (h *Handler) handleOutcomes(w http.ResponseWriter, r *http.Request, reporter config.OutcomeReporter) {
 	var body outcomeRequestBody
 	var report *storage.TaskOutcome
 	switch r.Method {
@@ -84,7 +92,7 @@ func (h *Handler) handleOutcomes(w http.ResponseWriter, r *http.Request) {
 		}
 		body.ExecutionID = ids[0]
 	case http.MethodPost:
-		if !readOutcome(w, r, &body) {
+		if !readReport(w, r, &body, 4096) {
 			return
 		}
 		report = &body.TaskOutcome
@@ -109,12 +117,12 @@ func (h *Handler) handleOutcomes(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func readOutcome(w http.ResponseWriter, r *http.Request, body *outcomeRequestBody) bool {
+func readReport(w http.ResponseWriter, r *http.Request, body interface{ valid() bool }, maxBytes int64) bool {
 	if media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || media != "application/json" {
 		http.Error(w, "Expected application/json", http.StatusUnsupportedMediaType)
 		return false
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
 	dec.DisallowUnknownFields()
 	err := dec.Decode(body)
 	if err == nil {
@@ -125,9 +133,9 @@ func readOutcome(w http.ResponseWriter, r *http.Request, body *outcomeRequestBod
 	}
 	var size *http.MaxBytesError
 	if errors.As(err, &size) {
-		http.Error(w, "Outcome too large", http.StatusRequestEntityTooLarge)
+		http.Error(w, "Report too large", http.StatusRequestEntityTooLarge)
 	} else {
-		http.Error(w, "Invalid outcome", http.StatusBadRequest)
+		http.Error(w, "Invalid report", http.StatusBadRequest)
 	}
 	return false
 }

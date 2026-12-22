@@ -19,7 +19,7 @@ const DefaultRetentionInterval = time.Hour
 // RetentionPolicy says how long stored records are kept. A period of zero or
 // less keeps that class of record forever.
 type RetentionPolicy struct {
-	// HistoryDays covers session records, voice session records and TTS
+	// HistoryDays covers session records, voice session records, experiments and TTS
 	// request records.
 	HistoryDays int
 	// EventDays covers the event log, and with it the integrity roots
@@ -34,6 +34,7 @@ func (p RetentionPolicy) Enabled() bool {
 
 // RetentionResult counts the rows one sweep removed.
 type RetentionResult struct {
+	Experiments    int64
 	Sessions       int64
 	VoiceSessions  int64
 	TTSRequests    int64
@@ -43,7 +44,7 @@ type RetentionResult struct {
 
 // Total is the number of rows removed across all tables.
 func (r RetentionResult) Total() int64 {
-	return r.Sessions + r.VoiceSessions + r.TTSRequests + r.Events + r.IntegrityRoots
+	return r.Experiments + r.Sessions + r.VoiceSessions + r.TTSRequests + r.Events + r.IntegrityRoots
 }
 
 // SweepRetention deletes every record older than the policy allows and
@@ -59,6 +60,11 @@ func (s *SQLiteStore) SweepRetention(ctx context.Context, policy RetentionPolicy
 	if policy.HistoryDays > 0 {
 		cutoff := now.AddDate(0, 0, -policy.HistoryDays)
 		var err error
+		if result.Experiments, err = s.deleteInBatches(ctx,
+			`DELETE FROM experiments WHERE seq IN (
+				SELECT seq FROM experiments WHERE recorded_at < ? LIMIT ?)`, cutoff.UTC()); err != nil {
+			return result, fmt.Errorf("failed to sweep experiments: %w", err)
+		}
 		if result.Sessions, err = s.deleteInBatches(ctx,
 			`DELETE FROM sessions WHERE id IN (
 				SELECT id FROM sessions WHERE end_time < ? LIMIT ?)`, cutoff); err != nil {
@@ -195,6 +201,7 @@ func (s *SQLiteStore) RunRetention(ctx context.Context, policy RetentionPolicy, 
 func (s *SQLiteStore) sweepAndLog(ctx context.Context, policy RetentionPolicy) {
 	result, err := s.SweepRetention(ctx, policy)
 	attrs := []any{
+		"experiments", result.Experiments,
 		"sessions", result.Sessions,
 		"voice_sessions", result.VoiceSessions,
 		"tts_requests", result.TTSRequests,

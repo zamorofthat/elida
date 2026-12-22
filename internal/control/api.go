@@ -223,7 +223,7 @@ type Handler struct {
 // Option configures a Handler.
 type Option func(*Handler)
 
-// WithOutcomeReporters enables client-scoped task evaluation.
+// WithOutcomeReporters enables client-scoped outcomes and experiment history.
 func WithOutcomeReporters(reporters []config.OutcomeReporter) Option {
 	return func(h *Handler) { h.outcomeReporters = reporters }
 }
@@ -614,10 +614,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Reporter credentials authorize only this exact path. All other
+	// Reporter credentials authorize only these exact paths. All other
 	// control routes keep the existing administrator check below.
-	if r.URL.Path == "/control/outcomes" {
-		h.handleOutcomes(w, r)
+	if r.URL.Path == "/control/outcomes" || r.URL.Path == "/control/experiments" {
+		h.handleReporter(w, r)
 		return
 	}
 

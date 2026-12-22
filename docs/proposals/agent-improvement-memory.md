@@ -1,6 +1,6 @@
 # Agent improvement memory
 
-**Status** — Post-1.0 proposal. Phase 1 is an opt-in local outcome API. This work does not change the release candidate.
+**Status** — Post-1.0 proposal. Phases 1 and 2 are implemented on the feature branch as opt-in local APIs. This work does not change the release candidate.
 
 ## Purpose
 
@@ -25,6 +25,19 @@ A trusted runner gives each execution a fresh ID in the configured session heade
 Group results by recurring problem within the same client. Give every proposed change an immutable ID linked to a baseline, candidate revision, hypothesis, predicted effect, selection criteria, workload digest, observed results and reviewer decision. Preserve rejected changes. Keep raw traces in the customer's evidence store. Only approved, sanitized references belong in the experiment record.
 
 Start with the [matched KV experiment](kv-routing-validation-plan.md). Reconstruct the choice to reserve capacity before spilling a session. Record all workload profiles, switch counts, uncached tokens, latency and failed timing controls. Import historical evidence as a separate experiment source. Never fabricate sessions or scores to fit the phase 1 endpoint.
+
+See the [experiment API](../api.md#experiment-history-experimental-opt-in) and [offline importer](../../benchmarks/kv-cache/README.md#import-matched-experiments). Live experiments freeze a pair of verdicts from one reporter. Matched GPU replays have a distinct source and never create sessions. The reporter supplies the reviewer decision. Both kinds share a client, evaluator and problem history.
+
+### First case study
+
+The two archived comparisons cover 71,680 measured requests. Each row below compares builds within its own run. Switches count all four response-paced prefix trials. The p50 column is the median change in candidate first-token latency relative to its own round-robin control, measured per round. Positive values mean slower responses.
+
+| Attempt | Revisions | Switches | Candidate p50 | Decision |
+|---|---|---:|---:|---|
+| [Spread bursts](../../benchmarks/kv-cache/experiments/08-matched-3bc5300.json) | `142ec39` → `1701537` | 0 → 102 | −1.89% | Held. AIPerf missed 11 fixed sends, leaving two valid rounds out of four. |
+| [Reserve peer capacity](../../benchmarks/kv-cache/experiments/10-spill-gpu-abbd902.json) | `1701537` → `abbd902` | 79 → 32 | +14.27% | Held. All rounds were valid, but the latency target was missed. |
+
+The first attempt motivated a narrower spill rule. On the second run, the rule reduced switches and uncached tokens, but did not meet the 20% latency target. The shared revision gave different switch counts in separate runs. Comparing 102 directly with 32 would overstate the effect. Both decisions describe the historical qualification evidence and leave the routing configuration unchanged.
 
 ## Phase 3 — Compare revisions
 

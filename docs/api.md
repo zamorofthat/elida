@@ -340,7 +340,7 @@ control:
       key: "${ELIDA_CI_REPORTER_KEY}"
 ```
 
-The reporter name follows the client name rules. A client/name pair identifies an evaluator across key rotations. Each reporter can read the run counters for its client and only its own verdicts. Give distinct clients separate names and never reassign a name while its history remains. Run the agent with its named proxy key via `X-Elida-API-Key`. Shared proxy credentials and requests that bypass authentication through trusted networks lack a named identity.
+The reporter name follows the client name rules. A client/name pair identifies an evaluator across key rotations. Each reporter can read the run counters for its client and only its own verdicts and experiment history. Give distinct clients separate names and never reassign a name while its history remains. Run the agent with its named proxy key via `X-Elida-API-Key`. Shared proxy credentials and requests that bypass authentication through trusted networks lack a named identity.
 
 ### Read the run and report the result
 
@@ -386,6 +386,52 @@ Send one JSON object of at most 4,096 bytes. Unknown fields are rejected. Use op
 GET and POST return the session state, start time, duration in milliseconds, request and token counters, execution ID, client, evaluator and `outcome`. A pending verdict is `null`. After submission, `outcome` holds the evaluator-supplied fields and `recorded_at` gives the server timestamp. Missing measurements remain absent. An explicit zero stays zero.
 
 The first POST returns 201. An identical retry returns 200 with the original timestamp. A different result or a stale start time returns 409. Malformed input returns 400, an oversized body 413 and the wrong media type 415. A missing or invalid reporter key returns 401. The route returns 403 when disabled, 404 for unavailable, active or out-of-scope sessions, and 503 when the history store is unavailable. Session expiry under the storage retention policy also deletes outcomes.
+
+## Experiment history (experimental, opt-in)
+
+Use the [outcome reporter configuration](#configure-one-evaluator) above. A reporter can read and submit experiments only for its configured client and evaluator. The control administrator key and proxy key cannot access these endpoints. Protect the listener and the history database. Treat submitted decisions as claims from the reporter. They never trigger deployments or routing changes.
+
+### Record a decision
+
+POST a single JSON object to `/control/experiments` with the reporter bearer key. Use a stable `problem_id` for a recurring issue and a fresh `experiment_id` for each attempted change. The following example assumes the reporter has already recorded two outcomes.
+
+```json
+{
+  "experiment_id": "compile-1043",
+  "problem_id": "missing-build-output",
+  "source": "outcomes",
+  "baseline_revision": "git-2afbb31",
+  "candidate_revision": "git-71bfdf0",
+  "workload_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "change": "Compile before running tests.",
+  "hypothesis": "Tests need the generated files.",
+  "expected_effect": "The failing build passes.",
+  "selection_criteria": "Pass the same fixture on two runners.",
+  "decision": "held",
+  "reason": "One runner passed. Repeat on the second runner.",
+  "runs": {
+    "baseline": {"execution_id": "build-1042-1", "start_time": "2026-12-22T08:01:00Z"},
+    "candidate": {"execution_id": "build-1043-1", "start_time": "2026-12-22T08:17:00Z"}
+  }
+}
+```
+
+- Supply the real lowercase SHA-256 digest of the workload and the exact start times from the two outcome reads. IDs use the execution ID format. Revisions use the outcome label format and must differ.
+- For `outcomes`, both executions must be distinct, ended and evaluated by this reporter on the same task and evaluator version. Each revision must match that run's `config_version`. ELIDA snapshots the two verdicts as `baseline_outcome` and `candidate_outcome`. The reporter is responsible for checking workload equivalence.
+- Use `accepted`, `rejected`, `held` or `inconclusive`. For `kv_replay`, use the [offline evidence importer](../benchmarks/kv-cache/README.md#import-matched-experiments) instead of `runs`. Diagnostics cannot be marked accepted.
+- The five short annotations are required. Use at most 240 characters each, matching `[A-Za-z0-9][A-Za-z0-9 ._+,%()/=-]{0,239}`. Review them for sensitive information before submission. This character limit cannot detect a secret. Keep prompts, logs, traces, credentials and personal data out of these fields.
+- Send at most 32 KiB of JSON. Unknown fields are rejected. Creation returns 201. A matching retry returns 200 and the original `recorded_at` even if the execution IDs have since been reused. A conflicting submission or unavailable or mismatched pair returns 409. Other input and authorization errors follow the outcome endpoint.
+- Each experiment and its snapshots expire together under `storage.retention_days` measured from `recorded_at`. They can outlive the source sessions. The private evidence archive has its own retention rules.
+
+### Read previous attempts
+
+```sh
+auth="Authorization: Bearer ${ELIDA_CI_REPORTER_KEY:?missing outcome key}"
+curl -fsS -H "$auth" \
+  'http://127.0.0.1:9421/control/experiments?problem_id=kv-burst-spill&limit=10'
+```
+
+GET returns `{"experiments":[...]}` in reverse insertion order, including rejected and incomplete work. The default limit is 20 and the range is 1–50. If `next_before` is present, pass its value as `before` with the same problem ID to read the next page. Empty history returns an empty array. Unknown or out-of-scope cursors also return an empty array. Query keys must be unique.
 
 ## Live session events
 

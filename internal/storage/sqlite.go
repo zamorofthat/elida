@@ -523,6 +523,19 @@ func (s *SQLiteStore) migrate() error {
 		DELETE FROM session_outcomes WHERE session_id=OLD.id;
 	END;
 
+	CREATE TABLE IF NOT EXISTS experiments (
+		seq INTEGER PRIMARY KEY,
+		client TEXT NOT NULL,
+		evaluator TEXT NOT NULL,
+		experiment_id TEXT NOT NULL,
+		problem_id TEXT NOT NULL,
+		recorded_at DATETIME NOT NULL,
+		payload TEXT NOT NULL,
+		UNIQUE (client, evaluator, experiment_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_experiment_history ON experiments(client, evaluator, problem_id, seq);
+	CREATE INDEX IF NOT EXISTS idx_experiment_retention ON experiments(recorded_at);
+
 	-- Voice session CDR table
 	CREATE TABLE IF NOT EXISTS voice_sessions (
 		id TEXT PRIMARY KEY,

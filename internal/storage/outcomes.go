@@ -55,11 +55,22 @@ func (s *SQLiteStore) Outcome(ctx context.Context, client, evaluator, executionI
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	v, created, err := outcomeInTx(ctx, tx, client, evaluator, executionID, start, report)
+	if err != nil || !created {
+		return v, created, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return v, true, nil
+}
+
+func outcomeInTx(ctx context.Context, tx *sql.Tx, client, evaluator, executionID string, start time.Time, report *TaskOutcome) (*OutcomeView, bool, error) {
 	id := client + ":" + executionID
 	v := &OutcomeView{Client: client, Evaluator: evaluator, ExecutionID: executionID}
 	var prior sql.NullString
 	var reportedStart sql.NullTime
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
         SELECT s.start_time, s.state, s.duration_ms, s.request_count, s.tokens_in, s.tokens_out, s.tokens_cached,
                o.start_time, o.result, o.recorded_at
         FROM sessions s LEFT JOIN session_outcomes o ON
@@ -104,9 +115,6 @@ func (s *SQLiteStore) Outcome(ctx context.Context, client, evaluator, executionI
         INSERT OR REPLACE INTO session_outcomes(session_id,start_time,evaluator,result,recorded_at)
         SELECT id,start_time,?,?,? FROM sessions WHERE id=?`, evaluator, string(data), now, id)
 	if err != nil {
-		return nil, false, err
-	}
-	if err = tx.Commit(); err != nil {
 		return nil, false, err
 	}
 	v.Outcome, v.RecordedAt = report, &now
