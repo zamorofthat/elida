@@ -6,10 +6,13 @@ import sys
 
 
 def assess(rows, seconds, stall_at, stall, restart_at, restart_s, crashed, killed, active):
+    recovery_at = restart_at + restart_s + 30
+
     def in_fault(t):
         # A request can finish as late as the client's 120 second timeout.
-        return (stall_at - 10 <= t <= stall_at + stall + 130 or
-                restart_at - 10 <= t <= restart_at + restart_s + 30)
+        # Restarting the proxy also ends any outstanding stalled requests.
+        return (stall_at - 10 <= t <= min(stall_at + stall + 130, recovery_at) or
+                restart_at - 10 <= t <= recovery_at)
 
     if not rows or rows[-1]["kind"] != "summary":
         raise ValueError("missing final summary")
@@ -25,9 +28,17 @@ def assess(rows, seconds, stall_at, stall, restart_at, restart_s, crashed, kille
             steady.append(r)
             dropped += r["dropped"] - previous
         previous = r["dropped"]
+    if not any(r["elapsed_sec"] > recovery_at and r["sent"] > r["errors"] for r in steady):
+        raise ValueError("no successful interval after the restart")
+    # The last tick can race the duration timer. Include completions through
+    # worker shutdown, even when the last partial interval was never emitted.
+    tail_sent = summary["sent"] - sum(r["sent"] for r in intervals)
+    tail_errors = summary["errors"] - sum(r["errors"] for r in intervals)
+    if not 0 <= tail_errors <= tail_sent or summary["dropped"] < previous:
+        raise ValueError("summary disagrees with intervals")
     dropped += summary["dropped"] - previous
-    sent = sum(r["sent"] for r in steady)
-    errors = sum(r["errors"] for r in steady)
+    sent = sum(r["sent"] for r in steady) + tail_sent
+    errors = sum(r["errors"] for r in steady) + tail_errors
     if not sent or not summary["ok"] or summary["elapsed_sec"] < seconds:
         raise ValueError("no steady traffic or run ended early")
     if any(r.get("control_error") or not r.get("goroutines") for r in steady):

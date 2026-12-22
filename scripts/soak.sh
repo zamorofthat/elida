@@ -221,9 +221,17 @@ curl -fsS -m 10 -X POST "$control/control/sessions/soak-kill-check/kill" >/dev/n
 kill_status=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST "$proxy/v1/messages" -H 'X-Session-ID: soak-kill-check' \
   -H 'content-type: application/json' -d '{"model":"soak-model","messages":[{"role":"user","content":"hello"}]}')
 idle_seconds=$(seconds_of "$idle")
-echo "waiting $((idle_seconds * 2 + 10))s for idle sessions to expire..."
-sleep $((idle_seconds * 2 + 10))
-active_after=$(curl -fsS -m 10 "$control/control/stats" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["active"])')
+# The session manager checks timeouts every 30s. Allow a complete sweep
+# after the idle threshold, even when SOAK_IDLE is shorter than one sweep.
+echo "waiting for idle expiry (up to $((idle_seconds + 40))s)..."
+sleep "$idle_seconds"
+remaining=40
+while :; do
+  active_after=$(curl -fsS -m 10 "$control/control/stats" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["active"])')
+  [ "$active_after" != 0 ] && [ "$remaining" -gt 0 ] || break
+  sleep 1
+  remaining=$((remaining - 1))
+done
 
 python3 -I "$root/scripts/soak_report.py" "$out/soak.jsonl" "$total" "$stall_at" "$stall" \
   "$restart_at" "$restart_seconds" "$crashed" "$kill_status" "$active_after"
