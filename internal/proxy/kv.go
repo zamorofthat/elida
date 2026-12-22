@@ -32,6 +32,7 @@ type kvHint struct {
 	epoch      uint64
 }
 type kvRouter struct {
+	lab         labPacers
 	generation  uint64
 	eventCounts map[string]map[string]uint64
 	retryAfter  map[string]time.Time

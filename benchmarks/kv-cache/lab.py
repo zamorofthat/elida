@@ -158,6 +158,8 @@ def replicas(args, stress=False, *, diagnostic=False, cache_off=False):
             fixtures = []
             for letter in ("A", "B"):
                 cmd = [args.bin_dir / "fixture"] + (["--stress"] if stress else [])
+                if diagnostic and getattr(args, "fixture_delay", False):
+                    cmd.append("--pacing-delay")
                 if cache_off:
                     cmd.append("--cache-off")
                 proc = stack.enter_context(child(cmd, stdout=subprocess.PIPE))
@@ -221,6 +223,8 @@ def gateway(args, endpoints, mode, *, output=subprocess.DEVNULL):
 
     # Prevent an operator's usual ELIDA overrides and provider keys entering the lab.
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}
+    if getattr(args, "lab_pacing", False) and mode == "prefix":
+        env["ELIDA_LAB_PACING"] = "1"
     for key in ("KV_KEY_A", "KV_KEY_B", "LAB_CONTROL", "ELIDA_CACHE_SALT_SECRET"):
         env[key] = secrets.token_hex(32)
     with tempfile.TemporaryDirectory() as tmp:

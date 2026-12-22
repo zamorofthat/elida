@@ -205,6 +205,8 @@ jobs:
           python3 -B -m unittest discover -s scripts -p test_kv_bench.py
           python3 -B -m unittest discover -s benchmarks/kv-cache
           go test -tags kv_events ./internal/proxy -run '^TestKV'
+          # The default binary omits the lab queue and its cancellation path.
+          go test -race -tags kv_diagnostics -coverprofile=coverage-kv-diagnostics.out ./internal/proxy
           ./benchmarks/kv-cache/run.sh --smoke --validate --repeats 1
           ./benchmarks/kv-cache/run.sh --smoke --diagnose --cache-control --sessions 4 --turns 3 --tolerance-ms 100
 
@@ -229,7 +231,7 @@ jobs:
         if: matrix.coverage
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
-          files: coverage.out
+          files: coverage.out,coverage-kv-diagnostics.out
           fail_ci_if_error: false
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}

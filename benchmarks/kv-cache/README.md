@@ -178,6 +178,98 @@ path dropped per-turn headers in local tests. Recheck the loader hook,
 session IDs and X-Backend assignments before upgrading. Remove the temporary
 directory named by `$AP` after all tests and comparisons.
 
+## Per-replica pacing experiment
+
+Run these controls from the repository root. Both use the real gateway
+and two local fixtures. The first exercises overload. The second delays
+each fixture's first text by 60 ms and completion by another 60 ms to
+exercise response-paced traffic up to about 240 requests/s. Neither simulates
+GPU scheduling, so use these runs to check timing and accounting only.
+
+```sh
+./benchmarks/kv-cache/run.sh --smoke --pacing
+./benchmarks/kv-cache/run.sh --smoke --pacing --fixture-delay
+```
+
+On a separately approved, idle two-H100 80 GB host with the
+[pinned model and image](../../docs/proposals/kv-benchmark-reliability-spec.md)
+and the usual Compose prerequisites, run
+`./benchmarks/kv-cache/run.sh --gpu --pacing`. Verify the six loopback
+bindings and check container teardown. To use a prebuilt Linux diagnostic
+binary, run `python3 -B benchmarks/kv-cache/pacing.py --gpu --pacing --bin-dir /path/to/bin`
+where the directory contains `elida` built with `kv_events,kv_diagnostics`.
+Check the binary and harness hashes before running.
+
+At each of 8, 16 and 32 concurrent workers, six rounds cover all orderings
+of explicit round-robin, prefix routing and prefix with adaptive pacing.
+Round 19 uses 32 lanes at a fixed 160 requests/s. Each trial starts a new gateway,
+verifies tenant isolation on both replicas and measures 32 sessions of
+20 turns. That makes 36,480 measured requests plus 456 probes. The fixed
+control uses the usual 5 ms GPU or 20 ms fixture client tolerance.
+
+Only the paced profile sets `ELIDA_LAB_PACING=1` on the child gateway.
+Only an isolated first attempt with automatic routing and a synthetic
+`alice:lab-` session can wait. The queue runs after backend selection
+and salting. Requests retain their destinations. In-flight counts include
+waiting requests, so later decisions may differ between profiles.
+Production builds have no pacer. No delay is enabled in qualification.
+
+At FIFO insertion, the diagnostic snapshots prior releases, the number
+still active, and how many of the last two releases are less than 5 ms old.
+A request is eligible only with four or more active prior requests and
+two recent releases. A release during the queue wait cannot change this
+decision. At handoff, eligible requests target a 2 ms gap from the latest
+release. The 3.5 ms cap starts at arrival before acquiring the queue lock.
+It leaves 1.5 ms for scheduling. A request that skips its timer still waits
+for FIFO handoff. Queued requests do not count as active. Canceled
+waiters leave the FIFO without consuming a slot. Timer wake-up and scheduler
+delays can exceed 5 ms. Inspect actual waits and overshoot counts separately
+from client deadline misses. A completed run can contain overshoots.
+
+Read `pacing.md` and `pacing.json` in the printed directory. Trace offsets
+`pace_entry_us`, `pace_target_us`, `pace_release_us` and `dispatch_us` share
+the proxy request origin. `pace_wait_ns` measures actual wait and
+`pace_order` identifies release order per replica. Bursts count follow-ups
+behind at least three still-active dispatches to the same replica within
+5 ms. This outcome uses a different threshold from the timer decision.
+Context is the mean group size experienced by a prefill. Client
+time to first text includes the entire delay. The report keeps both
+controls separate and excludes comparisons affected by late sends.
+
+The diagnostic records `pace_prior`, `pace_active`, `pace_recent` (0–2)
+and `pace_eligible` at insertion. Within each replica, `pace_snapshot_ns`
+and `pace_release_ns` share a monotonic clock. Reconstruct arrival by
+subtracting `pace_wait_ns` from `pace_release_ns`. Use the first
+`pace_prior` releases for eligibility even when timestamps tie.
+Never compare these nanosecond timestamps across replicas.
+
+The diagnostic records `pace_head_us` on FIFO
+handoff, `pace_arm_us` immediately before creating the timer and
+`pace_wake_us` when the goroutine observes the timer. Arm and wake are
+zero for a skipped timer. The JSON counters `queue_over_5ms` and
+`timer_over_5ms` count waits already over 5 ms at handoff and waits
+that cross 5 ms between arm and wake, respectively. Other overhead and
+microsecond rounding can leave some nanosecond overshoots unattributed.
+A late wake alone cannot distinguish scheduler, timer or runtime delays.
+
+The report counts planned delays, armed timers and queue-only waits.
+A queue-only request entered behind an unreleased predecessor and used
+no timer. This can include a planned delay that expired in the queue.
+Each hashed trace includes `elapsed_s`. Divide its request count by that
+duration for the rate used in comparisons. Rounding is for display only.
+The JSON keys `screen` and `vs_prefix` report closed-loop paired medians
+and direction counts against round-robin and unpaced prefix respectively.
+Only the former has performance targets. Fixed comparisons stay separate.
+
+The [experiment plan](../../docs/proposals/kv-adaptive-pacing-plan.md)
+sets exploratory targets against round-robin per load. Each summary uses
+the median of six paired percentage changes. Inspect the unpaced prefix
+comparisons and the separate fixed control for regressions. A completed
+run can miss performance targets. The ordinary qualification suite does
+not activate this diagnostic and cannot qualify adaptive pacing as shipped.
+The earlier constant-spacing and adaptive experiments are reproducible at
+`040bf20` and `7b92b76`, respectively.
+
 ## Matched revisions on one host
 
 Run the adapter setup above first. Keep the same exported `AP` and Python

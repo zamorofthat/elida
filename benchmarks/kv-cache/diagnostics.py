@@ -346,11 +346,13 @@ def trial(args, endpoints, sessions, plan, mode, assigned, path, cache_off, *, d
 
     if policy == "prefix" and any(row["reason"] == "explicit" for row in rows):
         raise ValueError("automatic routing did not run")
-    path.write_text(json.dumps(dict(requests=rows, samples=samples, iterations=steps,
+    if not math.isfinite(elapsed) or elapsed <= 0:
+        raise ValueError("invalid trial duration")
+    path.write_text(json.dumps(dict(requests=rows, elapsed_s=elapsed, samples=samples, iterations=steps,
                                     before=before, after=after), allow_nan=False))
     summary = kv.summarize(rows)
     summary.update(mode=mode, trace=path.name, controls=controls,
-                   rps=round(len(rows) / elapsed, 2),
+                   elapsed_s=elapsed, rps=len(rows) / elapsed,
                    **schedule_stats,
                    **{k + "_p50": statistics.median(r[k] for r in rows)
                       for k in ("decision_us", "dispatch_us", "upstream_us", "first_us")})
