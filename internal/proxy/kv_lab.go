@@ -44,10 +44,10 @@ type kvLabTrace struct {
 }
 
 func (t *kvLabTrace) begin() { t.decisionStart = time.Now() }
-func (t *kvLabTrace) decided(route *kvRoute, sessionID string) {
+func (t *kvLabTrace) decided(pacers *labPacers, route *kvRoute, sessionID string) {
 	t.Decision = time.Since(t.decisionStart).Microseconds()
 	if route != nil && route.backend != nil && strings.HasPrefix(sessionID, "alice:lab-") && os.Getenv("ELIDA_LAB_PACING") == "1" {
-		t.pacer = route.k.lab.forReplica(route.backend.Name)
+		t.pacer = pacers.forReplica(route.backend.Name)
 	}
 }
 func kvLabDispatch(req *http.Request) error {

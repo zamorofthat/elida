@@ -764,7 +764,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.kv != nil && backend == routedBackend {
 		lab.begin()
 		route = p.chooseKV(r.WithContext(ctx), sess, backend, requestBody, clientModel, domainKey)
-		lab.decided(route, sess.ID)
+		lab.decided(&p.kv.lab, route, sess.ID)
 		if route != nil {
 			if route.backend == nil {
 				http.Error(w, "No eligible replica", http.StatusServiceUnavailable)

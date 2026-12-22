@@ -98,7 +98,7 @@ func (p *Proxy) sendAttempt(b *router.Backend, req *http.Request) (*http.Respons
 		out.Header.Del("Authorization")
 	}
 	out.Header.Set("Content-Type", "application/json")
-	if err := kvLabDispatch(req); err != nil {
+	if err = kvLabDispatch(req); err != nil {
 		_ = out.Body.Close()
 		return nil, err
 	}

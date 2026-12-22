@@ -88,7 +88,7 @@ func TestLabPacingScope(t *testing.T) {
 	clock := func(r *kvRoute, id string) *labPacer {
 		var tr kvLabTrace
 		tr.begin()
-		tr.decided(r, id)
+		tr.decided(&p.kv.lab, r, id)
 		return tr.pacer
 	}
 	t.Setenv("ELIDA_LAB_PACING", "")

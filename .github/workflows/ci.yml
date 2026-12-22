@@ -205,6 +205,7 @@ jobs:
           python3 -B -m unittest discover -s scripts -p test_kv_bench.py
           python3 -B -m unittest discover -s benchmarks/kv-cache
           go test -tags kv_events ./internal/proxy -run '^TestKV'
+          go test -race -tags kv_diagnostics ./internal/proxy -run '^TestLabPacing'
           ./benchmarks/kv-cache/run.sh --smoke --validate --repeats 1
           ./benchmarks/kv-cache/run.sh --smoke --diagnose --cache-control --sessions 4 --turns 3 --tolerance-ms 100
 

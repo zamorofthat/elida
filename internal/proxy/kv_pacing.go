@@ -23,7 +23,11 @@ type labPacers struct{ byReplica sync.Map }
 
 func (q *labPacers) forReplica(name string) *labPacer {
 	p, _ := q.byReplica.LoadOrStore(name, new(labPacer))
-	return p.(*labPacer)
+	pacer, ok := p.(*labPacer)
+	if !ok {
+		panic("kv diagnostics: invalid replica pacer")
+	}
+	return pacer
 }
 
 type labPacer struct {
@@ -64,7 +68,11 @@ func (p *labPacer) wait(ctx context.Context, start time.Time, tr *kvLabTrace) er
 		head := p.queue.Front() == item
 		p.queue.Remove(item)
 		if head && p.queue.Len() > 0 {
-			close(p.queue.Front().Value.(chan struct{}))
+			next, ok := p.queue.Front().Value.(chan struct{})
+			if !ok {
+				panic("kv diagnostics: invalid queue entry")
+			}
+			close(next)
 		}
 		p.mu.Unlock()
 	}()
