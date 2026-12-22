@@ -36,6 +36,9 @@ func TestCapturedTraffic(t *testing.T) {
 		if err := json.Unmarshal(scanner.Bytes(), &c); err != nil {
 			t.Fatalf("line %d: %v", line, err)
 		}
+		if c.Format != "anthropic" && c.Format != "openai" {
+			t.Fatalf("line %d: unsupported capture format", line)
+		}
 		cutShort := func(s string) bool { return strings.HasSuffix(s, "[truncated]") }
 		if c.Request != "" && !cutShort(c.Request) {
 			requests++
@@ -48,6 +51,9 @@ func TestCapturedTraffic(t *testing.T) {
 	}
 	if err := scanner.Err(); err != nil {
 		t.Fatal(err)
+	}
+	if requests == 0 || streams == 0 {
+		t.Fatalf("incomplete replay: %d requests, %d reply streams", requests, streams)
 	}
 	t.Logf("%d requests and %d reply streams translated; dropped from requests: %v", requests, streams, dropped)
 }

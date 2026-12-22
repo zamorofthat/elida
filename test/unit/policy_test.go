@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"elida/internal/policy"
@@ -1217,38 +1218,38 @@ func TestComputeRiskCurve_Decay(t *testing.T) {
 }
 
 func TestComputeRiskCurve_ActionThresholds(t *testing.T) {
-	engine := policy.NewEngine(policy.Config{
-		Enabled: true,
-		Mode:    "enforce",
-		Rules: []policy.Rule{
-			{Name: "test_rule", Type: "content_match", Patterns: []string{"bad_pattern"}, Severity: "critical", Action: "flag"},
-		},
-		RiskLadder: policy.RiskLadderConfig{
+	synctest.Test(t, func(t *testing.T) {
+		engine := policy.NewEngine(policy.Config{
 			Enabled: true,
-			Thresholds: []policy.RiskThreshold{
-				{Score: 10, Action: "warn"},
-				{Score: 30, Action: "throttle"},
+			Mode:    "enforce",
+			Rules: []policy.Rule{
+				{Name: "test_rule", Type: "content_match", Patterns: []string{"bad_pattern"}, Severity: "critical", Action: "flag"},
 			},
-		},
+			RiskLadder: policy.RiskLadderConfig{
+				Enabled: true,
+				Thresholds: []policy.RiskThreshold{
+					{Score: 10, Action: "warn"},
+					{Score: 30, Action: "throttle"},
+				},
+			},
+		})
+
+		// Separate the first sample from later events without depending on wall time.
+		for range 5 {
+			engine.EvaluateRequestContent("threshold-test", `{"messages":[{"role":"user","content":"bad_pattern"}]}`)
+			time.Sleep(time.Millisecond)
+		}
+		points := engine.ComputeRiskCurve("threshold-test")
+		if len(points) < 2 {
+			t.Fatalf("expected an initial and a current point, got %d", len(points))
+		}
+		if first := points[0]; first.Score != 10 || first.Action != "warn" {
+			t.Fatalf("expected a warning after the first violation, got %+v", first)
+		}
+		if last := points[len(points)-1]; last.Score < 30 || last.Action != "throttle" {
+			t.Fatalf("expected throttling after five violations, got %+v", last)
+		}
 	})
-
-	// Trigger multiple violations to accumulate score above 30
-	for i := 0; i < 5; i++ {
-		engine.EvaluateRequestContent("threshold-test", `{"messages":[{"role":"user","content":"bad_pattern"}]}`)
-	}
-
-	points := engine.ComputeRiskCurve("threshold-test")
-	if points == nil {
-		t.Fatal("expected points")
-	}
-
-	// First point should have high score → throttle action
-	if points[0].Score < 30 {
-		t.Skipf("score decayed below threshold: %f", points[0].Score)
-	}
-	if points[0].Action != "throttle" {
-		t.Errorf("expected action=throttle at score %f, got %s", points[0].Score, points[0].Action)
-	}
 }
 
 // ============================================================
