@@ -15,8 +15,10 @@ else
 fi
 
 fail=0
-for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
-  line=$(grep -E "  elida_[^ ]*_${platform}\.tar\.gz\$" "$sums" || true)
+for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64; do
+  ext='tar\.gz'
+  if [ "$platform" = windows_amd64 ]; then ext=zip; fi
+  line=$(grep -E "  elida_[^ ]*_${platform}\.${ext}\$" "$sums" || true)
   if [ -z "$line" ]; then
     echo "checksums.txt lists no archive for $platform" >&2
     fail=1
@@ -41,7 +43,7 @@ if [ -z "$cask" ]; then
   echo "no Homebrew cask (Casks/elida.rb) was generated" >&2
   fail=1
 else
-  for want in 'binary "elida"' 'com.apple.quarantine' 'elida init && elida start' 'uninstall launchctl:' '"com.elida.proxy"' '/bin/elida", args: ["start"]'; do
+  for want in 'postflight_steps do' 'if_path_exists "~/.elida/config.yaml"' 'binary "elida"' 'com.apple.quarantine' 'elida init && elida start' 'uninstall launchctl:' '"com.elida.proxy"' '/bin/elida", args: ["start"]'; do
     if grep -qF "$want" "$cask"; then
       echo "ok  cask has: $want"
     else
