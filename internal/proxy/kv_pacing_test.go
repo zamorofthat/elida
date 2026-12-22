@@ -26,7 +26,7 @@ func TestLabPacingFIFO(t *testing.T) {
 		}
 		time.Sleep(6 * time.Millisecond)
 		synctest.Wait()
-		for i, want := range []int64{0, 2000, 4000, 5000, 5000} {
+		for i, want := range []int64{0, 0, 2000, 3500, 3500} {
 			tr := traces[i]
 			if tr.PaceEntry != 0 || tr.PaceTarget != want || tr.PaceRelease != want || tr.PaceOrder != i+1 {
 				t.Fatalf("turn %d: %+v", i, tr)
@@ -40,8 +40,10 @@ func TestLabPacingCancellation(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var p labPacer
 			start := time.Now()
-			if err := p.wait(t.Context(), start, &kvLabTrace{}); err != nil {
-				t.Fatal(err)
+			for range 2 {
+				if err := p.wait(t.Context(), start, &kvLabTrace{}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var turns [3]kvLabTrace
 			var errs [3]error
@@ -62,7 +64,7 @@ func TestLabPacingCancellation(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 			synctest.Wait()
-			if turns[cancelIndex].PaceOrder != 0 || turns[1-cancelIndex].PaceRelease != 2000 || turns[2].PaceRelease != 4000 {
+			if turns[cancelIndex].PaceOrder != 0 || turns[1-cancelIndex].PaceRelease != 2000 || turns[2].PaceRelease != 3500 {
 				t.Fatalf("canceled reservation consumed a slot: %+v", turns)
 			}
 		})
@@ -111,6 +113,23 @@ func TestLabPacingFirstAttemptOnly(t *testing.T) {
 		}
 		if obs.lab.Attempts != 2 || obs.lab.PaceOrder != 1 || time.Since(obs.start) != 0 {
 			t.Fatal("fallback consumed another slot")
+		}
+	})
+}
+
+func TestLabPacingSparse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var p labPacer
+		start := time.Now()
+		for i, step := range []time.Duration{0, 4 * time.Millisecond, time.Millisecond, 0} {
+			time.Sleep(step)
+			var tr kvLabTrace
+			if err := p.wait(t.Context(), start, &tr); err != nil {
+				t.Fatal(err)
+			}
+			if want := []int64{0, 4000, 5000, 7000}[i]; tr.PaceRelease != want {
+				t.Fatalf("release %d at %d, want %d", i, tr.PaceRelease, want)
+			}
 		}
 	})
 }

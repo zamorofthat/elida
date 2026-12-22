@@ -5,17 +5,20 @@ import pacing as p
 
 
 def row(order=1):
-    return dict(replica="gpu-a", pace_entry_us=10, pace_target_us=5010,
+    return dict(replica="gpu-a", pace_entry_us=10, pace_target_us=3510,
                 pace_release_us=5011, pace_wait_ns=5001000, pace_order=order, dispatch_us=5020)
 
 
 class PacingTests(unittest.TestCase):
     def test_order(self):
         order = p.matrix()
-        self.assertEqual(len(order), 21)
-        self.assertEqual({tuple(t["profile"] for t in order[i:i+3]) for i in range(0,18,3)},
-                         set(itertools.permutations(["baseline","prefix","paced"])))
-        self.assertTrue(all(t["fixed"] == (i >= 18) for i,t in enumerate(order)))
+        self.assertEqual(len(order), 57)
+        for workers in (8, 16, 32):
+            block = [t for t in order if t["workers"] == workers and not t["fixed"]]
+            self.assertEqual(len(block), 18)
+            self.assertEqual({tuple(t["profile"] for t in block[i:i+3]) for i in range(0, 18, 3)},
+                         set(itertools.permutations(["baseline", "prefix", "paced"])))
+        self.assertTrue(all(t["fixed"] == (i >= 54) for i,t in enumerate(order)))
 
     def test_timer_overshoot_is_visible(self):
         stats = p.pacing_stats([row(), dict(row(), replica="gpu-b"), row(2)], True)
@@ -24,8 +27,8 @@ class PacingTests(unittest.TestCase):
         self.assertEqual(stats["cap_hits"], 3)
 
     def test_reject_malformed_traces(self):
-        for rows in ([row(),row()], [row(2)], [dict(row(), pace_target_us=5011)],
-                     [dict(row(), pace_release_us=5009)], [dict(row(), dispatch_us=5000)],
+        for rows in ([row(),row()], [row(2)], [dict(row(), pace_target_us=3511)],
+                     [dict(row(), pace_release_us=3509)], [dict(row(), dispatch_us=5000)],
                      [dict(row(), pace_wait_ns=0)], [{}]):
             with self.assertRaises(ValueError):
                 p.pacing_stats(rows, True)
@@ -62,3 +65,11 @@ class PacingTests(unittest.TestCase):
                 yield SimpleNamespace(stdout=SimpleNamespace(readline=lambda: b"123 456"), kill=None)
             with patch.object(p.lab, "child", child), p.lab.replicas(args, diagnostic=True):
                 pass
+
+    def test_screen_requires_all_six_pairs_at_each_load(self):
+        good = dict(p50_ms=-1, p95_ms=0, rps=10, uncached_tokens=-30)
+        self.assertTrue(p.screen([good] * 6)["meets_targets"])
+        for key, value in dict(p50_ms=0, p95_ms=.01, rps=9.99, uncached_tokens=-29.99).items():
+            self.assertFalse(p.screen([dict(good, **{key: value})] * 6)["meets_targets"])
+        for pairs in ([good] * 5, [good] * 5 + [None], [dict(good, rps=None)] * 6):
+            self.assertIsNone(p.screen(pairs))

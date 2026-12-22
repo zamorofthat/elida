@@ -11,7 +11,8 @@ import (
 
 const (
 	labGap       = 2 * time.Millisecond
-	labWaitLimit = 5 * time.Millisecond
+	labWaitLimit = 3500 * time.Microsecond
+	labWindow    = 5 * time.Millisecond
 )
 
 // One queue per configured replica in this gateway. No routing state is
@@ -25,10 +26,10 @@ func (q *labPacers) forReplica(name string) *labPacer {
 }
 
 type labPacer struct {
-	mu    sync.Mutex
-	queue list.List
-	last  time.Time
-	order int
+	mu             sync.Mutex
+	queue          list.List
+	previous, last time.Time
+	order          int
 }
 
 func (p *labPacer) wait(ctx context.Context, start time.Time, tr *kvLabTrace) error {
@@ -57,9 +58,10 @@ func (p *labPacer) wait(ctx context.Context, start time.Time, tr *kvLabTrace) er
 		return ctx.Err()
 	case <-ready:
 	}
-	// The handoff channel synchronizes access to last and order.
+	// The handoff channel synchronizes release history and order.
+	// Two recent releases signal pressure. Sparse pairs pass immediately.
 	target := entry
-	if next := p.last.Add(labGap); next.After(entry) {
+	if next := p.last.Add(labGap); entry.Sub(p.previous) < labWindow && next.After(entry) {
 		target = next
 	}
 	if limit := entry.Add(labWaitLimit); target.After(limit) {
@@ -78,7 +80,7 @@ func (p *labPacer) wait(ctx context.Context, start time.Time, tr *kvLabTrace) er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	p.last = time.Now()
+	p.previous, p.last = p.last, time.Now()
 	p.order++
 	tr.PaceOrder = p.order
 	tr.PaceRelease = p.last.Sub(start).Microseconds()

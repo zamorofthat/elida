@@ -183,7 +183,7 @@ directory named by `$AP` after all tests and comparisons.
 Run these controls from the repository root. Both use the real gateway
 and two local fixtures. The first exercises overload. The second delays
 each fixture's first text by 60 ms and completion by another 60 ms to
-exercise response-paced traffic near 240 requests/s. Neither simulates
+exercise response-paced traffic up to about 240 requests/s. Neither simulates
 GPU scheduling, so use these runs to check timing and accounting only.
 
 ```sh
@@ -200,11 +200,11 @@ binary, run `python3 -B benchmarks/kv-cache/pacing.py --gpu --pacing --bin-dir /
 where the directory contains `elida` built with `kv_events,kv_diagnostics`.
 Check the binary and harness hashes before running.
 
-Each of six rounds uses a different ordering of explicit round-robin,
-prefix routing, and prefix routing with pacing. Round seven is a separate
-fixed-rate control at 160 requests/s. Each trial starts a new gateway,
+At each of 8, 16 and 32 concurrent workers, six rounds cover all orderings
+of explicit round-robin, prefix routing and prefix with adaptive pacing.
+Round 19 uses 32 lanes at a fixed 160 requests/s. Each trial starts a new gateway,
 verifies tenant isolation on both replicas and measures 32 sessions of
-20 turns. That makes 13,440 measured requests plus 168 probes. The fixed
+20 turns. That makes 36,480 measured requests plus 456 probes. The fixed
 control uses the usual 5 ms GPU or 20 ms fixture client tolerance.
 
 Only the paced profile sets `ELIDA_LAB_PACING=1` on the child gateway.
@@ -214,8 +214,11 @@ and salting. Requests retain their destinations. In-flight counts include
 waiting requests, so later decisions may differ between profiles.
 Production builds have no pacer. No delay is enabled in qualification.
 
-The target is 2 ms between releases on the same replica. Cap the planned
-wait at 5 ms even when the previous release was more recent. Canceled
+A replica passes the first two requests immediately. When two previous
+releases fall within 5 ms of entry, target a gap of 2 ms from the last
+release. The planned wait is capped at 3.5 ms from queue entry, leaving
+1.5 ms for scheduling. Recent releases estimate arrival pressure even if
+a response has already completed. Canceled
 waiters leave the FIFO without consuming a slot. Timer wake-up and scheduler
 delays can exceed 5 ms. Inspect actual waits and overshoot counts separately
 from client deadline misses. A completed run can contain overshoots.
@@ -229,10 +232,13 @@ behind at least three still-active dispatches to the same replica within
 time to first text includes the entire delay. The report keeps both
 controls separate and excludes comparisons affected by late sends.
 
-Look for consistent p50 improvement over unpaced prefix, no worse p95
-and at least 95% of control throughput. Check switches, uncached tokens
-and the fixed-rate control for regressions. A diagnostic cannot promote
-routing or change production defaults.
+The [experiment plan](../../docs/proposals/kv-adaptive-pacing-plan.md)
+sets exploratory targets against round-robin per load. Each summary uses
+the median of six paired percentage changes. Inspect the unpaced prefix
+comparisons and the separate fixed control for regressions. A completed
+run can miss performance targets. The ordinary qualification suite does
+not activate this diagnostic and cannot qualify adaptive pacing as shipped.
+The earlier constant-spacing experiment is reproducible at `040bf20`.
 
 ## Matched revisions on one host
 

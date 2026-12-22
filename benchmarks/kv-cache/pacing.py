@@ -22,10 +22,26 @@ PROFILES = ("baseline", "prefix", "paced")
 METRICS = ("p50_ms", "p95_ms", "rps", "uncached_tokens")
 
 
+LOADS = (8, 16, 32)
+CAP_US = 3500
+
+
 def matrix():
-    order = list(itertools.permutations(PROFILES))
-    return [dict(round=n, profile=profile, fixed=n > len(order))
-            for n, profiles in enumerate(order + [PROFILES], 1) for profile in profiles]
+    rounds = [(workers, profiles, False) for workers in LOADS
+              for profiles in itertools.permutations(PROFILES)]
+    rounds.append((32, PROFILES, True))
+    return [dict(round=n, workers=workers, profile=profile, fixed=fixed)
+            for n, (workers, profiles, fixed) in enumerate(rounds, 1) for profile in profiles]
+
+
+def screen(changes):
+    """Screen six paired percentage changes at one load. Never certify a build."""
+    if len(changes) != 6 or any(not c or any(c.get(k) is None for k in METRICS) for c in changes):
+        return None
+    med = {k: statistics.median(c[k] for c in changes) for k in METRICS}
+    meets = (med["p50_ms"] < 0 and med["p95_ms"] <= 0 and med["rps"] >= 10
+             and med["uncached_tokens"] <= -30)
+    return dict(median_pct=med, meets_targets=meets)
 
 
 def pacing_stats(rows, enabled):
@@ -41,12 +57,12 @@ def pacing_stats(rows, enabled):
             if any((entry, target, release, wait, order)):
                 raise ValueError("pacing leaked into control")
             continue
-        if (not 0 <= entry <= target <= release <= r["dispatch_us"] or target-entry > 5000
+        if (not 0 <= entry <= target <= release <= r["dispatch_us"] or target-entry > CAP_US
                 or wait < 0 or abs(wait-(release-entry)*1000) >= 1000 or order <= 0):
             raise ValueError("invalid pacing timeline")
         orders.setdefault(r["replica"], []).append(order)
         waits.append(wait)
-        caps += target-entry == 5000
+        caps += target-entry == CAP_US
         delayed += target > entry
     for seq in orders.values():
         if sorted(seq) != list(range(1, len(seq)+1)):
@@ -74,19 +90,19 @@ def burst_count(rows):
 def change(paced, control):
     if not d.comparable(paced, control):
         return None
-    return {k: 100*(paced[k]/control[k]-1) if control[k] else None for k in METRICS}
+    return {k: 100*(paced[k]-control[k])/control[k] if control[k] else None for k in METRICS}
 
 
 def report(folder, data):
     pairs = []
-    lines = ["# KV pacing diagnostic · unscored", "", data["status"], "",
+    lines = [f"# Adaptive KV pacing diagnostic · {data['kind']}", "", data["status"], "",
              "Client time to first text includes the wait. Times in milliseconds.", "",
-             "| Trace | p50 | p95 | req/s | Uncached | Switches | Bursts | Gap | Context | Wait mean | Wait max | >5 ms | Late |",
-             "|---|" + "---:|"*12]
+             "| Trace | Workers | p50 | p95 | req/s | Uncached | Switches | Bursts | Gap | Context | Wait mean | Wait max | >5 ms | Late |",
+             "|---|" + "---:|"*13]
     groups = {}
     for t in data["trials"]:
         groups.setdefault(t["round"], {})[t["profile"]] = t
-        values = [t[k] for k in METRICS] + [t["switches"], t["bursts"], t["gap_us"]/1000, t["context_mean"],
+        values = [t["workers"]] + [t[k] for k in METRICS] + [t["switches"], t["bursts"], t["gap_us"]/1000, t["context_mean"],
                   t["mean_wait_ms"], t["max_wait_ms"], t["overshoots"], t["late"]]
         lines.append(f'| {t["trace"]} | ' + " | ".join(map(paired.display, values)) + " |")
     lines += ["", "## Paced prefix relative to each control (%)", "",
@@ -97,10 +113,22 @@ def report(folder, data):
         for control in ("baseline", "prefix"):
             delta = change(group["paced"], group[control])
             name = "Fixed 160" if group["paced"]["fixed"] else str(n)
-            pairs.append(dict(round=n, fixed=group["paced"]["fixed"], control=control, change_pct=delta))
+            pairs.append(dict(round=n, workers=group["paced"]["workers"], fixed=group["paced"]["fixed"], control=control, change_pct=delta))
             values = [paired.display(delta[k]) for k in METRICS] if delta else ["excluded"]*4
             lines.append(f'| {name} | {control} | ' + " | ".join(values) + " |")
     data["comparisons"] = pairs
+    data["screen"] = {}
+    lines += ["", "## Closed-loop median changes vs round-robin (%)",
+              "", "Diagnostic only. Review the fixed control and individual rounds separately.", "",
+              "| Workers | p50 | p95 | req/s | Uncached | Targets |", "|---|---:|---:|---:|---:|---|"]
+    for workers in LOADS:
+        result = screen([p["change_pct"] for p in pairs if p["workers"] == workers
+                         and not p["fixed"] and p["control"] == "baseline"])
+        data["screen"][workers] = result
+        if result:
+            values = [paired.display(result["median_pct"][k]) for k in METRICS]
+            verdict = "met" if result["meets_targets"] else "missed"
+            lines.append(f"| {workers} | " + " | ".join(values) + f" | {verdict} |")
     for name, content in [("pacing.json", json.dumps(data, indent=2, allow_nan=False)),
                           ("pacing.md", "\n".join(lines))]:
         tmp = folder/(name+".tmp")
@@ -111,13 +139,12 @@ def report(folder, data):
 def run(args):
     os.environ["no_proxy"] = "127.0.0.1,localhost"
     sessions = lab.agents(32, 20)
-    plan = d.schedule(sessions, 32, 200)
     args.tolerance_ms = 20 if args.smoke else 5
     args.pinned_image, args.snapshot = build.IMAGE, build.SNAPSHOT
     binary = args.bin_dir/"elida"
     data = dict(status="incomplete", kind="simulation" if args.smoke else "GPU",
                 native=platform.python_version(), binary_sha256=build.sha(binary),
-                workload_sha256=build.WORKLOAD, gap_us=2000, cap_us=5000,
+                workload_sha256=build.WORKLOAD, gap_us=2000, cap_us=CAP_US, window_us=5000, recent_releases=2,
                 tolerance_ms=args.tolerance_ms, order=matrix(), trials=[])
     if hashlib.sha256(json.dumps(sessions, sort_keys=True).encode()).hexdigest() != build.WORKLOAD:
         raise ValueError("unexpected workload")
@@ -144,6 +171,7 @@ def run(args):
             paired.check_stack(endpoints, args.smoke)
             if build.sha(binary) != data["binary_sha256"]:
                 raise ValueError("binary changed during experiment")
+            plan = d.schedule(sessions, spec["workers"], 200)
             args.lab_pacing = spec["profile"] == "paced"
             policy = "baseline" if spec["profile"] == "baseline" else "prefix"
             mode = policy if spec["fixed"] else "closed-"+policy
