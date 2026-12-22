@@ -1,5 +1,7 @@
 # Adaptive KV pacing implementation plan
 
+**Current status** — The [entry-time fix and benchmark checks](kv-pressure-pacing-review.md#local-verification) passed local verification at `c5cbdfc`. Keep production promotion on hold pending the separate GPU diagnostic and qualification.
+
 **Goal** Decide whether pacing improves bursty agent traffic enough to justify an opt-in production change.
 
 **Architecture** Keep the FIFO after routing and salting in the diagnostic Go binary. Use a Python replay on two replicas with unchanged prompt identities and fresh gateways. Follow the [benchmark reliability specification](kv-benchmark-reliability-spec.md). This experiment supplements the existing promotion gates.
