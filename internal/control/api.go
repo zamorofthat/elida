@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime/metrics"
 	"sort"
 	"strconv"
 	"strings"
@@ -765,6 +766,14 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 		Stats:        h.manager.Stats(),
 		Capabilities: h.capabilities(),
 	}
+	if r.URL.Query().Get("runtime") == "1" {
+		// Read the last completed GC without forcing a collection during a run.
+		samples := []metrics.Sample{{Name: "/gc/heap/live:bytes"}, {Name: "/sched/goroutines:goroutines"}}
+		metrics.Read(samples)
+		heap := samples[0].Value.Uint64()
+		resp.HeapLiveBytes = &heap
+		resp.Goroutines = samples[1].Value.Uint64()
+	}
 	if h.kvEvents != nil {
 		resp.KVEvents = h.kvEvents()
 	}
@@ -780,6 +789,8 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 // of the response and existing consumers are unaffected.
 type statsResponse struct {
 	session.Stats
+	HeapLiveBytes        *uint64                      `json:"heap_live_bytes,omitempty"`
+	Goroutines           uint64                       `json:"goroutines,omitempty"`
 	KVEvents             map[string]map[string]uint64 `json:"kv_events,omitempty"`
 	Capabilities         capabilities                 `json:"capabilities"`
 	InstructionIntegrity *instruction.Stats           `json:"instruction_integrity,omitempty"`

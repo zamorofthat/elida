@@ -2,6 +2,10 @@ version: 2
 
 project_name: elida
 
+# Staging can diverge from the latest main tag. Identify snapshots by commit.
+snapshot:
+  version_template: "0.0.0-snapshot.{{ .ShortCommit }}"
+
 before:
   hooks:
     - go mod tidy
@@ -129,16 +133,11 @@ homebrew_casks:
       - elida
     hooks:
       post:
-        install: |
-          if OS.mac?
-            # The binary is not signed or notarized, and Homebrew marks cask
-            # downloads as quarantined, so macOS would refuse to run it.
-            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/elida"]
-            # Homebrew removes the background service on upgrade as well as
-            # on uninstall (see uninstall below). Where ELIDA is already set
-            # up, put the service back so an upgrade does not leave it off.
-            if File.exist?(File.expand_path("~/.elida/config.yaml"))
-              system_command "#{HOMEBREW_PREFIX}/bin/elida", args: ["start"], must_succeed: false
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/elida"]
+            if_path_exists "~/.elida/config.yaml" do
+              run "{{ "{{HOMEBREW_PREFIX}}" }}/bin/elida", args: ["start"], must_succeed: false
             end
           end
     # brew uninstall must not leave a login service that restarts a binary

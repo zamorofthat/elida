@@ -45,6 +45,10 @@ curl -i http://localhost:9090/control/ready
 curl http://localhost:9090/control/stats
 ```
 
+A request to `/control/stats?runtime=1` also returns `heap_live_bytes` from the last completed
+garbage collection and the current `goroutines` count. Reading these counters
+does not force garbage collection.
+
 ### Sessions
 
 ```bash

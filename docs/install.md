@@ -10,14 +10,9 @@ Paste this into a terminal:
 curl -fsSL https://raw.githubusercontent.com/zamorofthat/elida/main/scripts/install.sh | sh
 ```
 
-Or, on a Mac with Homebrew:
+Use the install script on macOS until the Homebrew tap is available and verified.
 
-```bash
-brew install --cask zamorofthat/tap/elida
-elida init && elida start
-```
-
-Either way you get the same `elida` command. The install script needs no administrator password and writes nothing outside your home folder; run it as yourself, not with `sudo` (it refuses to run as root). It:
+The install script needs no administrator password and writes nothing outside your home folder; run it as yourself, not with `sudo` (it refuses to run as root). It:
 
 1. downloads the release for your computer and checks it against the release's published checksums, refusing a download that does not match;
 2. puts the `elida` command in `~/.local/bin` (and adds that folder to your `PATH` if it is not there already);

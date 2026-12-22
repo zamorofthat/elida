@@ -199,6 +199,10 @@ jobs:
       - name: Download dependencies
         run: go mod download
 
+      - name: Test endurance evidence checks
+        if: matrix.coverage
+        run: python3 -B -m unittest discover -s scripts -p test_soak_report.py
+
       - name: Test KV benchmark client and promotion checks
         if: matrix.coverage
         run: |
@@ -549,6 +553,16 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Set up Node.js for release tests
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ">=26.13.0 <27"
+
+      - name: Test the one-time release guard without publishing
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test scripts/first-stable.test.mjs
+
       # The release job ships the model the CI model job built. A stand-in
       # is enough here: this job checks the packaging, not the model.
       - name: Stage a stand-in model artifact
@@ -597,11 +611,11 @@ jobs:
   # The same packaging as a release, with the real model and nothing
   # published: no tag, no GitHub release, no image, no cask upload. The dry
   # run above proves the packaging with a stand-in model; this job proves a
-  # candidate carries the pinned, parity-tested model, and keeps the archives
+  # candidate carries the pinned, parity-tested model, and verifies the archives
   # with a record of the commit, tree, pins, tool versions and digests.
   #
-  # Read-only: the job holds no secret and no write permission. The artifact
-  # is visible to anyone who can read this repository's workflow runs.
+  # Read-only: the job holds no secret and no write permission. Only retain the
+  # complete candidate bundle when access to this repository is restricted.
   candidate-snapshot:
     name: Candidate Snapshot
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/staging'
@@ -653,12 +667,15 @@ jobs:
       - name: Install syft
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
-      - name: Run GoReleaser (snapshot, nothing published)
+      - name: Install GoReleaser for packaging and the candidate record
         uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: release --snapshot --clean --skip=publish
+          install-only: true
+
+      - name: Run GoReleaser (snapshot, nothing published)
+        run: goreleaser release --snapshot --clean --skip=publish
         env:
           # Empty: the cask is generated but its upload is skipped.
           HOMEBREW_TAP_TOKEN: ""
@@ -669,11 +686,12 @@ jobs:
       - name: Check every archive carries the pinned model, and record the candidate
         run: |
           scripts/candidate-manifest.sh dist dist
-          cat dist/candidate.txt
+          grep -E '^(go|goreleaser|syft|bun)=' dist/candidate.txt
         env:
           CANDIDATE_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 
-      - name: Keep the candidate
+      - name: Keep the candidate in a private repository
+        if: github.event.repository.private == true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: elida-candidate-${{ github.event.pull_request.head.sha || github.sha }}

@@ -156,24 +156,26 @@ func percentile(sorted []float64, p float64) float64 {
 }
 
 type report struct {
-	Label        string         `json:"label"`
-	Kind         string         `json:"kind"` // "interval" or "summary"
-	ElapsedSec   float64        `json:"elapsed_sec"`
-	Sent         int            `json:"sent"`
-	OK           int            `json:"ok"`
-	Errors       int            `json:"errors"`
-	Statuses     map[string]int `json:"statuses,omitempty"`
-	Dropped      int64          `json:"dropped"` // not sent: every worker was busy
-	PerSec       float64        `json:"per_sec"`
-	P50Ms        float64        `json:"p50_ms"`
-	P95Ms        float64        `json:"p95_ms"`
-	P99Ms        float64        `json:"p99_ms"`
-	FirstP50Ms   float64        `json:"first_byte_p50_ms"`
-	FirstP95Ms   float64        `json:"first_byte_p95_ms"`
-	StreamP95Ms  float64        `json:"stream_p95_ms"`
-	RSSKB        int64          `json:"rss_kb,omitempty"`
-	ActiveSess   int64          `json:"active_sessions,omitempty"`
-	ControlError string         `json:"control_error,omitempty"`
+	Label         string         `json:"label"`
+	Kind          string         `json:"kind"` // "interval" or "summary"
+	ElapsedSec    float64        `json:"elapsed_sec"`
+	Sent          int            `json:"sent"`
+	OK            int            `json:"ok"`
+	Errors        int            `json:"errors"`
+	Statuses      map[string]int `json:"statuses,omitempty"`
+	Dropped       int64          `json:"dropped"` // not sent: every worker was busy
+	PerSec        float64        `json:"per_sec"`
+	P50Ms         float64        `json:"p50_ms"`
+	P95Ms         float64        `json:"p95_ms"`
+	P99Ms         float64        `json:"p99_ms"`
+	FirstP50Ms    float64        `json:"first_byte_p50_ms"`
+	FirstP95Ms    float64        `json:"first_byte_p95_ms"`
+	StreamP95Ms   float64        `json:"stream_p95_ms"`
+	RSSKB         int64          `json:"rss_kb,omitempty"`
+	ActiveSess    int64          `json:"active_sessions"`
+	HeapLiveBytes uint64         `json:"heap_live_bytes,omitempty"`
+	Goroutines    uint64         `json:"goroutines,omitempty"`
+	ControlError  string         `json:"control_error,omitempty"`
 }
 
 func summarize(label, kind string, elapsed, span time.Duration, samples []sample) report {
@@ -228,23 +230,34 @@ func rssKB(pidFile string) int64 {
 	return kb
 }
 
-func activeSessions(client *http.Client, control string) (int64, error) {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, control+"/control/stats", nil)
+func (r *report) sampleControl(client *http.Client, control string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, control+"/control/stats?runtime=1", nil)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("control stats returned HTTP %d", resp.StatusCode)
+	}
 	var stats struct {
-		Active int64 `json:"active"`
+		Active        *int64  `json:"active"`
+		HeapLiveBytes *uint64 `json:"heap_live_bytes"`
+		Goroutines    uint64  `json:"goroutines"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&stats); err != nil {
-		return 0, err
+		return err
 	}
-	return stats.Active, nil
+	if stats.Active == nil || *stats.Active < 0 || stats.HeapLiveBytes == nil || stats.Goroutines == 0 {
+		return fmt.Errorf("incomplete control stats")
+	}
+	r.ActiveSess, r.HeapLiveBytes, r.Goroutines = *stats.Active, *stats.HeapLiveBytes, stats.Goroutines
+	return nil
 }
 
 func runLoad(args []string) int {
@@ -321,9 +334,7 @@ func runLoad(args []string) int {
 					r.RSSKB = rssKB(*pidFile)
 				}
 				if *control != "" {
-					active, err := activeSessions(client, *control)
-					r.ActiveSess = active
-					if err != nil {
+					if err := r.sampleControl(client, *control); err != nil {
 						r.ControlError = err.Error()
 					}
 				}
