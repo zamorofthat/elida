@@ -508,6 +508,21 @@ func (s *SQLiteStore) migrate() error {
 	CREATE INDEX IF NOT EXISTS idx_sessions_state ON sessions(state);
 	CREATE INDEX IF NOT EXISTS idx_sessions_backend ON sessions(backend);
 
+	-- An outcome belongs to one instance of a named session. SaveSession
+	-- replaces rows even for the same instance, so keep matches on resave.
+	CREATE TABLE IF NOT EXISTS session_outcomes (
+		session_id TEXT NOT NULL,
+		start_time DATETIME NOT NULL,
+		evaluator TEXT NOT NULL,
+		result TEXT NOT NULL,
+		recorded_at DATETIME NOT NULL,
+		PRIMARY KEY (session_id, evaluator)
+	);
+	CREATE TRIGGER IF NOT EXISTS expire_session_outcomes AFTER DELETE ON sessions
+	BEGIN
+		DELETE FROM session_outcomes WHERE session_id=OLD.id;
+	END;
+
 	-- Voice session CDR table
 	CREATE TABLE IF NOT EXISTS voice_sessions (
 		id TEXT PRIMARY KEY,

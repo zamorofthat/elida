@@ -70,6 +70,12 @@ func loadPriorHistory(tx *sql.Tx, id string, start time.Time) (priorHistory, err
 		unmarshalJSON(prior, &p, "prior_history", id)
 		return p, nil
 	}
+	// A reused ID starts with no evaluator verdicts. Compare instants in
+	// Go above because the same session can be saved with a new UTC offset.
+	// This delete rolls back with the session write if saving fails.
+	if _, err := tx.Exec("DELETE FROM session_outcomes WHERE session_id=?", id); err != nil {
+		return priorHistory{}, fmt.Errorf("reset session outcomes: %w", err)
+	}
 	unmarshalJSON(violations, &p.Violations, "violations", id)
 	unmarshalJSON(captured, &p.CapturedContent, "captured_content", id)
 	unmarshalJSON(shadow, &p.SemanticShadow, "semantic_shadow", id)

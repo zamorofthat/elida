@@ -205,8 +205,9 @@ type Handler struct {
 	mux        *http.ServeMux
 
 	// Authentication
-	authEnabled bool
-	apiKey      string
+	outcomeReporters []config.OutcomeReporter
+	authEnabled      bool
+	apiKey           string
 
 	// instructionRegistry, when set, adds instruction_integrity to /control/stats
 	instructionRegistry *instruction.Registry
@@ -221,6 +222,11 @@ type Handler struct {
 
 // Option configures a Handler.
 type Option func(*Handler)
+
+// WithOutcomeReporters enables client-scoped task evaluation.
+func WithOutcomeReporters(reporters []config.OutcomeReporter) Option {
+	return func(h *Handler) { h.outcomeReporters = reporters }
+}
 
 // WithHistory enables session history storage.
 func WithHistory(store *storage.SQLiteStore) Option {
@@ -605,6 +611,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == "OPTIONS" {
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// Reporter credentials authorize only this exact path. All other
+	// control routes keep the existing administrator check below.
+	if r.URL.Path == "/control/outcomes" {
+		h.handleOutcomes(w, r)
 		return
 	}
 

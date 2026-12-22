@@ -309,6 +309,84 @@ curl http://localhost:9090/control/settings/diff
 }
 ```
 
+## Task outcomes (experimental, opt-in)
+
+Use `/control/outcomes` to link a CI verdict or human assessment to one ended session. See the [agent improvement memory design](proposals/agent-improvement-memory.md) for the proposed comparison workflow. No outcome changes an enforcement or routing decision.
+
+### Configure one evaluator
+
+Merge this fragment into an existing configuration. Use three distinct secrets, keep the control listener private and grant the evaluator only `ELIDA_CI_REPORTER_KEY`. The proxy and evaluator each need their own credentials.
+
+```yaml
+proxy:
+  auth:
+    enabled: true
+    keys:
+      - name: build-team
+        key: "${ELIDA_BUILD_AGENT_KEY}"
+session:
+  header: X-Session-ID
+storage:
+  enabled: true
+control:
+  enabled: true
+  listen: "127.0.0.1:9421"
+  auth:
+    enabled: true
+    api_key: "${ELIDA_CONTROL_API_KEY}"
+  outcome_reporters:
+    - client: build-team
+      name: ci
+      key: "${ELIDA_CI_REPORTER_KEY}"
+```
+
+The reporter name follows the client name rules. A client/name pair identifies an evaluator across key rotations. Each reporter can read the run counters for its client and only its own verdicts. Give distinct clients separate names and never reassign a name while its history remains. Run the agent with its named proxy key via `X-Elida-API-Key`. Shared proxy credentials and requests that bypass authentication through trusted networks lack a named identity.
+
+### Read the run and report the result
+
+1. Assign a new execution ID per run, such as `build-1042-1`. Use it as the session header for every agent request in this run. Use a stable task ID across comparable runs.
+2. After the session ends and history is saved, read the run with its original, unprefixed ID. Persist the returned `start_time` alongside the ID in the evaluation job. The example uses `jq`.
+3. Submit the verdict with that timestamp. A delayed retry must use the original payload. If the execution ID was reused, investigate the mismatch before reporting.
+
+```sh
+url=http://127.0.0.1:9421/control/outcomes
+auth="Authorization: Bearer ${ELIDA_CI_REPORTER_KEY:?missing outcome key}"
+run=$(curl -fsS -H "$auth" "$url?execution_id=build-1042-1") || exit 1
+started=$(printf '%s' "$run" | jq -er '.start_time') || exit 1
+curl -fsS -H "$auth" -H 'Content-Type: application/json' -X POST "$url" -d @- <<JSON
+{
+  "execution_id": "build-1042-1",
+  "start_time": "$started",
+  "task_id": "compile-fixture",
+  "agent": "coding-agent",
+  "agent_version": "1.2",
+  "model": "local/model-v2",
+  "config_version": "git-2afbb31",
+  "evaluator_version": "checks-v3",
+  "status": "failed",
+  "failure_code": "test_failure",
+  "score": 0,
+  "retries": 0
+}
+JSON
+```
+
+Send one JSON object of at most 4,096 bytes. Unknown fields are rejected. Use opaque labels without secrets, prompts or personal data. Existing session capture and redaction settings remain independent.
+
+| Input | Contract |
+|---|---|
+| `execution_id` | Required, 1–64 characters from `A-Za-z0-9._:-` |
+| `start_time` | Required, RFC 3339 with the full fractional precision returned by GET |
+| `task_id`, `agent`, `agent_version`, `model`, `config_version`, `evaluator_version` | Required labels, 1–128 characters matching `[A-Za-z0-9][A-Za-z0-9._:/@+-]*` |
+| `status` | `passed`, `failed` or `inconclusive` |
+| `failure_code` | Required for failed runs only. Use `test_failure`, `timeout`, `policy_denied`, `tool_error`, `invalid_output` or `other` |
+| `score` | Optional number from 0 to 1 inclusive |
+| `cost_usd_micros`, `retries` | Optional nonnegative integers. One million microdollars equals one US dollar |
+
+GET and POST return the session state, start time, duration in milliseconds, request and token counters, execution ID, client, evaluator and `outcome`. A pending verdict is `null`. After submission, `outcome` holds the evaluator-supplied fields and `recorded_at` gives the server timestamp. Missing measurements remain absent. An explicit zero stays zero.
+
+The first POST returns 201. An identical retry returns 200 with the original timestamp. A different result or a stale start time returns 409. Malformed input returns 400, an oversized body 413 and the wrong media type 415. A missing or invalid reporter key returns 401. The route returns 403 when disabled, 404 for unavailable, active or out-of-scope sessions, and 503 when the history store is unavailable. Session expiry under the storage retention policy also deletes outcomes.
+
 ## Live session events
 
 Open `GET /control/sessions/events` with a control API key in the Authorization

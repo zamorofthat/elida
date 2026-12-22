@@ -1471,7 +1471,7 @@ func (a *app) initControlAPI() {
 		controlOpts = append(controlOpts, control.WithInstructionRegistry(a.instructionRegistry))
 	}
 	if a.cfg.Control.Auth.Enabled {
-		controlOpts = append(controlOpts, control.WithAuth(a.cfg.Control.Auth.APIKey))
+		controlOpts = append(controlOpts, control.WithAuth(a.cfg.Control.Auth.APIKey), control.WithOutcomeReporters(a.cfg.Control.OutcomeReporters))
 	}
 	// The same redactor that scrubs stored records scrubs flagged content
 	// served live. Checked here so a nil *PatternRedactor never becomes a
