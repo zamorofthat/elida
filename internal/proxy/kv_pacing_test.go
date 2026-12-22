@@ -109,6 +109,46 @@ func TestLabPacingScope(t *testing.T) {
 	}
 }
 
+// A deadline during pacing must stop the isolated attempt before dispatch.
+// Exercise the same salt-stamping path used by the diagnostic benchmark.
+func TestLabPacingIsolatedDeadline(t *testing.T) {
+	p := burstProxy(t)
+	isolated(t, "tenant")(p.config)
+	a, _ := p.router.GetBackend("a")
+	a.Transport.RegisterProtocol("http", burstTransport(func(*http.Request) (*http.Response, error) {
+		t.Error("expired request reached the replica")
+		return nil, errors.New("unexpected dispatch")
+	}))
+	synctest.Test(t, func(t *testing.T) {
+		obs := &kvObservation{start: time.Now()}
+		pacer := p.kv.lab.forReplica(a.Name)
+		obs.lab.pacer = pacer
+		for range labMinActive {
+			if err := pacer.wait(t.Context(), obs.start, &kvLabTrace{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), labGap/2)
+		defer cancel()
+		ctx = context.WithValue(ctx, kvObservationKey{}, obs)
+		ctx = context.WithValue(ctx, cacheDomainKey{}, cacheDomain{salt: "synthetic"})
+		req := kvRequest("lab-5").WithContext(ctx)
+		req.URL.Scheme, req.URL.Host = "http", "replica.test"
+		resp, err := p.sendAttempt(a, req)
+		if resp != nil {
+			closeResponse(resp)
+			t.Fatal("expired attempt returned a response")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || !obs.lab.PaceEligible || obs.lab.PaceOrder != 0 {
+			t.Fatalf("expected deadline while queued, got %v and trace %+v", err, obs.lab)
+		}
+		if pacer.queue.Len() != 0 || pacer.active != labMinActive || pacer.order != labMinActive {
+			t.Fatal("expired attempt leaked a reservation or consumed a slot")
+		}
+	})
+}
+
 func TestLabPacingFirstAttemptOnly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obs := &kvObservation{start: time.Now()}
