@@ -228,3 +228,28 @@ func TestKVEventStatsRequireControlAuth(t *testing.T) {
 		}
 	}
 }
+
+func TestStatsReportRuntimeBehindControlAuth(t *testing.T) {
+	h := newTestAPIWithAuth(t)
+	for _, auth := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodGet, "/control/stats?runtime=1", nil)
+		if auth {
+			req.Header.Set("X-API-Key", testControlAPIKey)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if !auth {
+			if w.Code != 401 || strings.Contains(w.Body.String(), "heap_live_bytes") {
+				t.Fatal("runtime counters leaked")
+			}
+			continue
+		}
+		var got struct {
+			Heap       *uint64 `json:"heap_live_bytes"`
+			Goroutines int     `json:"goroutines"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Heap == nil || got.Goroutines <= 0 {
+			t.Fatalf("missing runtime counters: %s", w.Body.String())
+		}
+	}
+}

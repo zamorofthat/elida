@@ -182,13 +182,13 @@ sh scripts/soak.sh trials   # three matched trials: direct, then through ELIDA i
 sh scripts/soak.sh soak     # an endurance run in enforce mode (24h unless SOAK_DURATION says otherwise)
 ```
 
-`trials` reports throughput, errors, the p50, p95 and p99 latency, the time to the first byte, and ELIDA's memory, and the difference between going through ELIDA and going direct. `soak` stalls the backend a quarter of the way through and restarts ELIDA half way, then checks the error rate outside those windows, memory early against late in each half, that a killed session stays refused, and that idle sessions are gone once the traffic stops. The rate, the concurrency, the number of sessions and the length are set by `SOAK_*` variables listed at the top of the script.
+`trials` reports throughput, errors, the p50, p95 and p99 latency, the time to the first byte, and ELIDA's memory, and the difference between going through ELIDA and going direct. `soak` stalls the backend a quarter of the way through and restarts ELIDA half way, then checks the error rate outside those windows, median live heap in hour two and the final hour at matched session counts, that a killed session stays refused, and that idle sessions are gone once the traffic stops. The rate, the concurrency, the number of sessions and the length are set by `SOAK_*` variables listed at the top of the script.
 
 Read the numbers for what they are:
 
 - They describe one machine and one workload. Measure on the hardware and at the rate you will run.
 - 200 sessions with 50 requests a second is a different load from 200 requests in flight at once. `SOAK_SESSIONS` and `SOAK_CONCURRENCY` set them separately.
-- Memory is the process's resident size as `ps` reports it. ELIDA does not expose its heap or goroutine count.
+- The runner records resident memory from `ps`, plus live heap and goroutines from `/control/stats?runtime=1`. It includes missed arrivals in the steady error rate. A run under 24 hours can only verify recovery. A full run needs at least 95% of its samples, matched active session counts, less than 0.1% steady errors and at most 10% median heap growth.
 - An interrupted Redis and a full storage volume are not in the script. Test those by hand on disposable infrastructure before relying on either.
 
 **Streaming and time to first byte.** Whether a streamed reply reaches the client as it is produced depends on the rules that are on. A rule that blocks or terminates on a tool call, or on response entropy, needs the whole reply before it can decide, so in `enforce` mode the reply is held until it is complete and then sent at once: the client's first byte arrives when the reply ends. The `standard` preset has such a rule, so this is what the shipped enforcing config does. With only text rules that block, a stream is scanned as it is forwarded (`policy.streaming.mode: chunked`, the default); with none that block, or in `audit` mode, it is forwarded untouched and scanned afterwards. A held reply is bounded by `policy.streaming.max_buffer_size` (a larger reply is refused with a 502) and `policy.streaming.buffer_timeout` (a stalled one with a 504).

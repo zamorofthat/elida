@@ -199,6 +199,10 @@ jobs:
       - name: Download dependencies
         run: go mod download
 
+      - name: Test endurance evidence checks
+        if: matrix.coverage
+        run: python3 -B -m unittest discover -s scripts -p test_soak_report.py
+
       - name: Test KV benchmark client and promotion checks
         if: matrix.coverage
         run: |

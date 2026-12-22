@@ -24,8 +24,8 @@
 #
 # What this does not cover: an interrupted Redis and a full storage volume.
 # Both need infrastructure outside this script and are run by hand; see
-# docs/deployment.md. Memory is the process's resident size as `ps` reports
-# it: ELIDA exposes no heap or goroutine count to read from outside.
+# docs/deployment.md. The control endpoint supplies live heap and goroutine
+# counts. The workload also records resident memory with ps.
 set -eu
 
 mode="${1:-}"
@@ -187,7 +187,7 @@ fi
 total=$(seconds_of "$duration")
 [ "$total" -ge 120 ] || { echo "a soak needs at least 2m to place its fault windows" >&2; exit 2; }
 start_elida enforce "$idle"
-first_pid=$elida_pid
+crashed=no
 started=$(date +%s)
 load soak "$proxy" "$duration" -pid-file "$work/elida.pid" -control "$control" > "$work/load-summary.json" &
 load_pid=$!
@@ -200,14 +200,18 @@ echo "at ${stall_at}s: the backend stalls for ${stall}s"
 sleep $((total / 4))
 restart_at=$(($(date +%s) - started))
 before=$(date +%s)
+kill -0 "$elida_pid" 2>/dev/null || crashed=yes
 stop_elida
 start_elida enforce "$idle"
 restart_seconds=$(($(date +%s) - before))
 echo "at ${restart_at}s: ELIDA restarted in ${restart_seconds}s"
 
-wait "$load_pid" || true
+if ! wait "$load_pid"; then
+  load_pid=""
+  echo "workload stopped without a usable result" >&2
+  exit 1
+fi
 load_pid=""
-crashed=no
 kill -0 "$elida_pid" 2>/dev/null || crashed=yes
 
 # After the traffic stops: a kill is honoured, and idle sessions expire.
@@ -221,53 +225,5 @@ echo "waiting $((idle_seconds * 2 + 10))s for idle sessions to expire..."
 sleep $((idle_seconds * 2 + 10))
 active_after=$(curl -fsS -m 10 "$control/control/stats" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["active"])')
 
-python3 -I - "$out/soak.jsonl" "$stall_at" "$stall" "$restart_at" "$restart_seconds" "$crashed" "$kill_status" "$active_after" "$first_pid" <<'PY'
-import json, statistics, sys
-path, stall_at, stall, restart_at, restart_s, crashed, kill_status, active_after, _ = sys.argv[1:10]
-stall_at, stall, restart_at, restart_s = int(stall_at), int(stall), int(restart_at), int(restart_s)
-rows = [json.loads(line) for line in open(path)]
-intervals = [r for r in rows if r["kind"] == "interval"]
-summary = [r for r in rows if r["kind"] == "summary"][-1]
-
-def in_fault(r):
-    t = r["elapsed_sec"]
-    # a request that hits the stall can finish up to its timeout later
-    return stall_at - 10 <= t <= stall_at + stall + 130 or restart_at - 10 <= t <= restart_at + restart_s + 30
-
-steady = [r for r in intervals if not in_fault(r)]
-sent = sum(r["sent"] for r in steady)
-errors = sum(r["errors"] for r in steady)
-rate = (errors / sent * 100) if sent else 0.0
-
-def drift(segment):
-    rss = [r["rss_kb"] for r in segment if r.get("rss_kb")]
-    if len(rss) < 10:
-        return None
-    tenth = max(1, len(rss) // 10)
-    early, late = statistics.median(rss[tenth:2 * tenth]), statistics.median(rss[-tenth:])
-    return early, late, (late - early) / early * 100
-
-before = [r for r in intervals if r["elapsed_sec"] < restart_at]
-after = [r for r in intervals if r["elapsed_sec"] > restart_at + restart_s + 30]
-print()
-print(f'requests sent {summary["sent"]}, ok {summary["ok"]}, errors {summary["errors"]}, not sent {summary["dropped"]}')
-print(f'outside the fault windows: {sent} sent, {errors} errors = {rate:.3f}% (budget: below 0.1%)')
-print(f'whole run: p50 {summary["p50_ms"]:.2f} ms, p95 {summary["p95_ms"]:.2f} ms, p99 {summary["p99_ms"]:.2f} ms')
-for name, segment in (("before the restart", before), ("after the restart", after)):
-    d = drift(segment)
-    if d:
-        print(f'memory {name}: {d[0] / 1024:.0f} MB early, {d[1] / 1024:.0f} MB late = {d[2]:+.1f}% (budget: within 10%)')
-    else:
-        print(f'memory {name}: too few samples to compare')
-peak = max((r.get("active_sessions", 0) for r in intervals), default=0)
-print(f'active sessions: peak {peak}, {active_after} after the traffic stopped and the idle timeout passed (want 0)')
-print(f'a killed session\'s next request: HTTP {kill_status} (want 403)')
-print(f'ELIDA crashed: {crashed}; planned restart took {restart_s}s')
-ok = rate < 0.1 and crashed == "no" and kill_status == "403" and active_after == "0"
-for name, segment in (("before", before), ("after", after)):
-    d = drift(segment)
-    if d and abs(d[2]) > 10:
-        ok = False
-print("RESULT:", "within the proposed budgets" if ok else "OUTSIDE the proposed budgets")
-sys.exit(0 if ok else 1)
-PY
+python3 -I "$root/scripts/soak_report.py" "$out/soak.jsonl" "$total" "$stall_at" "$stall" \
+  "$restart_at" "$restart_seconds" "$crashed" "$kill_status" "$active_after"
