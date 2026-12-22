@@ -10,7 +10,10 @@ trap 'rm -f "$work/elida" "$work/fixture"; rmdir "$work"' EXIT
 tags=kv_events
 runner=lab.py
 for arg in "$@"; do
-  if [[ "$arg" == --diagnose ]]; then
+  if [[ "$arg" == --pacing ]]; then
+    runner=pacing.py
+    tags=kv_events,kv_diagnostics
+  elif [[ "$arg" == --diagnose ]]; then
     runner=diagnostics.py
     tags=kv_events,kv_diagnostics
   fi

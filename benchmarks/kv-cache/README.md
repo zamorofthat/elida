@@ -178,6 +178,62 @@ path dropped per-turn headers in local tests. Recheck the loader hook,
 session IDs and X-Backend assignments before upgrading. Remove the temporary
 directory named by `$AP` after all tests and comparisons.
 
+## Per-replica pacing experiment
+
+Run these controls from the repository root. Both use the real gateway
+and two local fixtures. The first exercises overload. The second delays
+each fixture's first text by 60 ms and completion by another 60 ms to
+exercise response-paced traffic near 240 requests/s. Neither simulates
+GPU scheduling, so use these runs to check timing and accounting only.
+
+```sh
+./benchmarks/kv-cache/run.sh --smoke --pacing
+./benchmarks/kv-cache/run.sh --smoke --pacing --fixture-delay
+```
+
+On a separately approved, idle two-H100 80 GB host with the
+[pinned model and image](../../docs/proposals/kv-benchmark-reliability-spec.md)
+and the usual Compose prerequisites, run
+`./benchmarks/kv-cache/run.sh --gpu --pacing`. Verify the six loopback
+bindings and check container teardown. To use a prebuilt Linux diagnostic
+binary, run `python3 -B benchmarks/kv-cache/pacing.py --gpu --pacing --bin-dir /path/to/bin`
+where the directory contains `elida` built with `kv_events,kv_diagnostics`.
+Check the binary and harness hashes before running.
+
+Each of six rounds uses a different ordering of explicit round-robin,
+prefix routing, and prefix routing with pacing. Round seven is a separate
+fixed-rate control at 160 requests/s. Each trial starts a new gateway,
+verifies tenant isolation on both replicas and measures 32 sessions of
+20 turns. That makes 13,440 measured requests plus 168 probes. The fixed
+control uses the usual 5 ms GPU or 20 ms fixture client tolerance.
+
+Only the paced profile sets `ELIDA_LAB_PACING=1` on the child gateway.
+Only an isolated first attempt with automatic routing and a synthetic
+`alice:lab-` session can wait. The queue runs after backend selection
+and salting. Requests retain their destinations. In-flight counts include
+waiting requests, so later decisions may differ between profiles.
+Production builds have no pacer. No delay is enabled in qualification.
+
+The target is 2 ms between releases on the same replica. Cap the planned
+wait at 5 ms even when the previous release was more recent. Canceled
+waiters leave the FIFO without consuming a slot. Timer wake-up and scheduler
+delays can exceed 5 ms. Inspect actual waits and overshoot counts separately
+from client deadline misses. A completed run can contain overshoots.
+
+Read `pacing.md` and `pacing.json` in the printed directory. Trace offsets
+`pace_entry_us`, `pace_target_us`, `pace_release_us` and `dispatch_us` share
+the proxy request origin. `pace_wait_ns` measures actual wait and
+`pace_order` identifies release order per replica. Bursts count follow-ups
+behind at least three still-active dispatches to the same replica within
+5 ms. Context is the mean group size experienced by a prefill. Client
+time to first text includes the entire delay. The report keeps both
+controls separate and excludes comparisons affected by late sends.
+
+Look for consistent p50 improvement over unpaced prefix, no worse p95
+and at least 95% of control throughput. Check switches, uncached tokens
+and the fixed-rate control for regressions. A diagnostic cannot promote
+routing or change production defaults.
+
 ## Matched revisions on one host
 
 Run the adapter setup above first. Keep the same exported `AP` and Python

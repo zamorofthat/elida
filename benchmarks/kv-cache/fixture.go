@@ -26,6 +26,7 @@ import (
 func main() {
 	stress := flag.Bool("stress", false, "limit cache and queue long requests")
 	cacheOff := flag.Bool("cache-off", false, "disable prefix reuse for diagnostic controls")
+	pacingDelay := flag.Bool("pacing-delay", false, "simulate a 60 ms first delta and 60 ms decode tail")
 	flag.Parse()
 	var busy atomic.Int64
 	var order [][32]byte
@@ -97,8 +98,17 @@ func main() {
 			http.Error(w, "events unavailable", http.StatusInternalServerError)
 			return
 		}
+		if *pacingDelay {
+			time.Sleep(60 * time.Millisecond)
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprint(w, "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n")
+		if *pacingDelay {
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+			time.Sleep(60 * time.Millisecond)
+		}
 		_, _ = fmt.Fprintf(w, "data: {\"object\":\"chat.completion.chunk\",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n\ndata: [DONE]\n\n", total, cached)
 	})
 	_, httpPort, err := net.SplitHostPort(ln.Addr().String())

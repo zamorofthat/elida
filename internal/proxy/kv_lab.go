@@ -15,6 +15,12 @@ import (
 // within each synthetic session, so no trace header has to cross the proxy.
 type kvLabTrace struct {
 	decisionStart time.Time
+	pacer         *labPacer
+	PaceEntry     int64  `json:"pace_entry_us"`
+	PaceTarget    int64  `json:"pace_target_us"`
+	PaceRelease   int64  `json:"pace_release_us"`
+	PaceWaitNS    int64  `json:"pace_wait_ns"`
+	PaceOrder     int    `json:"pace_order"`
 	Start         int64  `json:"start_us"`
 	Session       uint64 `json:"session"`
 	Replica       string `json:"replica"`
@@ -26,13 +32,24 @@ type kvLabTrace struct {
 	End           int64  `json:"end_us"`
 }
 
-func (t *kvLabTrace) begin()   { t.decisionStart = time.Now() }
-func (t *kvLabTrace) decided() { t.Decision = time.Since(t.decisionStart).Microseconds() }
-func kvLabDispatch(req *http.Request) {
+func (t *kvLabTrace) begin() { t.decisionStart = time.Now() }
+func (t *kvLabTrace) decided(route *kvRoute, sessionID string) {
+	t.Decision = time.Since(t.decisionStart).Microseconds()
+	if route != nil && route.backend != nil && strings.HasPrefix(sessionID, "alice:lab-") && os.Getenv("ELIDA_LAB_PACING") == "1" {
+		t.pacer = route.k.lab.forReplica(route.backend.Name)
+	}
+}
+func kvLabDispatch(req *http.Request) error {
 	if obs, _ := req.Context().Value(kvObservationKey{}).(*kvObservation); obs != nil {
 		obs.lab.Attempts++
+		if obs.lab.Attempts == 1 && obs.lab.pacer != nil {
+			if err := obs.lab.pacer.wait(req.Context(), obs.start, &obs.lab); err != nil {
+				return err
+			}
+		}
 		obs.lab.Dispatch = time.Since(obs.start).Microseconds()
 	}
+	return nil
 }
 func (t *kvLabTrace) firstText(start time.Time) { t.First = time.Since(start).Microseconds() }
 
