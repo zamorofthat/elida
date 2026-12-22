@@ -32,5 +32,6 @@ jobs:
 
       - name: Run semantic-release
         env:
+          ELIDA_1_0_TREE: ${{ vars.ELIDA_1_0_TREE }}
           GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: npx semantic-release
