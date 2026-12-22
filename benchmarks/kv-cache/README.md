@@ -214,12 +214,14 @@ and salting. Requests retain their destinations. In-flight counts include
 waiting requests, so later decisions may differ between profiles.
 Production builds have no pacer. No delay is enabled in qualification.
 
-At queue entry, count prior requests released on this replica that have
-yet to finish. Only plan a delay if at least four are still active and
-two recent releases fall within the 5 ms window. Keep every arrival in
-FIFO order even if it skips the timer. Target a gap of 2 ms from the last
-release. The planned wait is capped at 3.5 ms from queue entry, leaving
-1.5 ms for scheduling. Queued requests do not count as active. Canceled
+At FIFO insertion, the diagnostic snapshots prior releases, the number
+still active, and how many of the last two releases are less than 5 ms old.
+A request is eligible only with four or more active prior requests and
+two recent releases. A release during the queue wait cannot change this
+decision. At handoff, eligible requests target a 2 ms gap from the latest
+release. The 3.5 ms cap starts at arrival before acquiring the queue lock.
+It leaves 1.5 ms for scheduling. A request that skips its timer still waits
+for FIFO handoff. Queued requests do not count as active. Canceled
 waiters leave the FIFO without consuming a slot. Timer wake-up and scheduler
 delays can exceed 5 ms. Inspect actual waits and overshoot counts separately
 from client deadline misses. A completed run can contain overshoots.
@@ -229,11 +231,19 @@ Read `pacing.md` and `pacing.json` in the printed directory. Trace offsets
 the proxy request origin. `pace_wait_ns` measures actual wait and
 `pace_order` identifies release order per replica. Bursts count follow-ups
 behind at least three still-active dispatches to the same replica within
-5 ms. This outcome uses a different threshold from the timer decision. Context is the mean group size experienced by a prefill. Client
+5 ms. This outcome uses a different threshold from the timer decision.
+Context is the mean group size experienced by a prefill. Client
 time to first text includes the entire delay. The report keeps both
 controls separate and excludes comparisons affected by late sends.
 
-The diagnostic records `pace_active` at entry, `pace_head_us` on FIFO
+The diagnostic records `pace_prior`, `pace_active`, `pace_recent` (0–2)
+and `pace_eligible` at insertion. Within each replica, `pace_snapshot_ns`
+and `pace_release_ns` share a monotonic clock. Reconstruct arrival by
+subtracting `pace_wait_ns` from `pace_release_ns`. Use the first
+`pace_prior` releases for eligibility even when timestamps tie.
+Never compare these nanosecond timestamps across replicas.
+
+The diagnostic records `pace_head_us` on FIFO
 handoff, `pace_arm_us` immediately before creating the timer and
 `pace_wake_us` when the goroutine observes the timer. Arm and wake are
 zero for a skipped timer. The JSON counters `queue_over_5ms` and
@@ -241,6 +251,15 @@ zero for a skipped timer. The JSON counters `queue_over_5ms` and
 that cross 5 ms between arm and wake, respectively. Other overhead and
 microsecond rounding can leave some nanosecond overshoots unattributed.
 A late wake alone cannot distinguish scheduler, timer or runtime delays.
+
+The report counts planned delays, armed timers and queue-only waits.
+A queue-only request entered behind an unreleased predecessor and used
+no timer. This can include a planned delay that expired in the queue.
+Each hashed trace includes `elapsed_s`. Divide its request count by that
+duration for the rate used in comparisons. Rounding is for display only.
+The JSON keys `screen` and `vs_prefix` report closed-loop paired medians
+and direction counts against round-robin and unpaced prefix respectively.
+Only the former has performance targets. Fixed comparisons stay separate.
 
 The [experiment plan](../../docs/proposals/kv-adaptive-pacing-plan.md)
 sets exploratory targets against round-robin per load. Each summary uses

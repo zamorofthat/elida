@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 
@@ -107,8 +108,11 @@ class DiagnosticsTests(unittest.TestCase):
               patch.object(d.lab, "verify", return_value={}), patch.object(d.time, "sleep"),
               patch.object(d, "measure") as measure):
             inputs = (args, {}, [[{}]], [[(0, 0, 0)]], "prefix", {(0, 0): None}, Path(tmp) / "trace.json", False)
-            measure.return_value = rows, 1, counters(3), counters(4), [], batches
+            measure.return_value = rows, 3.0, counters(3), counters(4), [], batches
             summary, destinations = d.trial(*inputs)
+            trace = json.loads(inputs[6].read_text())
+            self.assertEqual(trace["elapsed_s"], 3.0)
+            self.assertEqual(summary["rps"], len(trace["requests"]) / trace["elapsed_s"])
             self.assertEqual(destinations, {(0, 0): "gpu-a"})
             self.assertEqual(summary["replicas"]["gpu-a"]["request_prefill_time_mean_ms"], 5)
             self.assertEqual(summary["replicas"]["gpu-a"]["batch_p50"], 4)
