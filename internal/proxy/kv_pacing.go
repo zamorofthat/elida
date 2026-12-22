@@ -6,7 +6,6 @@ import (
 	"container/list"
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -28,19 +27,32 @@ func (q *labPacers) forReplica(name string) *labPacer {
 }
 
 type labPacer struct {
-	active         atomic.Int64 // released first attempts whose requests have not finished
-	mu             sync.Mutex
-	queue          list.List
-	previous, last time.Time
-	order          int
+	active                int // released first attempts whose requests have not finished
+	mu                    sync.Mutex
+	queue                 list.List
+	epoch, previous, last time.Time
+	order                 int
 }
 
 func (p *labPacer) wait(ctx context.Context, start time.Time, tr *kvLabTrace) error {
 	entry := time.Now()
-	tr.PaceActive = p.active.Load()
 	tr.PaceEntry = entry.Sub(start).Microseconds()
 	ready := make(chan struct{})
 	p.mu.Lock()
+	// Sample under the same lock as release and completion. Arrival includes
+	// lock contention in both the wait budget and the reported duration.
+	snapshot := time.Now()
+	if p.epoch.IsZero() {
+		p.epoch = entry
+	}
+	tr.PaceSnapshotNS = snapshot.Sub(p.epoch).Nanoseconds()
+	tr.PacePrior, tr.PaceActive = p.order, p.active
+	for _, released := range [...]time.Time{p.previous, p.last} {
+		if !released.IsZero() && snapshot.Sub(released) < labWindow {
+			tr.PaceRecent++
+		}
+	}
+	tr.PaceEligible = tr.PaceActive >= labMinActive && tr.PaceRecent == 2
 	item := p.queue.PushBack(ready)
 	if p.queue.Front() == item {
 		close(ready)
@@ -63,10 +75,10 @@ func (p *labPacer) wait(ctx context.Context, start time.Time, tr *kvLabTrace) er
 	case <-ready:
 	}
 	tr.PaceHead = time.Since(start).Microseconds()
-	// The handoff channel synchronizes release history and order.
-	// Two recent releases signal pressure. Sparse pairs pass immediately.
+	// Handoff synchronizes the head with the last release. It can change
+	// the spacing target, but never the eligibility sampled at insertion.
 	target := entry
-	if next := p.last.Add(labGap); tr.PaceActive >= labMinActive && entry.Sub(p.previous) < labWindow && next.After(entry) {
+	if next := p.last.Add(labGap); tr.PaceEligible && next.After(entry) {
 		target = next
 	}
 	if limit := entry.Add(labWaitLimit); target.After(limit) {
@@ -85,13 +97,16 @@ func (p *labPacer) wait(ctx context.Context, start time.Time, tr *kvLabTrace) er
 			tr.PaceWake = time.Since(start).Microseconds()
 		}
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	p.previous, p.last = p.last, time.Now()
-	p.active.Add(1)
+	p.active++
 	p.order++
 	tr.PaceOrder = p.order
+	tr.PaceReleaseNS = p.last.Sub(p.epoch).Nanoseconds()
 	tr.PaceRelease = p.last.Sub(start).Microseconds()
 	tr.PaceWaitNS = p.last.Sub(entry).Nanoseconds()
 	return nil

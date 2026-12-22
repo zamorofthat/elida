@@ -34,7 +34,7 @@ func TestLabPacingFIFO(t *testing.T) {
 			if i == 6 && (tr.PaceHead != 3500 || tr.PaceWake != 0) {
 				t.Fatalf("expired target started another timer: %+v", tr)
 			}
-			if tr.PaceActive != int64(min(i, 4)) || (i < 4 && tr.PaceWake != 0) {
+			if tr.PaceActive != min(i, 4) || tr.PaceEligible != (i >= 4) || (i < 4 && tr.PaceWake != 0) {
 				t.Fatalf("turn %d: queued requests counted as active or sparse turn timed: %+v", i, tr)
 			}
 			if tr.PaceEntry != 0 || tr.PaceTarget != want || tr.PaceRelease != want || tr.PaceOrder != i+1 {
@@ -73,7 +73,7 @@ func TestLabPacingCancellation(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 			synctest.Wait()
-			if p.active.Load() != 6 || turns[cancelIndex].PaceOrder != 0 || turns[1-cancelIndex].PaceRelease != 2000 || turns[2].PaceRelease != 3500 {
+			if p.active != 6 || turns[cancelIndex].PaceOrder != 0 || turns[1-cancelIndex].PaceRelease != 2000 || turns[2].PaceRelease != 3500 {
 				t.Fatalf("canceled reservation consumed a slot: %+v", turns)
 			}
 		})
@@ -161,6 +161,33 @@ func TestLabPacingCompletionsClearPressure(t *testing.T) {
 			if tr.PaceRelease != 0 {
 				t.Fatalf("completed requests triggered a delay: %d", tr.PaceRelease)
 			}
+		}
+	})
+}
+
+// At 5.5 ms only the 4.5 ms release is recent. The release at 6.5 ms
+// must not make an already queued request eligible for an extra timer.
+func TestLabPacingEntryWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var p labPacer
+		start := time.Now()
+		var traces [7]kvLabTrace
+		for i, us := range []int{0, 0, 0, 0, 4500, 4750, 5500} {
+			time.Sleep(time.Duration(us)*time.Microsecond - time.Since(start))
+			go func() {
+				if err := p.wait(t.Context(), start, &traces[i]); err != nil {
+					t.Error(err)
+				}
+			}()
+			synctest.Wait()
+		}
+		time.Sleep(5 * time.Millisecond)
+		synctest.Wait()
+		if tr := traces[6]; tr.PaceRecent != 1 || tr.PaceEligible || tr.PacePrior != 5 || tr.PaceSnapshotNS != 5500000 || tr.PaceReleaseNS != 6500000 {
+			t.Fatalf("wrong entry snapshot: %+v", tr)
+		}
+		if tr := traces[6]; tr.PaceEntry != 5500 || tr.PaceHead != 6500 || tr.PaceTarget != 5500 || tr.PaceWake != 0 || tr.PaceRelease != 6500 {
+			t.Fatalf("handoff changed eligibility: %+v", tr)
 		}
 	})
 }

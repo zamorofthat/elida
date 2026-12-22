@@ -16,24 +16,31 @@ import (
 type kvLabTrace struct {
 	decisionStart time.Time
 	pacer         *labPacer
-	PaceActive    int64  `json:"pace_active"`
-	PaceHead      int64  `json:"pace_head_us"`
-	PaceArm       int64  `json:"pace_arm_us"`
-	PaceWake      int64  `json:"pace_wake_us"`
-	PaceEntry     int64  `json:"pace_entry_us"`
-	PaceTarget    int64  `json:"pace_target_us"`
-	PaceRelease   int64  `json:"pace_release_us"`
-	PaceWaitNS    int64  `json:"pace_wait_ns"`
-	PaceOrder     int    `json:"pace_order"`
-	Start         int64  `json:"start_us"`
-	Session       uint64 `json:"session"`
-	Replica       string `json:"replica"`
-	Reason        string `json:"reason"`
-	Attempts      int    `json:"attempts"`
-	Decision      int64  `json:"decision_us"`
-	Dispatch      int64  `json:"dispatch_us"`
-	First         int64  `json:"first_us"`
-	End           int64  `json:"end_us"`
+	// Snapshot and release share a monotonic origin per replica, so the
+	// runner can validate recency across requests without wall-clock skew.
+	PaceSnapshotNS int64  `json:"pace_snapshot_ns"`
+	PaceReleaseNS  int64  `json:"pace_release_ns"`
+	PacePrior      int    `json:"pace_prior"`
+	PaceRecent     int    `json:"pace_recent"`
+	PaceEligible   bool   `json:"pace_eligible"`
+	PaceActive     int    `json:"pace_active"`
+	PaceHead       int64  `json:"pace_head_us"`
+	PaceArm        int64  `json:"pace_arm_us"`
+	PaceWake       int64  `json:"pace_wake_us"`
+	PaceEntry      int64  `json:"pace_entry_us"`
+	PaceTarget     int64  `json:"pace_target_us"`
+	PaceRelease    int64  `json:"pace_release_us"`
+	PaceWaitNS     int64  `json:"pace_wait_ns"`
+	PaceOrder      int    `json:"pace_order"`
+	Start          int64  `json:"start_us"`
+	Session        uint64 `json:"session"`
+	Replica        string `json:"replica"`
+	Reason         string `json:"reason"`
+	Attempts       int    `json:"attempts"`
+	Decision       int64  `json:"decision_us"`
+	Dispatch       int64  `json:"dispatch_us"`
+	First          int64  `json:"first_us"`
+	End            int64  `json:"end_us"`
 }
 
 func (t *kvLabTrace) begin() { t.decisionStart = time.Now() }
@@ -59,7 +66,9 @@ func (t *kvLabTrace) firstText(start time.Time) { t.First = time.Since(start).Mi
 
 func (t *kvLabTrace) finish(start time.Time, id, replica, reason string) {
 	if t.pacer != nil && t.PaceOrder > 0 {
-		t.pacer.active.Add(-1)
+		t.pacer.mu.Lock()
+		t.pacer.active--
+		t.pacer.mu.Unlock()
 	}
 	suffix, ok := strings.CutPrefix(id, "alice:lab-")
 	if !ok {
