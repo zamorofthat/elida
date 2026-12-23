@@ -64,7 +64,7 @@ proxy:
 	if err := os.WriteFile(h.ConfigPath(), []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := setupClients(h); err != nil || !changed {
+	if changed, err := setupClients(h, false); err != nil || !changed {
 		t.Fatalf("setup %v %v", changed, err)
 	}
 	raw, err := os.ReadFile(h.ConfigPath())
@@ -87,7 +87,7 @@ func TestSetupRefusesUnsafeConfig(t *testing.T) {
 		if err := os.WriteFile(h.ConfigPath(), []byte(raw), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := setupClients(h); err == nil {
+		if _, err := setupClients(h, false); err == nil {
 			t.Fatalf("unexpected success for %q", raw)
 		}
 		after, err := os.ReadFile(h.ConfigPath())
@@ -121,7 +121,7 @@ func TestRunNamedClients(t *testing.T) {
 	if _, err := Init(h, InitOptions{PortFree: allFree, ProxyPort: 8555}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := setupClients(h); err != nil {
+	if _, err := setupClients(h, false); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := config.Load(h.ConfigPath())
@@ -221,10 +221,10 @@ func TestClientCommandErrors(t *testing.T) {
 func TestSetupRejectsUnsafeFiles(t *testing.T) {
 	clearElidaEnv(t)
 	h := Home{Dir: t.TempDir()}
-	if _, err := setupClients(h); err == nil {
+	if _, err := setupClients(h, false); err == nil {
 		t.Fatal("accepted missing config")
 	}
-	if _, err := setupClients(Home{Dir: filepath.Join(h.Dir, "missing")}); err == nil {
+	if _, err := setupClients(Home{Dir: filepath.Join(h.Dir, "missing")}, false); err == nil {
 		t.Fatal("accepted missing home")
 	}
 	for _, raw := range []string{
@@ -238,7 +238,7 @@ func TestSetupRejectsUnsafeFiles(t *testing.T) {
 		if err := os.WriteFile(h.ConfigPath(), []byte(raw), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if changed, err := setupClients(h); changed || err == nil {
+		if changed, err := setupClients(h, false); changed || err == nil {
 			t.Fatalf("accepted %s", raw)
 		}
 		if b, err := os.ReadFile(h.ConfigPath()); err != nil || string(b) != raw {
@@ -251,20 +251,20 @@ func TestSetupRejectsUnsafeFiles(t *testing.T) {
 	if err := os.WriteFile(h.ConfigPath(), []byte("listen: 127.0.0.1:8421\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := setupClients(h); err != nil {
+	if _, err := setupClients(h, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(h.ConfigPath(), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := setupClients(h); err == nil || !strings.Contains(err.Error(), "chmod") {
+	if _, err := setupClients(h, false); err == nil || !strings.Contains(err.Error(), "chmod") {
 		t.Fatal("accepted readable keys")
 	}
 	link := Home{Dir: t.TempDir()}
 	if err := os.Symlink(h.ConfigPath(), link.ConfigPath()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := setupClients(link); err == nil || !strings.Contains(err.Error(), "regular") {
+	if _, err := setupClients(link, false); err == nil || !strings.Contains(err.Error(), "regular") {
 		t.Fatal("accepted symlink")
 	}
 }

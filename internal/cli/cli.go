@@ -27,6 +27,7 @@ func commands() []command {
 		{"init", "Create the ELIDA home folder and its config", runInit},
 		{"setup", "Enable named client keys for Claude Code and Codex and restart ELIDA", runSetup},
 		{"run", "Launch claude or codex through local ELIDA", runClient},
+		{"eval", "Verify an agent task and record its outcome (--help for usage)", runEval},
 		{"start", "Start ELIDA in the background (and at every login)", runStart},
 		{"stop", "Stop the background ELIDA", runStop},
 		{"restart", "Restart the background ELIDA", runRestart},

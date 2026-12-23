@@ -6,8 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"regexp"
 	"time"
 )
+
+// Revision labels and model identifiers, never raw evaluation output.
+var outcomeLabel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$`)
+
+// ValidOutcomeLabel applies the same label contract before a CLI run and on submission.
+func ValidOutcomeLabel(value string) bool { return outcomeLabel.MatchString(value) }
 
 // TaskOutcome contains evaluator claims only. Do not add the agent's
 // transcript, tool arguments or free-form diagnostics here.
@@ -28,7 +35,7 @@ type TaskOutcome struct {
 
 // OutcomeView projects only run counters and this evaluator's result.
 type OutcomeView struct {
-	hasFailover  bool
+	HasFailover  bool         `json:"has_failover,omitempty"`
 	Client       string       `json:"client"`
 	Evaluator    string       `json:"evaluator"`
 	ExecutionID  string       `json:"execution_id"`
@@ -83,7 +90,7 @@ func (s *SQLiteStore) outcomeInTx(ctx context.Context, tx *sql.Tx, client, evalu
         WHERE s.id=? AND json_extract(s.metadata, '$.client')=?
           AND COALESCE(json_extract(s.metadata, '$.resumed'), '') <> 'true'
           AND s.state IN ('completed','timeout','killed')`, evaluator, id, client).
-		Scan(&v.StartTime, &v.State, &v.DurationMS, &v.RequestCount, &v.TokensIn, &v.TokensOut, &v.TokensCached, &reportedStart, &prior, &v.RecordedAt, &v.hasFailover)
+		Scan(&v.StartTime, &v.State, &v.DurationMS, &v.RequestCount, &v.TokensIn, &v.TokensOut, &v.TokensCached, &reportedStart, &prior, &v.RecordedAt, &v.HasFailover)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}

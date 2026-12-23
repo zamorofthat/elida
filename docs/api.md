@@ -313,6 +313,8 @@ curl http://localhost:9090/control/settings/diff
 
 Use `/control/outcomes` to link a CI verdict or human assessment to one ended session. See the [agent improvement memory design](proposals/agent-improvement-memory.md) for the proposed comparison workflow. No outcome changes an enforcement or routing decision.
 
+For a local command or CI check, [`elida eval`](eval.md) handles the read, verification and submission steps. The outcome view includes `has_failover: true` when the run has failover evidence or its failover record cannot be parsed. The CLI excludes those runs from model-specific results.
+
 ### Configure one evaluator
 
 Merge this fragment into an existing configuration. Use three distinct secrets, keep the control listener private and grant the evaluator only `ELIDA_CI_REPORTER_KEY`. The proxy and evaluator each need their own credentials.

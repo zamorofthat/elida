@@ -164,7 +164,7 @@ func (p *ComparisonPlan) checkRun(v *OutcomeView, ref *RunReference, task string
 		return TrialResult{Status: "unsafe", Isolation: trial.Isolation, Enforcement: trial.Enforcement}
 	case trial.Budget != p.Budget:
 		return TrialResult{Status: "budget_mismatch"}
-	case v.hasFailover:
+	case v.HasFailover:
 		return TrialResult{Status: "failover"}
 	case trial.ElapsedMS <= 0 || v.RequestCount < 1:
 		return TrialResult{Status: "unmeasured"}

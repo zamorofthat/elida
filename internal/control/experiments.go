@@ -23,7 +23,7 @@ type experimentBody struct{ storage.Experiment }
 
 func (b experimentBody) valid() bool {
 	if !session.SafeID(b.ExperimentID) || !session.SafeID(b.ProblemID) ||
-		!outcomeLabel.MatchString(b.BaselineRevision) || !outcomeLabel.MatchString(b.CandidateRevision) ||
+		!storage.ValidOutcomeLabel(b.BaselineRevision) || !storage.ValidOutcomeLabel(b.CandidateRevision) ||
 		b.BaselineRevision == b.CandidateRevision || !digestLabel.MatchString(b.WorkloadSHA256) {
 		return false
 	}

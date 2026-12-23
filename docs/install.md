@@ -66,6 +66,8 @@ Check `elida status` or open `elida dashboard` after sending a request.
 If you use TLS, a remote proxy or trusted loopback bypass, configure
 your tools and credentials manually.
 
+To verify a task automatically after the tool exits, see [Evaluate an agent run](eval.md). The opt-in `elida setup --eval` enables control authentication and creates separate reporter credentials.
+
 ## Point an AI tool at ELIDA without proxy authentication
 
 ELIDA only sees traffic that is sent through it. `elida status` prints the address your tools should use (by default `http://127.0.0.1:8421`):
@@ -86,6 +88,7 @@ A new install only watches: risky requests are flagged and shown in the dashboar
 |---|---|
 | `elida setup` | Generate named proxy keys and start or restart ELIDA |
 | `elida run claude` / `elida run codex` | Launch a local tool with its own proxy credentials |
+| [`elida eval`](eval.md) | Run an independent check and record a task outcome (experimental) |
 | `elida status` | Whether ELIDA is running, the address for your AI tools, and the dashboard address |
 | `elida dashboard` | Open the dashboard in your browser |
 | `elida doctor` | Check the install; each problem comes with the command that fixes it. `--online` also checks for a newer release |

@@ -43,3 +43,19 @@ For token counts the answer is the sum for build B minus the sum for A, using th
 - The comparison API can flag complete results as `ready_for_review`. All decisions remained `held`. No real deployment, reviewer approval or rollback took place.
 
 For the next evaluation, freeze the tool schema and grader, use a separate set of operator tasks from unrelated runs, and measure both answer quality and latency. Keep the two failed cases as regression fixtures outside the new set.
+
+## CLI feedback pilot
+
+**Decision — keep feedback opt-in.** We tested whether telling a local model that an earlier attempt passed or failed helped it answer the same question. This experiment held the lookup data fixed. It tested a different change from the summaries above.
+
+A temporary adapter implemented the Codex launcher's environment contract and sent the requests to local Qwen2.5-7B-Instruct Q4_K_M through ELIDA. The `codex` agent label identifies that launcher. The vendor CLI and hosted models were outside this test. An independent executable checked the numeric answer. All nine sessions ended by idle timeout.
+
+For each question the [evaluation CLI](../../docs/eval.md) recorded a first attempt. Two new executions then referenced it with `--against`. Only the feedback arm included the `{{ELIDA_PRIOR}}` placeholder in its prompt. The model received the verdict and, for a failure, the generic `test_failure` category. It received no prior answer or explanation. The same question, evidence, model, seed, temperature of zero and grader were used in each pair.
+
+| Question | First attempt | Control | With verdict |
+|---|---|---|---|
+| Burst, primary uncached token change | Fail | Fail | Fail |
+| Burst, fixed native p50 change | Pass | Pass | Fail |
+| Spill, fixed AIPerf uncached token change | Fail | Fail | Fail |
+
+The fixture verified that the CLI supplied the requested feedback and that both new executions cited the correct prior result. The feedback arm lost one case and gained none. Three repeated questions from familiar archives cannot establish a general effect. The experiment also cannot separate the wording change from the effect of the verdict itself. Keep the failed cases as regression fixtures. For a future experiment, compare a fixed diagnostic from the verifier with a neutral prompt of similar length on independent engineering tasks.

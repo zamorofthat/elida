@@ -36,21 +36,21 @@ type comparisonBody struct{ storage.ComparisonPlan }
 func (b comparisonBody) valid() bool { return validPlan(&b.ComparisonPlan) }
 
 func validPlan(p *storage.ComparisonPlan) bool {
-	if p == nil || !digestLabel.MatchString(p.WorkloadSHA256) || !outcomeLabel.MatchString(p.EvaluatorVersion) ||
+	if p == nil || !digestLabel.MatchString(p.WorkloadSHA256) || !storage.ValidOutcomeLabel(p.EvaluatorVersion) ||
 		!validBudget(p.Budget) || p.Baseline == p.Candidate || len(p.Tasks) == 0 || p.Repeats < 1 ||
 		p.Repeats > maxComparisonPairs/len(p.Tasks) || len(p.Pairs) > len(p.Tasks)*p.Repeats {
 		return false
 	}
 	for _, r := range []storage.Revision{p.Baseline, p.Candidate} {
 		for _, label := range []string{r.Agent, r.AgentVersion, r.Model, r.ConfigVersion} {
-			if !outcomeLabel.MatchString(label) {
+			if !storage.ValidOutcomeLabel(label) {
 				return false
 			}
 		}
 	}
 	slots := make(map[string]map[int]bool)
 	for _, task := range p.Tasks {
-		if !outcomeLabel.MatchString(task) || slots[task] != nil {
+		if !storage.ValidOutcomeLabel(task) || slots[task] != nil {
 			return false
 		}
 		slots[task] = make(map[int]bool)

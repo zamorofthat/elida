@@ -28,8 +28,8 @@ func validCitation(c *storage.Citation) bool {
 
 func (b *proposalBody) valid() bool {
 	if !session.SafeID(b.ProposalID) || !session.SafeID(b.ProblemID) ||
-		!outcomeLabel.MatchString(b.Optimizer) || !outcomeLabel.MatchString(b.CandidateRevision) ||
-		!outcomeLabel.MatchString(b.RollbackRevision) || b.CandidateRevision == b.RollbackRevision || !validCitation(&b.Evidence) {
+		!storage.ValidOutcomeLabel(b.Optimizer) || !storage.ValidOutcomeLabel(b.CandidateRevision) ||
+		!storage.ValidOutcomeLabel(b.RollbackRevision) || b.CandidateRevision == b.RollbackRevision || !validCitation(&b.Evidence) {
 		return false
 	}
 	switch b.Objective {

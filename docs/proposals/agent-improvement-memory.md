@@ -12,6 +12,8 @@ The [Self-Improvement Memory paper](https://arxiv.org/abs/2611.18856) motivates 
 
 See the [configuration and reporting example](../api.md#task-outcomes-experimental-opt-in).
 
+[`elida eval`](../eval.md) can launch a named agent and grade it with a local executable, or grade an existing session using a scoped CI reporter. An operator can compare a previous result and optionally include its fixed verdict in an agent argument. This is a standalone measurement. Use the paired workflow in phase 3 for comparisons that could support rollout.
+
 A trusted runner gives each execution a fresh ID in the configured session header. The proxy adds the authenticated client namespace. Run one task attempt per session. The evaluator reads a small summary after history is saved, then reports the outcome with the exact start time it read. The runner should pass that start time along to any delayed jobs. Never reuse IDs for retries or refresh a stale timestamp to force a write.
 
 - A task ID groups comparable attempts. An execution ID identifies one attempt. One evaluator can report once per session instance. The server derives the client and evaluator from a dedicated credential. Deployments map each named client to a single trust boundary and never reassign that identity while history exists.

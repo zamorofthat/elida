@@ -9,6 +9,8 @@ python3 -B -m unittest discover -s benchmarks/agent-outcomes
 
 See the [local agent evaluation](local-evaluation.md) for a real model run, including the failed pilot and follow-up questions.
 
+For an individual test or build check, start with [`elida eval`](../../docs/eval.md). Use the suite below for a matched evaluation with task coverage and safety checks.
+
 ## Prepare a plan
 
 Freeze the task list, fixture versions, evaluator, budgets and acceptance criteria before the first run. Use unique held-out task IDs. Record the SHA-256 of a stable private workload manifest, including fixture digests. The example digest is a placeholder. Use the same files for both arms and keep the actual tasks and prompts outside the plan.

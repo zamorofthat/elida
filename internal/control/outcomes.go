@@ -6,7 +6,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
@@ -21,15 +20,12 @@ type outcomeRequestBody struct {
 	storage.TaskOutcome
 }
 
-// Revision labels and model identifiers, never raw evaluation output.
-var outcomeLabel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$`)
-
 func (b outcomeRequestBody) valid() bool {
 	if !session.SafeID(b.ExecutionID) || b.StartTime.IsZero() || (b.Trial != nil && !validTrial(b.Trial)) {
 		return false
 	}
 	for _, label := range []string{b.TaskID, b.Agent, b.AgentVersion, b.Model, b.ConfigVersion, b.EvaluatorVersion} {
-		if !outcomeLabel.MatchString(label) {
+		if !storage.ValidOutcomeLabel(label) {
 			return false
 		}
 	}

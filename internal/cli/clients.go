@@ -3,8 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,9 +23,10 @@ import (
 func runSetup(args []string, version string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	evaluation := fs.Bool("eval", false, "enable local control authentication and evaluation reporters")
 	noStart := fs.Bool("no-start", false, "only configure keys, leaving the service alone")
 	if fs.Parse(args) != nil || fs.NArg() != 0 {
-		outln(stderr, "Usage: elida setup [--no-start]")
+		outln(stderr, "Usage: elida setup [--eval] [--no-start]")
 		return 2
 	}
 	h, err := ResolveHome()
@@ -39,12 +38,15 @@ func runSetup(args []string, version string, stdout, stderr io.Writer) int {
 		outln(stderr, "elida setup: could not initialize the ELIDA home; run elida doctor")
 		return 1
 	}
-	changed, err := setupClients(h)
+	changed, err := setupClients(h, *evaluation)
 	if err != nil {
 		outf(stderr, "elida setup: %v\n", err)
 		return 1
 	}
 	outln(stdout, "Named proxy keys configured for claude-code and codex. Other clients need proxy authentication.")
+	if *evaluation {
+		outln(stdout, "Local evaluation enabled. The dashboard and control API require the control key in config.yaml. Run elida eval --help.")
+	}
 	if *noStart {
 		outln(stdout, "Run elida restart to load the configuration.")
 	} else if changed {
@@ -104,7 +106,7 @@ func childNode(parent *yaml.Node, key string, kind yaml.Kind) (*yaml.Node, error
 	return v, nil
 }
 
-func setupClients(h Home) (bool, error) {
+func setupClients(h Home, evaluation bool) (bool, error) {
 	path := h.ConfigPath()
 	root, err := os.OpenRoot(h.Dir)
 	if err != nil {
@@ -159,16 +161,23 @@ func setupClients(h Home) (bool, error) {
 			}
 			continue
 		}
-		var secret [32]byte
-		if _, err = rand.Read(secret[:]); err != nil {
-			return false, err
+		key, keyErr := randomClientKey()
+		if keyErr != nil {
+			return false, keyErr
 		}
 		var node yaml.Node
-		if err = node.Encode(config.ProxyAuthKey{Name: name, Key: hex.EncodeToString(secret[:])}); err != nil {
+		if err = node.Encode(config.ProxyAuthKey{Name: name, Key: key}); err != nil {
 			return false, err
 		}
 		keys.Content = append(keys.Content, &node)
 		changed = true
+	}
+	if evaluation {
+		added, setupErr := setupEvaluators(doc.Content[0], cfg)
+		if setupErr != nil {
+			return false, setupErr
+		}
+		changed = changed || added
 	}
 	if !changed {
 		if info.Mode().Perm()&0077 != 0 {
@@ -199,7 +208,8 @@ func setupClients(h Home) (bool, error) {
 		return false, writeErr
 	}
 	next, err := config.Load(tmp.Name())
-	if err != nil || !next.Proxy.Auth.Enabled || namedKey(next, "claude-code") == "" || namedKey(next, "codex") == "" {
+	if err != nil || !next.Proxy.Auth.Enabled || namedKey(next, "claude-code") == "" || namedKey(next, "codex") == "" ||
+		evaluation && (evalKey(next, "codex") == "" || evalKey(next, "claude-code") == "") {
 		return false, errors.New("client configuration failed validation; original kept")
 	}
 	current, err := root.ReadFile(configName)
@@ -245,11 +255,21 @@ func runClient(args []string, _ string, stdout, stderr io.Writer) int {
 }
 
 func clientCommand(cfg *config.Config, tool string, args []string) (*exec.Cmd, error) {
-	name := "claude-code"
-	if tool == "codex" {
-		name = "codex"
+	return evalClientCommand(context.Background(), cfg, tool, args, "")
+}
+
+func clientName(tool string) string {
+	if tool == "claude" {
+		return "claude-code"
 	}
-	key := namedKey(cfg, name)
+	return tool
+}
+
+func evalClientCommand(ctx context.Context, cfg *config.Config, tool string, args []string, execution string) (*exec.Cmd, error) {
+	if execution != "" && !strings.EqualFold(cfg.Session.Header, "X-Session-ID") {
+		return nil, errors.New("local evaluation requires session.header X-Session-ID")
+	}
+	key := namedKey(cfg, clientName(tool))
 	if !cfg.Proxy.Auth.Enabled || key == "" || strings.Contains(key, "${") || strings.ContainsAny(key, "\r\n") {
 		return nil, errors.New("no usable named key; run elida setup")
 	}
@@ -257,28 +277,35 @@ func clientCommand(cfg *config.Config, tool string, args []string) (*exec.Cmd, e
 		return nil, err
 	}
 	base := "http://" + cfg.Listen
-	env := os.Environ()
+	env := evalEnv(cfg, false)
 	switch tool {
 	case "claude":
 		var headers []string
 		for _, line := range strings.Split(os.Getenv("ANTHROPIC_CUSTOM_HEADERS"), "\n") {
 			header, _, _ := strings.Cut(line, ":")
-			if line != "" && !strings.EqualFold(strings.TrimSpace(header), "X-Elida-API-Key") {
+			header = strings.TrimSpace(header)
+			if line != "" && !strings.EqualFold(header, "X-Elida-API-Key") && (execution == "" || !strings.EqualFold(header, "X-Session-ID")) {
 				headers = append(headers, line)
 			}
 		}
 		headers = append(headers, "X-Elida-API-Key: "+key)
+		if execution != "" {
+			headers = append(headers, "X-Session-ID: "+execution)
+		}
 		env = append(env, "ANTHROPIC_BASE_URL="+base, "ANTHROPIC_CUSTOM_HEADERS="+strings.Join(headers, "\n"))
 	case "codex":
 		if os.Getenv("OPENAI_API_KEY") == "" {
 			return nil, errors.New("set OPENAI_API_KEY to use the Codex API-key provider")
 		}
-		env = append(env, "ELIDA_CODEX_PROXY_KEY="+key, "ELIDA_CODEX_SESSION_ID="+uuid.NewString())
+		if execution == "" {
+			execution = uuid.NewString()
+		}
+		env = append(env, "ELIDA_CODEX_PROXY_KEY="+key, "ELIDA_CODEX_SESSION_ID="+execution)
 		args = append([]string{"-c", `model_provider="elida"`, "-c", fmt.Sprintf(`model_providers.elida={name="ELIDA",base_url=%q,wire_api="responses",env_key="OPENAI_API_KEY",env_http_headers={"X-Elida-API-Key"="ELIDA_CODEX_PROXY_KEY","X-Session-ID"="ELIDA_CODEX_SESSION_ID"}}`, base+"/v1")}, args...)
 	default:
 		return nil, errors.New("unknown client")
 	}
-	cmd := exec.CommandContext(context.Background(), tool, args...) // #nosec G204 -- only the two fixed client names above
+	cmd := exec.CommandContext(ctx, tool, args...) // #nosec G204 -- only the two fixed client names above
 	cmd.Env = env
 	return cmd, nil
 }
