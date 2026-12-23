@@ -650,9 +650,10 @@ type RedisConfig struct {
 
 // ControlConfig holds control API configuration
 type ControlConfig struct {
-	Listen  string            `yaml:"listen"`
-	Enabled bool              `yaml:"enabled"`
-	Auth    ControlAuthConfig `yaml:"auth"`
+	OutcomeReporters []OutcomeReporter `yaml:"outcome_reporters,omitempty"`
+	Listen           string            `yaml:"listen"`
+	Enabled          bool              `yaml:"enabled"`
+	Auth             ControlAuthConfig `yaml:"auth"`
 }
 
 // ControlAuthConfig holds control API authentication settings
@@ -942,6 +943,11 @@ func Load(path string) (*Config, error) {
 		cfg.Proxy.Auth.Keys[i].Key = expandEnvRefs(cfg.Proxy.Auth.Keys[i].Key)
 	}
 	cfg.Control.Auth.APIKey = expandEnvRefs(cfg.Control.Auth.APIKey)
+	for i := range cfg.Control.OutcomeReporters {
+		r := &cfg.Control.OutcomeReporters[i]
+		r.Key = expandEnvRefs(r.Key)
+		r.ReviewerKey = expandEnvRefs(r.ReviewerKey)
+	}
 	for name, b := range cfg.Backends {
 		b.URL = expandEnvRefs(b.URL)
 		b.APIKey = expandEnvRefs(b.APIKey)
@@ -1843,6 +1849,9 @@ func (c *Config) Validate() *ValidationResult {
 		})
 	}
 	errors = append(errors, validateProxyAuthKeys(c.Proxy.Auth)...)
+	if err := c.validateOutcomeReporters(); err != nil {
+		errors = append(errors, ValidationError{Field: "control.outcome_reporters", Message: err.Error()})
+	}
 	cfErrors, cfWarnings := validateCrossFormat(c)
 	errors = append(errors, cfErrors...)
 	warnings = append(warnings, cfWarnings...)

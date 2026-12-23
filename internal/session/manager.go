@@ -677,20 +677,32 @@ func (m *Manager) KillWithBlock(id string, kb *KillBlockConfig) bool {
 // Resume reactivates a killed session, allowing it to continue
 // Returns false if session is terminated (cannot be resumed)
 func (m *Manager) Resume(id string) bool {
+	ok, _ := m.ResumeWithCheck(id, nil)
+	return ok
+}
+
+// ResumeWithCheck lets the control plane invalidate evidence for this exact
+// session instance before making it active again.
+func (m *Manager) ResumeWithCheck(id string, check func(time.Time) error) (bool, error) {
 	sess, ok := m.store.Get(id)
 	if !ok {
-		return false
+		return false, nil
 	}
 
-	if sess.GetState() != Killed {
-		return false
+	if sess.GetState() != Killed || sess.IsTerminated() {
+		return false, nil
 	}
 
+	if check != nil {
+		if err := check(sess.StartTime); err != nil {
+			return false, err
+		}
+	}
 	if !sess.Resume() {
 		slog.Warn("cannot resume terminated session",
 			"session_id", id,
 		)
-		return false
+		return false, nil
 	}
 
 	m.live.Load().publish(sess.ID, LiveEvent{Type: "session_resumed"})
@@ -703,7 +715,7 @@ func (m *Manager) Resume(id string) bool {
 		"requests", sess.RequestCount,
 	)
 
-	return true
+	return true, nil
 }
 
 // Unpin removes a session's failover pin, so its next request goes through

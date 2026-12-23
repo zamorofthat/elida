@@ -405,3 +405,38 @@ before promoting any profile.
 
 Run unit tests with `cd benchmarks/kv-cache && python3 -B test_lab.py`.
 See the [routing proposal](../../docs/proposals/kv-cache-aware-routing.md).
+
+## Import matched experiments
+
+Use `import_experiment.py` to turn a private matched two-build GPU archive into one [experiment report](../../docs/api.md#experiment-history-experimental-opt-in). The importer runs offline with Python and the existing benchmark code. It needs no running ELIDA instance, GPU, container, credentials or network. It reads files as data and writes one JSON object to standard output.
+
+Use a trusted review record like [the burst comparison](experiments/08-matched-3bc5300.json) or [the spare-capacity comparison](experiments/10-spill-gpu-abbd902.json). Each binds the decision to the full build revisions and SHA-256 of the original `evidence/SHA256SUMS`. Check provenance and annotations independently before using a new review. The digest detects changes relative to that review. It cannot authenticate who produced the evidence.
+
+Run from the repository root with `ARCHIVES` pointing at the directory containing the two archived runs. Use a new private output folder.
+
+```sh
+umask 077
+out=$(mktemp -d) || exit 1
+for id in 08-matched-3bc5300 10-spill-gpu-abbd902; do
+  python3 -B benchmarks/kv-cache/import_experiment.py \
+    "${ARCHIVES:?missing private archive directory}/$id/evidence" \
+    "benchmarks/kv-cache/experiments/$id.json" > "$out/$id.json" || exit 1
+done
+printf 'Review the two reports in %s\n' "$out"
+```
+
+Review the payloads before posting them to a private, explicitly configured control listener. Send the older report first so history lists the follow-up first.
+
+```sh
+url=http://127.0.0.1:9421/control/experiments
+auth="Authorization: Bearer ${ELIDA_CI_REPORTER_KEY:?missing outcome key}"
+for id in 08-matched-3bc5300 10-spill-gpu-abbd902; do
+  curl -fsS -H "$auth" -H 'Content-Type: application/json' \
+    --data-binary "@$out/$id.json" "$url" >/dev/null || exit 1
+done
+curl -fsS -H "$auth" "$url?problem_id=kv-burst-spill"
+```
+
+Only the matched GPU format with a primary run, successful preflight and fixed run at 120 or 160 requests/s is supported. The importer checks the manifest, comparison files and referenced trace digests. It checks the matrix, same host, isolation controls and complete timing and token coverage. Every trial within a stage must have the same prompt token count for each session and turn. Matching totals alone are insufficient. It recalculates switch counts, uncached tokens, p50 and p95 first-token latency, missed sends and valid rounds. Legacy traces omit elapsed time, so throughput comes from the checksum-bound report.
+
+A and B denote the baseline and candidate revisions. Each runs both the round-robin (`baseline`) and `prefix` profiles. The five groups retain all 56 trial summaries. Each trial contains 640 requests. A missing timing schedule for response-paced traffic is `late: null`. Any late send at the 5 ms tolerance excludes the entire fixed round. Keep the affected measurements visible and withhold a four-round comparison if any round failed. Raw requests, host identifiers and trace paths stay in the archive. A recorded decision never qualifies a release.

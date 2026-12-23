@@ -410,7 +410,26 @@ type semanticDecisionsColumn struct {
 
 // SQLiteStore provides persistent storage for session history
 type SQLiteStore struct {
-	db *sql.DB
+	db   *sql.DB
+	live func(context.Context, string) (*session.Session, error)
+}
+
+// WithLiveSessions binds outcome lookups to the control plane's current
+// sessions. The original store still owns the shared database connection.
+func (s *SQLiteStore) WithLiveSessions(live session.Store) *SQLiteStore {
+	view := &SQLiteStore{db: s.db}
+	// A Redis read error must not be treated as an absent live session.
+	if remote, ok := live.(interface {
+		GetContext(context.Context, string) (*session.Session, error)
+	}); ok {
+		view.live = remote.GetContext
+	} else if live != nil {
+		view.live = func(_ context.Context, id string) (*session.Session, error) {
+			sess, _ := live.Get(id)
+			return sess, nil
+		}
+	}
+	return view
 }
 
 // SchemaVersion is the version of the database layout this release reads and
@@ -507,6 +526,50 @@ func (s *SQLiteStore) migrate() error {
 	CREATE INDEX IF NOT EXISTS idx_sessions_end_time ON sessions(end_time);
 	CREATE INDEX IF NOT EXISTS idx_sessions_state ON sessions(state);
 	CREATE INDEX IF NOT EXISTS idx_sessions_backend ON sessions(backend);
+
+	-- An outcome belongs to one instance of a named session. SaveSession
+	-- replaces rows even for the same instance, so keep matches on resave.
+	CREATE TABLE IF NOT EXISTS session_outcomes (
+		session_id TEXT NOT NULL,
+		start_time DATETIME NOT NULL,
+		evaluator TEXT NOT NULL,
+		result TEXT NOT NULL,
+		recorded_at DATETIME NOT NULL,
+		PRIMARY KEY (session_id, evaluator)
+	);
+	CREATE TRIGGER IF NOT EXISTS expire_session_outcomes AFTER DELETE ON sessions
+	BEGIN
+		DELETE FROM session_outcomes WHERE session_id=OLD.id;
+	END;
+
+	CREATE TABLE IF NOT EXISTS experiments (
+		seq INTEGER PRIMARY KEY,
+		client TEXT NOT NULL,
+		evaluator TEXT NOT NULL,
+		experiment_id TEXT NOT NULL,
+		problem_id TEXT NOT NULL,
+		recorded_at DATETIME NOT NULL,
+		payload TEXT NOT NULL,
+		UNIQUE (client, evaluator, experiment_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_experiment_history ON experiments(client, evaluator, problem_id, seq);
+	CREATE INDEX IF NOT EXISTS idx_experiment_retention ON experiments(recorded_at);
+
+	CREATE TABLE IF NOT EXISTS recommendations (
+		client TEXT NOT NULL,
+		evaluator TEXT NOT NULL,
+		proposal_id TEXT NOT NULL,
+		evidence_id TEXT NOT NULL,
+		approval_id TEXT NOT NULL DEFAULT '',
+		check_id TEXT NOT NULL DEFAULT '',
+		payload TEXT NOT NULL,
+		PRIMARY KEY (client, evaluator, proposal_id)
+	);
+	CREATE TRIGGER IF NOT EXISTS expire_recommendations AFTER DELETE ON experiments
+	BEGIN
+		DELETE FROM recommendations WHERE client=OLD.client AND evaluator=OLD.evaluator
+			AND OLD.experiment_id IN (evidence_id,approval_id,check_id);
+	END;
 
 	-- Voice session CDR table
 	CREATE TABLE IF NOT EXISTS voice_sessions (
@@ -705,7 +768,7 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	prior, err := loadPriorHistory(tx, record.ID, record.StartTime)
+	prior, err := loadPriorHistory(tx, &record)
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
 	}

@@ -1,0 +1,13 @@
+{
+  "experiment_id": "10-spill-gpu-abbd902",
+  "problem_id": "kv-burst-spill",
+  "baseline_revision": "170153773195ff6cf5f19df13476406779d76330",
+  "candidate_revision": "abbd902d94fa413f7d5b839e004e1fddd8398ca9",
+  "change": "Require spare capacity on the peer after a burst spill.",
+  "hypothesis": "A switch can lose a warm prefix when the other replica has little spare capacity.",
+  "expected_effect": "Reduce unnecessary switches and uncached tokens while preserving tail latency and throughput.",
+  "selection_criteria": "Check matched response-paced and fixed profiles for fewer switches, lower prefill work and a 20% p50 improvement over round-robin with no tail regression.",
+  "decision": "held",
+  "reason": "Response-paced prefix switches fell from 79 to 32 within this run. Candidate median p50 was 14.27% slower than round-robin in that profile. No profile met the 20% target.",
+  "evidence_sha256": "f035ee80be1b032f4c674d377cc8c3a91dd32e8f9e20a9b4d13b8b989f7415f5"
+}

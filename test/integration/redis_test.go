@@ -474,3 +474,40 @@ func TestRedisStore_Agreement(t *testing.T) {
 		t.Fatal("agreement lost on Redis round trip")
 	}
 }
+
+func TestRedisStore_OutcomeLifecycle(t *testing.T) {
+	skipIfNoRedis(t)
+	store := newTestRedisStore(t)
+	s := session.NewSession("team:run", "backend", "client")
+	get := func() *session.Session {
+		t.Helper()
+		current, err := store.GetContext(t.Context(), s.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	if get() != nil {
+		t.Fatal("unexpected live session")
+	}
+	store.Put(s)
+	s.Kill()
+	store.Put(s)
+	if !get().MatchesOutcome(s.StartTime) {
+		t.Fatal("missing first ended session")
+	}
+	if !s.Resume() {
+		t.Fatal("could not resume")
+	}
+	store.Put(s)
+	s.Kill()
+	store.Put(s)
+	if get().MatchesOutcome(s.StartTime) {
+		t.Fatal("ambiguous resumed run eligible for an outcome")
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := store.GetContext(canceled, s.ID); err == nil {
+		t.Fatal("failed lookup indistinguishable from missing session")
+	}
+}

@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"maps"
 	"time"
 
 	"elida/internal/policy"
@@ -54,11 +55,13 @@ type priorHistory struct {
 //     history that row already carried.
 //   - A stored row from an earlier session: everything that row holds,
 //     which already includes its own prior history.
-func loadPriorHistory(tx *sql.Tx, id string, start time.Time) (priorHistory, error) {
+func loadPriorHistory(tx *sql.Tx, record *SessionRecord) (priorHistory, error) {
+	id, start := record.ID, record.StartTime
 	var storedStart time.Time
-	var captured, violations, shadow, decisions, cshadow, prior sql.NullString
-	err := tx.QueryRow(`SELECT start_time, captured_content, violations, semantic_shadow, semantic_decisions, correlation_shadow, prior_history FROM sessions WHERE id = ?`, id).
-		Scan(&storedStart, &captured, &violations, &shadow, &decisions, &cshadow, &prior)
+	var captured, violations, shadow, decisions, cshadow, prior, resumed sql.NullString
+	err := tx.QueryRow(`SELECT start_time, captured_content, violations, semantic_shadow, semantic_decisions, correlation_shadow, prior_history,
+		CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.resumed') END FROM sessions WHERE id = ?`, id).
+		Scan(&storedStart, &captured, &violations, &shadow, &decisions, &cshadow, &prior, &resumed)
 	if err == sql.ErrNoRows {
 		return priorHistory{}, nil
 	}
@@ -67,8 +70,22 @@ func loadPriorHistory(tx *sql.Tx, id string, start time.Time) (priorHistory, err
 	}
 	var p priorHistory
 	if storedStart.Equal(start) {
+		// A delayed write of the old ending cannot clear the resume marker.
+		if resumed.String == "true" && record.Metadata["resumed"] != "true" {
+			record.Metadata = maps.Clone(record.Metadata)
+			if record.Metadata == nil {
+				record.Metadata = make(map[string]string)
+			}
+			record.Metadata["resumed"] = "true"
+		}
 		unmarshalJSON(prior, &p, "prior_history", id)
 		return p, nil
+	}
+	// A reused ID starts with no evaluator verdicts. Compare instants in
+	// Go above because the same session can be saved with a new UTC offset.
+	// This delete rolls back with the session write if saving fails.
+	if _, err := tx.Exec("DELETE FROM session_outcomes WHERE session_id=?", id); err != nil {
+		return priorHistory{}, fmt.Errorf("reset session outcomes: %w", err)
 	}
 	unmarshalJSON(violations, &p.Violations, "violations", id)
 	unmarshalJSON(captured, &p.CapturedContent, "captured_content", id)

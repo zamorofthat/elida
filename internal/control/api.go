@@ -205,8 +205,9 @@ type Handler struct {
 	mux        *http.ServeMux
 
 	// Authentication
-	authEnabled bool
-	apiKey      string
+	outcomeReporters []config.OutcomeReporter
+	authEnabled      bool
+	apiKey           string
 
 	// instructionRegistry, when set, adds instruction_integrity to /control/stats
 	instructionRegistry *instruction.Registry
@@ -221,6 +222,11 @@ type Handler struct {
 
 // Option configures a Handler.
 type Option func(*Handler)
+
+// WithOutcomeReporters enables client-scoped outcomes and experiment history.
+func WithOutcomeReporters(reporters []config.OutcomeReporter) Option {
+	return func(h *Handler) { h.outcomeReporters = reporters }
+}
 
 // WithHistory enables session history storage.
 func WithHistory(store *storage.SQLiteStore) Option {
@@ -291,6 +297,10 @@ func New(store session.Store, manager *session.Manager, opts ...Option) *Handler
 	h.streamCtx, h.stopStreams = context.WithCancel(context.Background())
 	for _, opt := range opts {
 		opt(h)
+	}
+
+	if h.historyStore != nil && len(h.outcomeReporters) != 0 {
+		h.historyStore = h.historyStore.WithLiveSessions(store)
 	}
 
 	// Dashboard UI (catch-all pattern for Go 1.22+)
@@ -608,6 +618,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Reporter credentials authorize only these exact paths. All other
+	// control routes keep the existing administrator check below.
+	switch r.URL.Path {
+	case "/control/outcomes", "/control/experiments", "/control/comparisons", recommendationPath, reviewPath:
+		h.handleReporter(w, r)
+		return
+	}
+
 	// Check authentication for /control/* endpoints.
 	//
 	// Two probe routes are exempt, because a liveness or readiness probe
@@ -895,7 +913,7 @@ func (h *Handler) handleSession(w http.ResponseWriter, r *http.Request) {
 		case "terminate":
 			h.terminateSession(w, sessionID)
 		case "resume":
-			h.resumeSession(w, sessionID)
+			h.resumeSession(w, r, sessionID)
 		case "unpin":
 			h.unpinSession(w, sessionID)
 		default:
@@ -1000,10 +1018,25 @@ func (h *Handler) unpinSession(w http.ResponseWriter, id string) {
 }
 
 // resumeSession handles POST /control/sessions/{id}/resume
-func (h *Handler) resumeSession(w http.ResponseWriter, id string) {
+func (h *Handler) resumeSession(w http.ResponseWriter, r *http.Request, id string) {
 	slog.Info("resume request received", "session_id", id)
 
-	if h.manager.Resume(id) {
+	resumed, err := h.manager.ResumeWithCheck(id, func(start time.Time) error {
+		client, _, named := strings.Cut(id, ":")
+		if named && h.historyStore != nil {
+			for _, reporter := range h.outcomeReporters {
+				if reporter.Client == client {
+					return h.historyStore.MarkResumed(r.Context(), id, start)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		http.Error(w, "Cannot invalidate prior session outcome", http.StatusServiceUnavailable)
+		return
+	}
+	if resumed {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status":     "resumed",
 			"session_id": id,

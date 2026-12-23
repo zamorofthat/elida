@@ -203,6 +203,10 @@ jobs:
         if: matrix.coverage
         run: python3 -B -m unittest discover -s scripts -p test_soak_report.py
 
+      - name: Test paired agent comparison runner
+        if: matrix.coverage
+        run: python3 -B -m unittest discover -s benchmarks/agent-outcomes
+
       - name: Test KV benchmark client and promotion checks
         if: matrix.coverage
         run: |
