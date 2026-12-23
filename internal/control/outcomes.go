@@ -25,7 +25,7 @@ type outcomeRequestBody struct {
 var outcomeLabel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$`)
 
 func (b outcomeRequestBody) valid() bool {
-	if !session.SafeID(b.ExecutionID) || b.StartTime.IsZero() {
+	if !session.SafeID(b.ExecutionID) || b.StartTime.IsZero() || (b.Trial != nil && !validTrial(b.Trial)) {
 		return false
 	}
 	for _, label := range []string{b.TaskID, b.Agent, b.AgentVersion, b.Model, b.ConfigVersion, b.EvaluatorVersion} {
@@ -73,11 +73,14 @@ func (h *Handler) handleReporter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.URL.Path == "/control/experiments" {
+	switch r.URL.Path {
+	case "/control/comparisons":
+		h.handleComparison(w, r, reporter)
+	case "/control/experiments":
 		h.handleExperiments(w, r, reporter)
-		return
+	case "/control/outcomes":
+		h.handleOutcomes(w, r, reporter)
 	}
-	h.handleOutcomes(w, r, reporter)
 }
 
 func (h *Handler) handleOutcomes(w http.ResponseWriter, r *http.Request, reporter config.OutcomeReporter) {

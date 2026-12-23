@@ -98,4 +98,5 @@ storage:
 			t.Fatal("unsafe or incomplete history")
 		}
 	}
+	t.Run("compare revisions", func(t *testing.T) { testComparisonRunner(t, e) })
 }

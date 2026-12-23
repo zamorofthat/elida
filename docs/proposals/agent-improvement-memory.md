@@ -1,6 +1,6 @@
 # Agent improvement memory
 
-**Status** — Post-1.0 proposal. Phases 1 and 2 are implemented on the feature branch as opt-in local APIs. This work does not change the release candidate.
+**Status** — Post-1.0 proposal. Phases 1 through 3 are implemented on the feature branch as opt-in local APIs. This work does not change the release candidate.
 
 ## Purpose
 
@@ -42,6 +42,10 @@ The first attempt motivated a narrower spill rule. On the second run, the rule r
 ## Phase 3 — Compare revisions
 
 Run the same held-out tasks on both revisions with matched budgets and a fixed evaluator. Report paired task outcomes, unknown coverage, cost per successful task and tail latency. Keep incomplete pairs visible, separate different evaluator versions, and require enough independent runs for a useful comparison. A skipped isolation check or weaker enforcement disqualifies a candidate even when it is faster.
+
+The [local runner](../../benchmarks/agent-outcomes/README.md) uses a fixed task list, fresh executions and alternating order. The [comparison API](../api.md#paired-comparisons) checks both sides against one plan and one reporter. Three complete pairs per task are the minimum for review. A single loss remains a regression even when the overall pass rate is unchanged. Inspect the individual task results and performance changes before recording a decision.
+
+The end-to-end fixture runs six synthetic attempts through the proxy and deliberately fails one candidate attempt. It tests evidence handling and the CI exit code. Real model conclusions require a trusted evaluator, private held-out workload and actual paired runs.
 
 ## Phase 4 — Review recommendations
 

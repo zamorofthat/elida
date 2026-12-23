@@ -12,6 +12,7 @@ import (
 // Experiment is a retrospective decision supplied by a trusted evaluator.
 // Exactly one source links it to live outcomes or offline replay evidence.
 type Experiment struct {
+	Comparison        *ComparisonPlan `json:"comparison,omitempty"`
 	ExperimentID      string          `json:"experiment_id"`
 	ProblemID         string          `json:"problem_id"`
 	Source            string          `json:"source"`
@@ -68,6 +69,7 @@ type KVTrial struct {
 }
 
 type ExperimentView struct {
+	Report *ComparisonReport `json:"comparison_report,omitempty"`
 	Experiment
 	RecordedAt time.Time    `json:"recorded_at"`
 	Baseline   *TaskOutcome `json:"baseline_outcome,omitempty"`
@@ -80,6 +82,7 @@ type ExperimentPage struct {
 }
 
 var (
+	ErrComparisonDecision = errors.New("comparison does not support acceptance")
 	ErrExperimentConflict = errors.New("a different experiment is already recorded")
 	ErrExperimentRuns     = errors.New("matching evaluated runs required")
 )
@@ -122,6 +125,15 @@ func (s *SQLiteStore) RecordExperiment(ctx context.Context, client, evaluator st
 		}
 		if v.Baseline.TaskID != v.Candidate.TaskID || v.Baseline.EvaluatorVersion != v.Candidate.EvaluatorVersion {
 			return nil, false, ErrExperimentRuns
+		}
+	}
+	if e.Comparison != nil {
+		v.Report, err = compareInTx(ctx, tx, client, evaluator, e.Comparison)
+		if err != nil {
+			return nil, false, err
+		}
+		if e.Decision == "accepted" && v.Report.Status != "ready_for_review" {
+			return nil, false, ErrComparisonDecision
 		}
 	}
 	payload, err := json.Marshal(v)

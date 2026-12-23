@@ -37,6 +37,12 @@ func (b experimentBody) valid() bool {
 	default:
 		return false
 	}
+	if b.Source == "comparison" {
+		return validComparisonExperiment(b.Experiment)
+	}
+	if b.Comparison != nil {
+		return false
+	}
 	switch b.Source {
 	case "outcomes":
 		if b.Runs == nil || b.KV != nil {
@@ -126,7 +132,7 @@ func (h *Handler) handleExperiments(w http.ResponseWriter, r *http.Request, repo
 		}
 		view, created, err := h.historyStore.RecordExperiment(r.Context(), reporter.Client, reporter.Name, body.Experiment)
 		switch {
-		case errors.Is(err, storage.ErrExperimentConflict), errors.Is(err, storage.ErrExperimentRuns):
+		case errors.Is(err, storage.ErrExperimentConflict), errors.Is(err, storage.ErrExperimentRuns), errors.Is(err, storage.ErrComparisonDecision):
 			http.Error(w, err.Error(), http.StatusConflict)
 		case err != nil:
 			http.Error(w, "Experiment storage unavailable", http.StatusServiceUnavailable)

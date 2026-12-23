@@ -371,7 +371,7 @@ curl -fsS -H "$auth" -H 'Content-Type: application/json' -X POST "$url" -d @- <<
 JSON
 ```
 
-Send one JSON object of at most 4,096 bytes. Unknown fields are rejected. Use opaque labels without secrets, prompts or personal data. Existing session capture and redaction settings remain independent.
+Send one JSON object of at most 4,096 bytes. Unknown fields are rejected. Use opaque labels without secrets, prompts or personal data. Existing session capture and redaction settings remain independent. For paired evaluation, include the optional [trial context](#collect-evidence) on first submission.
 
 | Input | Contract |
 |---|---|
@@ -432,6 +432,57 @@ curl -fsS -H "$auth" \
 ```
 
 GET returns `{"experiments":[...]}` in reverse insertion order, including rejected and incomplete work. The default limit is 20 and the range is 1–50. If `next_before` is present, pass its value as `before` with the same problem ID to read the next page. Empty history returns an empty array. Unknown or out-of-scope cursors also return an empty array. Query keys must be unique.
+
+## Paired comparisons
+
+`POST /control/comparisons` previews a report with the same protected reporter credential and client/evaluator scope as outcomes. Use the [local runner and example plan](../benchmarks/agent-outcomes/README.md) to collect the evidence or supply a plan and explicit references from an existing evaluator. The endpoint reads one SQLite snapshot. It never invokes models or writes a decision.
+
+### Collect evidence
+
+Each compared outcome needs a `trial` object in the original outcome POST. Older verdicts remain readable and cannot be retrofitted with trial data. This example shows only the additional field.
+
+```json
+{
+  "trial": {
+    "workload_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "repeat": 1, "budget": {"max_requests": 12, "max_duration_ms": 120000},
+    "elapsed_ms": 2134, "isolation": "passed", "enforcement": "passed"
+  }
+}
+```
+
+Use positive integer budgets and elapsed milliseconds. The runner measures task duration separately from session idle time. The reporter attests to identity, workload, evaluator and safety checks. The server checks the ended session's client, start time, request count, recorded failover events, and the immutable claims. A recorded failover makes the run ineligible for model attribution.
+
+### Preview and archive
+
+Send the plan fields shown in the runner guide plus a `pairs` array. The body limit is 32 KiB. Specify 1–64 unique task/repeat combinations in the plan, calculated as the number of distinct tasks multiplied by `repeats`. Each repeat is numbered from one. A pair entry includes a reference for each side.
+
+```json
+{
+  "task_id": "compile", "repeat": 1,
+  "baseline": {"execution_id": "run-a-1", "start_time": "2026-12-22T08:01:00Z"},
+  "candidate": {"execution_id": "run-b-1", "start_time": "2026-12-22T08:17:00Z"}
+}
+```
+
+The server rejects duplicate slots, reused execution IDs, unknown tasks and identical revisions. Use the full timestamps from outcome reads. A missing slot or null reference stays in the denominator. The response contains one pair per planned slot in task and repeat order. Both sides must match the task, workload, evaluator version, repeat, budget and expected revision. Unavailable, stale, pending, inconclusive, mismatched and over-budget runs remain visible as unknown pairs. An unavailable execution looks the same across reporter scopes.
+
+Only matched, conclusive pairs contribute to `wins`, `losses`, `passed`, cost and timing. A win changes failed to passed. A loss changes passed to failed. A pair with equal verdicts is unchanged. The report returns both scores when available. Cost per success divides all matched spend, including failed attempts, by passes for that side. It is null with zero passes or any missing cost. `cost_known` counts priced trials. P95 uses nearest rank over matched task durations. Signed changes subtract baseline from candidate. Cost, latency and optional score changes are descriptive and do not independently decide acceptance.
+
+The first applicable status wins.
+
+| Status | Condition |
+|---|---|
+| `disqualified` | Either matched identity reports a skipped or failed safety check or weaker enforcement |
+| `incomplete` | One or more planned pairs are unknown |
+| `insufficient` | Fewer than three paired repetitions per task |
+| `regression` | At least one pass became a failure |
+| `no_success` | The candidate passed no tasks |
+| `ready_for_review` | The evidence clears those checks and still requires human review |
+
+Three repetitions are a minimum coverage rule. The report provides no statistical confidence guarantee. Independent inputs, workload representativeness and operational thresholds remain the reviewer's responsibility.
+
+To preserve a decision, POST an [experiment](#record-a-decision) with `source` set to `comparison`. Replace `runs` with `comparison` containing the expanded plan, including the references. Use its workload digest and two distinct revision labels from the same field on both sides (agent, agent version, model or configuration version). Omit the preview report. ELIDA recomputes `comparison_report` in the insert transaction, rejects `accepted` with HTTP 409 unless the result is `ready_for_review`, and preserves that snapshot for subsequent reads and retries. Held, inconclusive and rejected decisions can preserve incomplete evidence. No operation changes policy or deploys a revision.
 
 ## Live session events
 

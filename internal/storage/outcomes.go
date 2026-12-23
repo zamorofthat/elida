@@ -12,21 +12,23 @@ import (
 // TaskOutcome contains evaluator claims only. Do not add the agent's
 // transcript, tool arguments or free-form diagnostics here.
 type TaskOutcome struct {
-	TaskID           string   `json:"task_id"`
-	Agent            string   `json:"agent"`
-	AgentVersion     string   `json:"agent_version"`
-	Model            string   `json:"model"`
-	ConfigVersion    string   `json:"config_version"`
-	EvaluatorVersion string   `json:"evaluator_version"`
-	Status           string   `json:"status"`
-	FailureCode      string   `json:"failure_code,omitempty"`
-	Score            *float64 `json:"score,omitempty"`
-	CostUSDMicros    *int64   `json:"cost_usd_micros,omitempty"`
-	Retries          *int64   `json:"retries,omitempty"`
+	Trial            *TrialContext `json:"trial,omitempty"`
+	TaskID           string        `json:"task_id"`
+	Agent            string        `json:"agent"`
+	AgentVersion     string        `json:"agent_version"`
+	Model            string        `json:"model"`
+	ConfigVersion    string        `json:"config_version"`
+	EvaluatorVersion string        `json:"evaluator_version"`
+	Status           string        `json:"status"`
+	FailureCode      string        `json:"failure_code,omitempty"`
+	Score            *float64      `json:"score,omitempty"`
+	CostUSDMicros    *int64        `json:"cost_usd_micros,omitempty"`
+	Retries          *int64        `json:"retries,omitempty"`
 }
 
 // OutcomeView projects only run counters and this evaluator's result.
 type OutcomeView struct {
+	hasFailover  bool
 	Client       string       `json:"client"`
 	Evaluator    string       `json:"evaluator"`
 	ExecutionID  string       `json:"execution_id"`
@@ -72,12 +74,15 @@ func outcomeInTx(ctx context.Context, tx *sql.Tx, client, evaluator, executionID
 	var reportedStart sql.NullTime
 	err := tx.QueryRowContext(ctx, `
         SELECT s.start_time, s.state, s.duration_ms, s.request_count, s.tokens_in, s.tokens_out, s.tokens_cached,
-               o.start_time, o.result, o.recorded_at
+               o.start_time, o.result, o.recorded_at,
+               CASE WHEN COALESCE(s.failover, '')='' THEN 0
+                    WHEN NOT json_valid(s.failover) THEN 1
+                    ELSE COALESCE(json_array_length(s.failover, '$.events'), 0)>0 END
         FROM sessions s LEFT JOIN session_outcomes o ON
             o.session_id=s.id AND o.evaluator=?
         WHERE s.id=? AND json_extract(s.metadata, '$.client')=?
           AND s.state IN ('completed','timeout','killed')`, evaluator, id, client).
-		Scan(&v.StartTime, &v.State, &v.DurationMS, &v.RequestCount, &v.TokensIn, &v.TokensOut, &v.TokensCached, &reportedStart, &prior, &v.RecordedAt)
+		Scan(&v.StartTime, &v.State, &v.DurationMS, &v.RequestCount, &v.TokensIn, &v.TokensOut, &v.TokensCached, &reportedStart, &prior, &v.RecordedAt, &v.hasFailover)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}

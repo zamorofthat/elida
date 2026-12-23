@@ -616,7 +616,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Reporter credentials authorize only these exact paths. All other
 	// control routes keep the existing administrator check below.
-	if r.URL.Path == "/control/outcomes" || r.URL.Path == "/control/experiments" {
+	switch r.URL.Path {
+	case "/control/outcomes", "/control/experiments", "/control/comparisons":
 		h.handleReporter(w, r)
 		return
 	}
