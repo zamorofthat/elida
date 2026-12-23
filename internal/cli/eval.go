@@ -39,7 +39,7 @@ func runEval(args []string, _ string, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.outcome.AgentVersion, "agent-version", "", "agent version (required)")
 	fs.StringVar(&o.outcome.ConfigVersion, "revision", "", "configuration revision (required)")
 	fs.StringVar(&o.outcome.EvaluatorVersion, "evaluator-version", "exit-v1", "version of the independent check")
-	fs.BoolVar(&o.diagnostics, "diagnostics", false, "read one fixed diagnostic or action code from verifier stdout")
+	fs.BoolVar(&o.diagnostics, "diagnostics", false, "read a diagnostic with optional structured evidence or a verified action from checker stdout")
 	fs.StringVar(&o.execution, "execution", "", "evaluate an existing execution instead of launching an agent")
 	fs.TextVar(&o.start, "start-time", time.Time{}, "expected RFC3339 start time for --execution")
 	fs.StringVar(&o.against, "against", "", "compare against an earlier execution of this task")
@@ -49,7 +49,7 @@ func runEval(args []string, _ string, stdout, stderr io.Writer) int {
 	usage := func(w io.Writer) {
 		outln(w, "Usage: elida eval [flags] claude|codex [agent arguments] -- CHECK [arguments]")
 		outln(w, "       elida eval [flags] --execution ID AGENT -- CHECK [arguments]")
-		outln(w, "Use {{ELIDA_PRIOR}}, {{ELIDA_DIAGNOSTIC}} or {{ELIDA_CORRECTION}} in agent arguments with --against.")
+		outln(w, "Use {{ELIDA_PRIOR}}, {{ELIDA_DIAGNOSTIC}}, {{ELIDA_EVIDENCE}} or {{ELIDA_CORRECTION}} in agent arguments with --against.")
 		fs.SetOutput(w)
 		fs.PrintDefaults()
 	}
@@ -98,13 +98,14 @@ func (o evalOptions) valid() bool {
 }
 
 type evalPrevious struct {
-	Diagnostic  string              `json:"diagnostic,omitempty"`
-	Correction  *storage.Correction `json:"correction,omitempty"`
-	StartTime   time.Time           `json:"start_time"`
-	ExecutionID string              `json:"execution_id"`
-	Revision    string              `json:"revision"`
-	Status      string              `json:"status"`
-	FailureCode string              `json:"failure_code,omitempty"`
+	Evidence    *storage.FailureEvidence `json:"evidence,omitempty"`
+	Diagnostic  string                   `json:"diagnostic,omitempty"`
+	Correction  *storage.Correction      `json:"correction,omitempty"`
+	StartTime   time.Time                `json:"start_time"`
+	ExecutionID string                   `json:"execution_id"`
+	Revision    string                   `json:"revision"`
+	Status      string                   `json:"status"`
+	FailureCode string                   `json:"failure_code,omitempty"`
 }
 
 type evalResult struct {
@@ -119,14 +120,17 @@ type evalResult struct {
 
 const correctionMarker = "{{ELIDA_CORRECTION}}"
 
-// Prior data is untrusted. Interpolate only the fixed result vocabulary,
-// never revision names, evaluator annotations or content from history.
+// Prior data is untrusted. Only fixed labels and bounded measurements
+// may enter agent arguments. Never interpolate arbitrary verifier text.
 func recallArgs(args []string, previous *evalPrevious) ([]string, error) {
 	const marker = "{{ELIDA_PRIOR}}"
-	var text, diagnostic, action string
+	var text, diagnostic, evidence, action string
 	if previous != nil {
 		if previous.Status == "failed" && previous.FailureCode == "test_failure" && storage.ValidDiagnostic(previous.Diagnostic) {
 			diagnostic = previous.Diagnostic
+			if previous.Evidence != nil {
+				evidence = previous.Evidence.PromptText()
+			}
 		}
 		if c := previous.Correction; c != nil && previous.Status == "passed" && storage.ValidAction(c.Action) {
 			action = c.Action
@@ -151,6 +155,7 @@ func recallArgs(args []string, previous *evalPrevious) ([]string, error) {
 		for _, field := range []struct{ marker, value string }{
 			{marker, text},
 			{"{{ELIDA_DIAGNOSTIC}}", diagnostic},
+			{"{{ELIDA_EVIDENCE}}", evidence},
 			{correctionMarker, action},
 		} {
 			if strings.Contains(arg, field.marker) {
@@ -180,8 +185,8 @@ func (o evalOptions) previous(ctx context.Context, r *evalReporter) (*evalPrevio
 	if !a.MatchesTask(&b) || !storage.ValidOutcomeLabel(a.ConfigVersion) {
 		return nil, errors.New("previous task, agent, model or evaluator version does not match")
 	}
-	prev := &evalPrevious{StartTime: view.StartTime, ExecutionID: view.ExecutionID, Revision: a.ConfigVersion, Status: a.Status, FailureCode: a.FailureCode, Diagnostic: a.Diagnostic}
-	if a.Diagnostic != "" && (a.Status != "failed" || a.FailureCode != "test_failure" || !storage.ValidDiagnostic(a.Diagnostic)) {
+	prev := &evalPrevious{StartTime: view.StartTime, ExecutionID: view.ExecutionID, Revision: a.ConfigVersion, Status: a.Status, FailureCode: a.FailureCode, Diagnostic: a.Diagnostic, Evidence: a.Evidence}
+	if !a.ValidFailureDiagnostic() {
 		return nil, errors.New("invalid prior diagnostic")
 	}
 	if c := a.Correction; c != nil && slices.ContainsFunc(o.args, func(arg string) bool { return strings.Contains(arg, correctionMarker) }) {

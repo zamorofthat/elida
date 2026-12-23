@@ -15,7 +15,7 @@ type Correction struct {
 	Action  string       `json:"action"`
 }
 
-// Only these fixed labels can cross from verifier output into later prompts.
+// Only these diagnostic and action labels can enter later prompts.
 var diagnosticActions = map[string][]string{
 	"boundary_error":  {"adjust_bounds", "handle_empty"},
 	"invalid_input":   {"validate_input", "reject_malformed"},
@@ -27,6 +27,16 @@ var diagnosticActions = map[string][]string{
 }
 
 func ValidDiagnostic(code string) bool { return diagnosticActions[code] != nil }
+
+// ValidFailureDiagnostic applies the same rules on submission, storage and recall.
+// Older reports may have a diagnostic without an observation.
+func (a TaskOutcome) ValidFailureDiagnostic() bool {
+	if a.Diagnostic == "" {
+		return a.Evidence == nil
+	}
+	return a.Status == "failed" && a.FailureCode == "test_failure" && a.Correction == nil &&
+		ValidDiagnostic(a.Diagnostic) && (a.Evidence == nil || a.Evidence.Valid())
+}
 
 func MatchesDiagnostic(code, action string) bool {
 	return slices.Contains(diagnosticActions[code], action)
@@ -52,13 +62,16 @@ func (a *TaskOutcome) MatchesTask(b *TaskOutcome) bool {
 func (c Correction) MatchesFailure(v *OutcomeView, task *TaskOutcome, started time.Time) bool {
 	return v != nil && v.RequestCount > 0 && !v.HasFailover && v.ExecutionID == c.Failure.ExecutionID &&
 		v.StartTime.Equal(c.Failure.StartTime) && v.StartTime.Before(started) &&
-		task.MatchesTask(v.Outcome) && v.Outcome.Status == "failed" && v.Outcome.FailureCode == "test_failure" &&
-		v.Outcome.Correction == nil && MatchesDiagnostic(v.Outcome.Diagnostic, c.Action)
+		task.MatchesTask(v.Outcome) && v.Outcome.ValidFailureDiagnostic() &&
+		MatchesDiagnostic(v.Outcome.Diagnostic, c.Action)
 }
 
 var ErrCorrectionEvidence = errors.New("ineligible diagnostic or correction evidence")
 
 func (s *SQLiteStore) verifyDiagnosticEvidence(ctx context.Context, tx *sql.Tx, v *OutcomeView, report *TaskOutcome) error {
+	if !report.ValidFailureDiagnostic() {
+		return ErrCorrectionEvidence
+	}
 	c := report.Correction
 	if c == nil && report.Diagnostic == "" {
 		return nil

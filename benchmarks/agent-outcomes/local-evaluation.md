@@ -138,3 +138,44 @@ Two further matched retries compared citing a successful repair with supplying t
 The main study used 48 sessions and 58 model requests. The separate reproduction used seven sessions and seven requests. All 55 sessions had unique IDs, and independent rescoring reproduced every primary verdict. Private evidence includes the generated patches, compiler attempts, verifier results, trial references, digests and test logs.
 
 The local models used Q4_K_M weights, temperature 0.25 and up to 950 output tokens per request. A local adapter used ELIDA's Codex launcher interface. These results measure constrained, function-level coding with local models. Hosted Codex and Claude Code, interactive repository navigation and end-to-end developer productivity remain untested.
+
+## Structured failure evidence on new Go tasks
+
+**Keep recall experimental.** Adding one [verifier observation](../../docs/eval.md#structured-failure-evidence) helped Gemma preserve JSON numbers on two tries at the same bug. Both patches dropped trailing content on a later check. We found no fully correct additional repair across all checks.
+
+### Tasks and scoring
+
+The two local models wrote Go functions for eight other bugs from ELIDA history. These are reduced examples with the issue, starting code, supporting types and available imports. Neither model saw hidden checks or a reference solution. Before inference, each starting function failed the intended assertion, and each reference passed both the primary suite and a separate held-out suite.
+
+| Historical change | Qwen2.5 7B initial | Gemma 4 12B initial |
+|---|---|---|
+| Audit-mode action ceiling (`44bb470`) | Pass | Pass |
+| Preserve malformed UTF-8 bytes (`4e78c1e`) | Failed | Pass |
+| JSON number precision (`91cdd13`) | Failed | Failed |
+| Rule overrides (`f329f5a`) | Failed | Pass |
+| Cached token ceiling (`0bdfdf7`) | Pass | Pass |
+| Maximum reported severity (`1b7d4f7`) | Pass | Pass |
+| Skipped block accounting (`c2214cb`) | Unclassified failure | Unclassified failure |
+| HTML character references (`97e3241`) | Failed | Pass |
+
+The verifier had an exact observation for five of seven failed attempts across four distinct tasks. The two remaining failures stayed in the initial totals. Each eligible failure got two pairs of fresh sessions, with seeds 954 and 2204 and alternating launch order. Both sides received the same task, prior failed code supplied by the runner and `{{ELIDA_DIAGNOSTIC}}`. Only one received `{{ELIDA_EVIDENCE}}`. For JSON precision this added “With a large number, expected numeric value unchanged but observed changed.”
+
+Each attempt allowed one compiler retry and up to 950 output tokens per request. The Q4_K_M models ran locally at temperature 0.25 via the Codex launcher adapter. The initial seed was 721. Generated functions ran in disposable offline Go containers. Passing required the same code to pass both frozen suites.
+
+| Model | Initial | Diagnostic alone | Diagnostic plus observation |
+|---|---|---|---|
+| Qwen2.5 7B | 3/8 | 0/8 | 0/8 |
+| Gemma 4 12B | 6/8 | 0/2 | 2/2 |
+| Total | 9/16 | 0/10 | 2/10 |
+
+Six pairs produced identical final code. In the JSON task, both Gemma retries with the observation enabled `UseNumber`, then needed compiler feedback. The diagnostic-only retries decoded generic numbers through floating point. The observation group used 16 requests versus 13 for diagnostics alone. Each model retried its own eligible failures. Repeated seeds on a single task provide little evidence of general improvement.
+
+All 36 sessions and 46 requests were accounted for. A separate pass recompiled the submitted patches and reproduced all primary results. The held-out checks rejected none of the primary passes. A replay against the final CLI matched every saved verdict and prompt digest after a validation change for inconsistent records.
+
+### Additional whole-document check
+
+Review of the JSON fixes prompted a new test **after** scoring. Both successful patches and the historical reference accepted the first JSON value of `{} []` and silently discarded the rest. A separate regression test reproduced this on the original repository redactor. The older function before the precision fix rejected the trailing data. Including this additional check leaves **0/10** complete fixes in each retry group. The original scores above remain unchanged.
+
+We gave Gemma the whole-document bug as a separate task with an explicit requirement to preserve number precision. Its new implementation passed both follow-up suites after compiler feedback. On further inspection, it used `Decoder.More` to detect trailing data. A check of all 128 single-byte ASCII suffixes on `{}` and `[]` showed it still accepted extra closing braces and brackets. This one session and two requests are outside the comparison above.
+
+The most useful next test is to give the verifier a broader set of independent regressions before inference, including preservation of working behavior. A successful check of the originally reported symptom can miss a regression elsewhere in the function.

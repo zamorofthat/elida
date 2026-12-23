@@ -63,7 +63,30 @@ func TestCorrectionEvidence(t *testing.T) {
 		}
 		submit("ci-a", strings.Replace(failed, `"run"`, `"`+test.id+`"`, 1), 409)
 	}
+
+	plain := failed
+	failed = strings.TrimSuffix(failed, "}") + `,"evidence":{"condition":"empty_input","subject":"entry_count","expected":"0","observed":"1"}}`
+	for _, bad := range []string{
+		strings.Replace(failed, "empty_input", "private", 1),
+		strings.Replace(failed, "entry_count", "private", 1),
+		strings.Replace(failed, `"observed":"1"`, `"observed":"0"`, 1),
+		strings.Replace(failed, `"observed":"1"`, `"observed":"private"`, 1),
+		strings.Replace(failed, `"diagnostic":"boundary_error",`, "", 1),
+		strings.Replace(failed, `"expected":"0"`, `"note":"private"`, 1),
+		strings.Replace(failed, `"failed","failure_code":"test_failure","diagnostic":"boundary_error"`, `"passed"`, 1),
+	} {
+		submit("ci-a", bad, 400)
+	}
 	submit("ci-a", failed, 201)
+	submit("ci-a", failed, 200)
+	submit("ci-a", plain, 409)
+	if w := outcomeRequest(h, "GET", getOutcome, "ci-a", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"observed":"1"`) {
+		t.Fatal("missing evidence")
+	}
+	if w := outcomeRequest(h, "GET", getOutcome, "review-a", ""); strings.Contains(w.Body.String(), "entry_count") {
+		t.Fatal("evidence crossed evaluator scope")
+	}
+
 	submit("ci-b", passed, 409)
 	submit("review-a", passed, 409)
 	for _, change := range [][2]string{{"t1", "t2"}, {"codex", "claude"}, {`"agent_version":"1"`, `"agent_version":"2"`}, {"local/model", "model2"}, {"v1", "v2"}, {"00:00:00Z", "00:00:01Z"}, {"adjust_bounds", "normalize_case"}} {

@@ -32,7 +32,7 @@ func (b outcomeRequestBody) valid() bool {
 	if b.Score != nil && (*b.Score < 0 || *b.Score > 1) || b.CostUSDMicros != nil && *b.CostUSDMicros < 0 || b.Retries != nil && *b.Retries < 0 {
 		return false
 	}
-	if b.Diagnostic != "" && (b.Status != "failed" || b.FailureCode != "test_failure" || !storage.ValidDiagnostic(b.Diagnostic)) {
+	if !b.ValidFailureDiagnostic() {
 		return false
 	}
 	if c := b.Correction; c != nil && (b.Status != "passed" || !storage.ValidAction(c.Action) || c.Failure.ExecutionID == b.ExecutionID || !session.SafeID(c.Failure.ExecutionID) || c.Failure.StartTime.IsZero()) {

@@ -103,11 +103,11 @@ with open("received","w") as f: f.write(sys.argv[-1])
 			switch i {
 			case 0:
 				args = append(args, "--diagnostics")
-				script = `import sys;print("boundary_error");sys.exit(1)`
+				script = `import sys;print("boundary_error empty_input entry_count 0 1");sys.exit(1)`
 			case 1:
 				args = append(args, "--against", earlier, "--diagnostics")
-				prompt += " {{ELIDA_PRIOR}} {{ELIDA_DIAGNOSTIC}}"
-				script = `assert open("received").read()=="private-task failed (test_failure) boundary_error";print("adjust_bounds")`
+				prompt += " {{ELIDA_PRIOR}} {{ELIDA_DIAGNOSTIC}} {{ELIDA_EVIDENCE}}"
+				script = `assert open("received").read()=="private-task failed (test_failure) boundary_error With empty input, expected entry count 0 but observed 1.";print("adjust_bounds")`
 			case 2:
 				args = append(args, "--against", earlier)
 				prompt += " {{ELIDA_CORRECTION}}"

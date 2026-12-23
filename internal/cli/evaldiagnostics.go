@@ -10,7 +10,7 @@ import (
 // Drain verifier stdout even on overflow. Never retain a transcript or
 // interpret a partial code as evidence. Stderr remains local.
 type diagnosticOutput struct {
-	data     [64]byte
+	data     [160]byte
 	n        int
 	overflow bool
 }
@@ -31,7 +31,15 @@ func (w *diagnosticOutput) apply(exit int, prev *evalPrevious, out *storage.Task
 	}
 	code := strings.TrimSuffix(string(w.data[:w.n]), "\n")
 	code = strings.TrimSuffix(code, "\r")
+	fields := strings.Split(code, " ")
 	switch {
+	case exit == 1 && len(fields) == 5 && storage.ValidDiagnostic(fields[0]):
+		e := &storage.FailureEvidence{Condition: fields[1], Subject: fields[2], Expected: fields[3], Observed: fields[4]}
+		if !e.Valid() {
+			return invalid
+		}
+		out.Diagnostic = fields[0]
+		out.Evidence = e
 	case exit == 1 && storage.ValidDiagnostic(code):
 		out.Diagnostic = code
 	case exit == 0 && code == "passed":

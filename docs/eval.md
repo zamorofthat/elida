@@ -32,7 +32,7 @@ The first standalone `--` after the tool name separates the tool's arguments fro
 
 ### Output and exit codes
 
-Stdout contains one JSON result with the execution ID, start time, labels, verdict, request count and token totals. By default both child processes write to local stderr. Their output can be sensitive. The submission contains the execution reference, verdict, labels and any explicit diagnostic or correction. Normal proxy capture settings still apply.
+Stdout contains one JSON result with the execution ID, start time, labels, verdict, request count and token totals. By default both child processes write to local stderr. Their output can be sensitive. The submission contains the execution reference, verdict, labels and any explicit diagnostic, observation or correction. Normal proxy capture settings still apply.
 
 | Exit | Meaning |
 |---|---|
@@ -58,15 +58,15 @@ ELIDA checks that the reporter, task, tool, tool version, model and evaluator ve
 
 The JSON includes `previous` and `recall_used`. The latter records whether ELIDA filled a placeholder. It cannot establish that a model acted on the information. The comparison link stays in the private JSON unless the verifier explicitly records a correction.
 
-**Feedback remains experimental.** In a small local pilot, including the verdict lost one of three cases and improved none. In a separate study, [neither diagnostics nor prior actions changed which Go edits the model selected](../benchmarks/agent-outcomes/local-evaluation.md#balanced-confirmation). A single pair is insufficient for a recommendation or canary. The [paired comparison API](api.md#paired-comparisons) supports independent tasks and multiple repeats.
+**Feedback remains experimental.** In a small local pilot, including the verdict lost one of three cases and improved none. In a separate study, [neither diagnostics nor prior actions changed which Go edits the model selected](../benchmarks/agent-outcomes/local-evaluation.md#balanced-confirmation). In [new free-form Go tasks](../benchmarks/agent-outcomes/local-evaluation.md#structured-failure-evidence-on-new-go-tasks), structured observations helped on one precision bug, but both resulting fixes failed an additional regression check. A single pair is insufficient for a recommendation or canary. The [paired comparison API](api.md#paired-comparisons) supports independent tasks and multiple repeats.
 
 ## Verifier diagnostics and corrections
 
-With `--diagnostics`, a trusted wrapper around the tests can report why a check failed or what change it verified on a passing retry. The wrapper owns stdout. It emits a single code of at most 64 bytes including an optional line ending. Test logs belong on local stderr. ELIDA discards invalid output and exits 2 without submitting it.
+With `--diagnostics`, a trusted wrapper around the tests can report why a check failed or what change it verified on a passing retry. The wrapper owns stdout. It emits a single line of at most 160 bytes including an optional line ending. Test logs belong on local stderr. ELIDA discards invalid output and exits 2 without submitting it.
 
 | Verifier exit | Stdout | Result |
 |---|---|---|
-| 1 | One diagnostic from the table below | A failed check with `failure_code=test_failure` and a diagnostic |
+| 1 | One diagnostic, optionally followed by [four observation fields](#structured-failure-evidence) | A failed check with `failure_code=test_failure` and a diagnostic |
 | 0 | `passed` | A pass without a claim about the fix |
 | 0 | One matching action from the table below | A pass linked to the failed execution supplied by `--against` |
 
@@ -104,7 +104,41 @@ elida eval --against "$fixed" --task parser \
   -- /opt/checks/check-parser > replay.json
 ```
 
-Recall checks the original failure again before launch. Missing history, a changed timestamp, an incompatible action or mismatched scope stops the run. Only the selected fixed code reaches the tool. The operator selects the previous execution explicitly. There is no automatic search, prompt change or execution of earlier commands. A correction is a verifier observation about one run. It gives no guarantee that repeating the change will help.
+Recall checks the original failure again before launch. Missing history, a changed timestamp, an incompatible action or mismatched scope stops the run. Only the requested action code reaches the tool in this example. The operator selects the previous execution explicitly. There is no automatic search, prompt change or execution of earlier commands. A correction is a verifier observation about one run. It gives no guarantee that repeating the change will help.
+
+### Structured failure evidence
+
+A trusted check can optionally report **one observed difference** when it exits 1. The line has five fields separated by single ASCII spaces.
+
+```text
+diagnostic condition subject expected observed
+```
+
+For example, if a test counted an extra entry when given empty input, the wrapper can emit `boundary_error empty_input entry_count 0 1`. A retry against that execution can use the following agent argument.
+
+```sh
+'Fix the parser. Previous check reported {{ELIDA_DIAGNOSTIC}}. {{ELIDA_EVIDENCE}}'
+```
+
+ELIDA expands the second placeholder to “With empty input, expected entry count 0 but observed 1.” Each placeholder works independently. Requesting evidence from a code-only failure, an incompatible execution or an invalid record stops the launch. Without a placeholder the agent receives no observation. The operator can still see the fields in the result JSON.
+
+The condition describes when the assertion failed. Accepted values are `empty_input`, `invalid_input`, `valid_input`, `invalid_utf8`, `non_ascii`, `mixed_input`, `partial_input`, `repeated_input`, `duplicate_key`, `large_number`, `zero_value`, `missing_value`, `at_limit`, `over_limit`, `after_copy_write`, `after_round_trip`, `after_merge`, `after_reset`, `on_retry`, `audit_mode` and `cached_input`.
+
+Both values must belong to the subject's row and must differ.
+
+| Subject | Values |
+|---|---|
+| `original_field`, `original_semantic_model`, `output_bytes`, `numeric_value`, `line_endings` | `unchanged`, `changed` |
+| `order` | `preserved`, `reordered` |
+| `field`, `entry`, `error` | `present`, `absent` |
+| `result` | `accepted`, `rejected` |
+| `match` | `found`, `missing` |
+| `selection` | `first`, `last`, `default`, `custom`, `none` |
+| `action` | `observe`, `warn`, `throttle`, `block`, `terminate` |
+| `severity` | `info`, `informational`, `low`, `medium`, `warning`, `high`, `critical` |
+| `entry_count`, `byte_count`, `token_count`, `throttle_rate` | Base-10 integers from −1000000 through 1000000. Zero is `0`. Leading zeros, a plus sign and `-0` are invalid. |
+
+ELIDA validates the vocabulary and run identity. The verifier is responsible for measuring the difference and deciding whether it is safe to share. Counts can reveal information. Test fixtures, source, stack traces, file paths and assertion messages stay outside the observation. A failed assertion without a suitable measurement can still use a diagnostic alone. For failures without a trustworthy diagnosis, normal exit-code verification is available without `--diagnostics`.
 
 ## CI with an existing execution
 

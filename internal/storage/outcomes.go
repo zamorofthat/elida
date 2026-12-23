@@ -19,20 +19,21 @@ func ValidOutcomeLabel(value string) bool { return outcomeLabel.MatchString(valu
 // TaskOutcome contains evaluator claims only. Do not add the agent's
 // transcript, tool arguments or free-form diagnostics here.
 type TaskOutcome struct {
-	Diagnostic       string        `json:"diagnostic,omitempty"`
-	Correction       *Correction   `json:"correction,omitempty"`
-	Trial            *TrialContext `json:"trial,omitempty"`
-	TaskID           string        `json:"task_id"`
-	Agent            string        `json:"agent"`
-	AgentVersion     string        `json:"agent_version"`
-	Model            string        `json:"model"`
-	ConfigVersion    string        `json:"config_version"`
-	EvaluatorVersion string        `json:"evaluator_version"`
-	Status           string        `json:"status"`
-	FailureCode      string        `json:"failure_code,omitempty"`
-	Score            *float64      `json:"score,omitempty"`
-	CostUSDMicros    *int64        `json:"cost_usd_micros,omitempty"`
-	Retries          *int64        `json:"retries,omitempty"`
+	Evidence         *FailureEvidence `json:"evidence,omitempty"`
+	Diagnostic       string           `json:"diagnostic,omitempty"`
+	Correction       *Correction      `json:"correction,omitempty"`
+	Trial            *TrialContext    `json:"trial,omitempty"`
+	TaskID           string           `json:"task_id"`
+	Agent            string           `json:"agent"`
+	AgentVersion     string           `json:"agent_version"`
+	Model            string           `json:"model"`
+	ConfigVersion    string           `json:"config_version"`
+	EvaluatorVersion string           `json:"evaluator_version"`
+	Status           string           `json:"status"`
+	FailureCode      string           `json:"failure_code,omitempty"`
+	Score            *float64         `json:"score,omitempty"`
+	CostUSDMicros    *int64           `json:"cost_usd_micros,omitempty"`
+	Retries          *int64           `json:"retries,omitempty"`
 }
 
 // OutcomeView projects only run counters and this evaluator's result.
