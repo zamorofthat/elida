@@ -169,3 +169,33 @@ func TestRedactBodySSEWithCRLF(t *testing.T) {
 		t.Error("SSN in CRLF SSE not redacted")
 	}
 }
+
+func TestRedactBodyRequiresWholeDocument(t *testing.T) {
+	r := NewPatternRedactor()
+	for _, s := range []string{"{} []", "[0] extra", "{}]", "[]]", "{}}", "[]}", "{}{}", "[]1", "{} false", "[1]\n[2]", "{},"} {
+		if _, ok := r.redactJSONString(s); ok {
+			t.Errorf("accepted trailing content in %q", s)
+		}
+		if got := r.RedactBody(s); got != s {
+			t.Errorf("truncated body %q to %q", s, got)
+		}
+	}
+	if got, ok := r.redactJSONString("  [9007199254740993] \r\n"); !ok || got != "[9007199254740993]" {
+		t.Errorf("unexpected precision or whitespace handling %q, %v", got, ok)
+	}
+}
+
+func TestRedactBodyRedactsTrailingContent(t *testing.T) {
+	r := NewPatternRedactor()
+	const body = "{} ssn 123-45-6789 end"
+	const want = "{} ssn [REDACTED_SSN] end"
+	if got := r.RedactBody(body); got != want {
+		t.Errorf("unexpected fallback redaction %q, want %q", got, want)
+	}
+
+	const stream = "data: " + body + "\r\ndata: [DONE]\r\n"
+	const wantStream = "data: " + want + "\r\ndata: [DONE]\r\n"
+	if got := r.RedactBody(stream); got != wantStream {
+		t.Errorf("unexpected stream redaction %q, want %q", got, wantStream)
+	}
+}

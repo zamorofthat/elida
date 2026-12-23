@@ -56,7 +56,8 @@ func (r *PatternRedactor) redactJSONString(body string) (string, bool) {
 	decoder := json.NewDecoder(strings.NewReader(trimmed))
 	decoder.UseNumber()
 	var v any
-	if err := decoder.Decode(&v); err != nil {
+	// Decode accepts a stream. The trimmed body must contain exactly one value.
+	if err := decoder.Decode(&v); err != nil || decoder.InputOffset() != int64(len(trimmed)) {
 		return "", false
 	}
 
