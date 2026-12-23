@@ -121,6 +121,9 @@ func TestDecisionWiring_SchedulerTakesProviderAsExactCounterOnly(t *testing.T) {
 	quietLogs(t)
 	g := &gate{}
 	cfg := decisionTestConfig(t)
+	// This test measures tokenizer calls. Allow the full 64 KiB to be
+	// windowed even under race and coverage instrumentation on a busy runner.
+	cfg.Decision.InlineTimeout = 5 * time.Second
 	a := newDecisionApp(t, cfg, g)
 	if err := a.setupDecision(context.Background()); err != nil {
 		t.Fatalf("setupDecision: %v", err)

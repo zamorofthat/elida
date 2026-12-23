@@ -385,6 +385,7 @@ type TLSConfig struct {
 
 // StorageConfig holds persistent storage configuration
 type StorageConfig struct {
+	Recovery              RecoveryConfig  `yaml:"recovery"`
 	Enabled               bool            `yaml:"enabled"`
 	Path                  string          `yaml:"path"`                     // SQLite database path
 	RetentionDays         int             `yaml:"retention_days"`           // Days to keep session, voice and TTS history; 0 or less keeps it forever
@@ -1735,6 +1736,9 @@ func (c *Config) Validate() *ValidationResult {
 	}
 
 	// Storage config
+	if err := c.Storage.validateRecovery(); err != nil {
+		errors = append(errors, ValidationError{Field: "storage.recovery", Message: err.Error(), Hint: "check the recovery directory, size and mode"})
+	}
 	if c.Storage.CaptureMode != "" && c.Storage.CaptureMode != "all" && c.Storage.CaptureMode != "flagged_only" {
 		errors = append(errors, ValidationError{
 			Field:   "storage.capture_mode",

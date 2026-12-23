@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -410,14 +411,15 @@ type semanticDecisionsColumn struct {
 
 // SQLiteStore provides persistent storage for session history
 type SQLiteStore struct {
-	db   *sql.DB
-	live func(context.Context, string) (*session.Session, error)
+	history *historyWriter
+	db      *sql.DB
+	live    func(context.Context, string) (*session.Session, error)
 }
 
 // WithLiveSessions binds outcome lookups to the control plane's current
 // sessions. The original store still owns the shared database connection.
 func (s *SQLiteStore) WithLiveSessions(live session.Store) *SQLiteStore {
-	view := &SQLiteStore{db: s.db}
+	view := &SQLiteStore{db: s.db, history: s.history}
 	// A Redis read error must not be treated as an absent live session.
 	if remote, ok := live.(interface {
 		GetContext(context.Context, string) (*session.Session, error)
@@ -473,7 +475,7 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("failed to enable WAL mode: %w", err)
 	}
 
-	store := &SQLiteStore{db: db}
+	store := &SQLiteStore{db: db, history: &historyWriter{}}
 
 	if err := store.migrate(); err != nil {
 		_ = db.Close()
@@ -762,12 +764,29 @@ func (s *SQLiteStore) migrate() error {
 // only, never this history (no violations, captures, shadow decisions or
 // semantic decision records), so there is nothing to merge there.
 func (s *SQLiteStore) SaveSession(record SessionRecord) error {
+	// A flagged save for a reused ID must not overtake its queued ending.
+	s.history.mu.Lock()
+	defer s.history.mu.Unlock()
+	if s.history.pendingFor(record.ID) {
+		return errHistoryPending
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := saveSession(tx, record); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to save session: %w", err)
+	}
+
+	return nil
+}
+
+func saveSession(tx *sql.Tx, record SessionRecord) error {
 	prior, err := loadPriorHistory(tx, &record)
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
@@ -868,16 +887,6 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to save session: %w", err)
-	}
-
-	slog.Debug("session saved to history",
-		"session_id", record.ID,
-		"state", record.State,
-		"captures", len(record.CapturedContent),
-		"violations", len(record.Violations),
-	)
 	return nil
 }
 
@@ -1312,7 +1321,7 @@ func (s *SQLiteStore) DB() *sql.DB {
 
 // Close closes the database connection
 func (s *SQLiteStore) Close() error {
-	return s.db.Close()
+	return errors.Join(s.closeHistory(), s.db.Close())
 }
 
 // SaveVoiceSession saves a voice session record (CDR with transcript)

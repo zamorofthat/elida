@@ -488,13 +488,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var sess *session.Session
+	var admissionBlocked bool
 	if sessionID != "" {
-		sess = p.manager.GetOrCreate(sessionID, backend.URL.String(), r.RemoteAddr)
+		sess, admissionBlocked = p.manager.Acquire(sessionID, backend.URL.String(), r.RemoteAddr)
 	} else if p.config.Session.GenerateIfMissing {
 		// No derivable identity - use client IP + backend based session tracking
-		sess = p.manager.GetOrCreateByClient(session.RealClientAddr(r), identityBackend, backend.URL.String())
+		sess, admissionBlocked = p.manager.AcquireByClient(session.RealClientAddr(r), identityBackend, backend.URL.String())
 	}
 
+	if admissionBlocked {
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"history_unavailable"}`))
+		return
+	}
 	if sess == nil {
 		// Session was killed - reject request
 		w.Header().Set("Content-Type", "application/json")

@@ -314,6 +314,17 @@ func (a *app) initSQLiteStorage() {
 		slog.Error("failed to initialize SQLite storage", "error", err)
 		os.Exit(1)
 	}
+	if recovery := a.cfg.Storage.Recovery; recovery.Enabled {
+		limit, err := recovery.ByteLimit()
+		if err == nil {
+			err = a.sqliteStore.EnableRecovery(recovery.Path, limit, recovery.Mode != "best_effort")
+		}
+		if err != nil {
+			slog.Error("failed to initialize durable history recovery", "error", err)
+			os.Exit(1)
+		}
+		a.manager.SetSessionAdmission(a.sqliteStore.CanStartSession)
+	}
 	policy := a.retentionPolicy()
 	slog.Info("SQLite storage enabled", "path", a.cfg.Storage.Path,
 		"retention_days", policy.HistoryDays, "event_retention_days", policy.EventDays)
@@ -487,10 +498,10 @@ func (a *app) initSessionEndCallback() {
 			record.FingerprintBucket = res.Bucket
 			record.FingerprintClass = res.Class
 		}
-		integrity := a.persistToSQLite(&record, sess, endTime)
+		integrity := a.persistToSQLite(&record, &snap)
 		a.exportToTelemetry(&record, &snap, endTime, integrity)
 
-		// The record is saved and exported, so the policy engine can let go
+		// Persistence and export have taken their snapshots. Let go
 		// of the session: its flagged entry, events and semantic dedup set
 		// would otherwise live for the whole process (alongside Unbind
 		// above, which releases the runner's side). A session at block or
@@ -710,105 +721,20 @@ func (a *app) scoreFingerprint(snap *session.Session) fingerprintResult {
 	return res
 }
 
-func (a *app) persistToSQLite(record *storage.SessionRecord, sess *session.Session, endTime time.Time) *storage.SDRIntegrity {
+func (a *app) persistToSQLite(record *storage.SessionRecord, snap *session.Session) *storage.SDRIntegrity {
 	if a.sqliteStore == nil {
 		return nil
 	}
-	snap := sess.Snapshot()
-
-	if saveErr := a.sqliteStore.SaveSession(*record); saveErr != nil {
-		slog.Error("failed to save session to history", "session_id", snap.ID, "error", saveErr)
+	// Keep only the ordered trajectory, never tool arguments or results.
+	calls := make([]storage.ToolCall, len(snap.ToolCallHistory))
+	for i, rec := range snap.ToolCallHistory {
+		calls[i] = storage.ToolCall{ToolName: rec.ToolName, ToolType: rec.ToolType, RequestID: rec.RequestID, Timestamp: rec.Timestamp}
 	}
-
-	eventCtx := context.Background()
-
-	if eventErr := a.sqliteStore.RecordEvent(eventCtx, storage.EventSessionEnded, snap.ID, "", storage.SessionEndedData{
-		State:        snap.State.String(),
-		DurationMs:   endTime.Sub(snap.StartTime).Milliseconds(),
-		RequestCount: snap.RequestCount,
-		BytesIn:      snap.BytesIn,
-		BytesOut:     snap.BytesOut,
-	}); eventErr != nil {
-		slog.Error("failed to record session_ended event", "session_id", snap.ID, "error", eventErr)
-	}
-
-	for _, v := range record.Violations {
-		// Defense in depth: enrichRecordFromPolicy already drops violations
-		// carried over by a retained policy entry (a reused block/terminate
-		// session ID); their violation_detected event was emitted by the
-		// session they belong to.
-		if !v.Timestamp.IsZero() && v.Timestamp.Before(snap.StartTime) {
-			continue
-		}
-		if eventErr := a.sqliteStore.RecordEvent(eventCtx, storage.EventViolationDetected, snap.ID, v.Severity, storage.ViolationDetectedData{
-			RuleName:      v.RuleName,
-			Description:   v.Description,
-			Severity:      v.Severity,
-			MatchedText:   v.MatchedText,
-			Action:        v.Action,
-			EvidenceOnly:  v.EvidenceOnly,
-			EventID:       v.EventID,
-			EventCategory: v.EventCategory,
-			SourceRole:    v.SourceRole,
-		}); eventErr != nil {
-			slog.Error("failed to record violation event", "session_id", snap.ID, "error", eventErr)
-		}
-	}
-
-	tokensIn, tokensOut := sess.GetTokens()
-	if tokensIn > 0 || tokensOut > 0 {
-		if eventErr := a.sqliteStore.RecordEvent(eventCtx, storage.EventTokensUsed, snap.ID, "", storage.TokensUsedData{
-			TokensIn:  tokensIn,
-			TokensOut: tokensOut,
-		}); eventErr != nil {
-			slog.Error("failed to record tokens_used event", "session_id", snap.ID, "error", eventErr)
-		}
-	}
-
-	for toolName, count := range sess.GetToolCallCounts() {
-		if eventErr := a.sqliteStore.RecordEvent(eventCtx, storage.EventToolCalled, snap.ID, "", storage.ToolCalledData{
-			ToolName:  toolName,
-			CallCount: count,
-		}); eventErr != nil {
-			slog.Error("failed to record tool_called event", "session_id", snap.ID, "error", eventErr)
-		}
-	}
-
-	// Persist the faithful per-call ordered tool trajectory alongside the
-	// aggregate counts above. This preserves true call order and inter-call
-	// timing (the most-recent <=100 calls, per the live ring buffer) for
-	// transition-order consumers such as export-sessions; the aggregate
-	// tool_called events remain for counts/stats/UI.
-	if history := sess.GetToolCallHistory(); len(history) > 0 {
-		calls := make([]storage.ToolCall, len(history))
-		for i, rec := range history {
-			calls[i] = storage.ToolCall{
-				ToolName:  rec.ToolName,
-				ToolType:  rec.ToolType,
-				RequestID: rec.RequestID,
-				Timestamp: rec.Timestamp,
-			}
-		}
-		if eventErr := a.sqliteStore.RecordEvent(eventCtx, storage.EventToolSequence, snap.ID, "", storage.ToolSequenceData{Calls: calls}); eventErr != nil {
-			slog.Error("failed to record tool_sequence event", "session_id", snap.ID, "error", eventErr)
-		}
-	}
-
-	integrity, err := a.sqliteStore.ComputeAndStoreSDRIntegrity(eventCtx, snap.ID)
+	integrity, err := a.sqliteStore.SaveSessionEnd(*record, snap.ToolCallCounts, calls)
 	if err != nil {
-		slog.Error("failed to compute SDR integrity metadata", "session_id", snap.ID, "error", err)
-		return nil
-	}
-	if integrity == nil {
-		slog.Debug("no events available for SDR integrity metadata", "session_id", snap.ID)
-		return nil
+		slog.Error("session history write incomplete", "session_id", record.ID, "error", err)
 	}
 	record.Integrity = integrity
-	slog.Debug("SDR integrity metadata stored",
-		"session_id", snap.ID,
-		"event_count", integrity.EventCount,
-		"root_hash", integrity.RootHash,
-	)
 	return integrity
 }
 

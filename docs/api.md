@@ -26,12 +26,9 @@ curl http://localhost:9090/control/health
 # served. It logs a warning at startup and will be removed; move readers to
 # /control/decision. It does not affect /control/ready.
 
-# Readiness (unauthenticated): a status code with no body. 200 normally; 503
-# when semantic detection is enabled but the model could not be loaded or
-# verified, so an orchestrator takes the instance out of service rather than
-# forwarding traffic nothing is inspecting. Use this for a readinessProbe and
-# /control/health for a livenessProbe — a 503 on the liveness path would
-# restart the container on a loop.
+# Readiness returns a status code with no body. It returns 503 if enabled
+# semantic detection or session history storage is degraded.
+# Route new traffic away on 503. Keep /control/health as the liveness probe.
 curl -i http://localhost:9090/control/ready
 
 # Aggregate stats. Alongside the session counters the response carries
@@ -48,6 +45,27 @@ curl http://localhost:9090/control/stats
 A request to `/control/stats?runtime=1` also returns `heap_live_bytes` from the last completed
 garbage collection and the current `goroutines` count. Reading these counters
 does not force garbage collection.
+
+With SQLite history enabled, `GET /control/stats` includes a `history` object.
+`degraded` indicates a pending retry, a queue fault or blocked admission.
+`pending` and `pending_bytes` report queued endings and their serialized
+size. `failed_writes` counts unsuccessful history writes, including retries.
+`queue_failures` counts failures while accessing the durable queue.
+`recovered` counts endings cleared by replay and `dropped` counts endings
+that could not be retained. Counters reset on restart. The durable queue
+restores its pending counts from disk.
+
+When `durable` is true, `capacity_bytes` gives the configured database
+limit, `used_bytes` counts occupied SQLite pages including overhead and
+`reserve_bytes` gives the admission margin. Filesystem use can be higher
+because SQLite retains reusable pages and uses a journal.
+
+With strict recovery, `admission_blocked: true` means new HTTP sessions
+and WebSocket upgrades that need a new session receive HTTP 503,
+`Retry-After: 1` and `{"error":"history_unavailable"}`. Existing sessions,
+kill and terminate remain available. Readiness can return 503 while
+a backlog drains even if admission is still open.
+See [recovering session history](deployment.md#recovering-session-history).
 
 ### Sessions
 

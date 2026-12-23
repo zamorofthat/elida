@@ -743,11 +743,8 @@ func healthCapabilityReason(capability string) string {
 // where facts accumulate, and this route is unauthenticated for the same
 // reason health is: probes cannot carry credentials.
 //
-// Not ready means detection was switched on and is not working: the operator
-// asked for inspection, the process is serving traffic, and nothing is
-// inspecting it. Kubernetes then takes the pod out of the Service rather than
-// quietly forwarding unexamined traffic. A deployment that never enabled
-// detection is ready, because nothing was promised.
+// Stop routing new traffic here while required detection is degraded or
+// session history writes are failing. Details belong on authenticated stats.
 //
 // Liveness stays on /control/health, which always answers 200 while the
 // process serves. Returning 503 there would fail the liveness probe too and
@@ -755,6 +752,10 @@ func healthCapabilityReason(capability string) string {
 func (h *Handler) handleReady(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.historyStore != nil && h.historyStore.HistoryStats().Degraded {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	if h.decisionProvider != nil {
@@ -784,6 +785,10 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 		Stats:        h.manager.Stats(),
 		Capabilities: h.capabilities(),
 	}
+	if h.historyStore != nil {
+		stats := h.historyStore.HistoryStats()
+		resp.History = &stats
+	}
 	if r.URL.Query().Get("runtime") == "1" {
 		// Read the last completed GC without forcing a collection during a run.
 		samples := []metrics.Sample{{Name: "/gc/heap/live:bytes"}, {Name: "/sched/goroutines:goroutines"}}
@@ -806,6 +811,7 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 // Stats is embedded, so every field it has always had stays at the top level
 // of the response and existing consumers are unaffected.
 type statsResponse struct {
+	History *storage.HistoryStats `json:"history,omitempty"`
 	session.Stats
 	HeapLiveBytes        *uint64                      `json:"heap_live_bytes,omitempty"`
 	Goroutines           uint64                       `json:"goroutines,omitempty"`

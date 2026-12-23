@@ -1,0 +1,147 @@
+package storage
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"elida/internal/session"
+)
+
+func blockedHistory(t *testing.T) (*SQLiteStore, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "history.db")
+	db, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.DB().Exec("CREATE TRIGGER unavailable BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'unavailable'); END"); err != nil {
+		t.Fatal(err)
+	}
+	return db, path
+}
+
+func TestPendingEndingPreservesOrderAndBlocksResume(t *testing.T) {
+	db, path := blockedHistory(t)
+	now := time.Now()
+	rec := SessionRecord{ID: "reused", StartTime: now, EndTime: now.Add(time.Second), State: "killed", Metadata: map[string]string{"client": "first"},
+		Violations: []Violation{{RuleName: "first", MatchedText: "[REDACTED]"}}}
+	if _, err := db.SaveSessionEnd(rec, nil, nil); err == nil {
+		t.Fatal("write failure was hidden")
+	}
+	view := db.WithLiveSessions(session.NewMemoryStore())
+	if err := view.MarkResumed(t.Context(), rec.ID, now); !errors.Is(err, errHistoryPending) {
+		t.Fatalf("stale resume accepted: %v", err)
+	}
+	rec.Metadata["client"] = "second"
+	rec.Violations[0].MatchedText = "changed"
+	newer := SessionRecord{ID: rec.ID, StartTime: now.Add(time.Minute), EndTime: now.Add(2 * time.Minute), State: "completed", TokensIn: 9}
+	if err := db.SaveSession(newer); !errors.Is(err, errHistoryPending) {
+		t.Fatalf("flagged save overtook pending ending: %v", err)
+	}
+	if _, err := db.SaveSessionEnd(newer, nil, nil); err == nil {
+		t.Fatal("second ending overtook first")
+	}
+	if _, err := db.DB().Exec("DROP TRIGGER unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, openErr := NewSQLiteStore(path)
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	defer reopened.Close()
+	saved, err := reopened.GetSession(rec.ID)
+	if err != nil || saved == nil || !saved.StartTime.Equal(newer.StartTime) || saved.TokensIn != 9 || len(saved.Violations) != 1 || saved.Violations[0].MatchedText != "[REDACTED]" {
+		t.Fatalf("unexpected history after final flush: %+v %v", saved, err)
+	}
+	events, err := reopened.ListEvents(ListEventsOptions{SessionID: rec.ID, Type: EventViolationDetected})
+	if err != nil || len(events) != 1 {
+		t.Fatalf("violation events: %+v %v", events, err)
+	}
+	var info ViolationDetectedData
+	if err := json.Unmarshal(events[0].Data, &info); err != nil || info.MatchedText != "[REDACTED]" {
+		t.Fatal("queued event changed")
+	}
+}
+
+func TestSessionEndQueueAccountsForOverflowAndShutdown(t *testing.T) {
+	db, _ := blockedHistory(t)
+	for i := 0; i < maxPendingEndings+1; i++ {
+		if _, err := db.SaveSessionEnd(SessionRecord{ID: fmt.Sprint(i)}, nil, nil); err == nil {
+			t.Fatal("unavailable store reported success")
+		}
+	}
+	stats := db.HistoryStats()
+	if stats.Pending != maxPendingEndings || stats.Dropped != 1 || stats.PendingBytes <= 0 || stats.PendingBytes > maxPendingBytes || !stats.Degraded {
+		t.Fatalf("buffer escaped its bounds: %+v", stats)
+	}
+	if err := db.Close(); err == nil {
+		t.Fatal("close concealed an undrained queue")
+	}
+	stats = db.HistoryStats()
+	if stats.Dropped != maxPendingEndings+1 || stats.Pending != 0 || stats.PendingBytes != 0 {
+		t.Fatalf("unaccounted records on shutdown: %+v", stats)
+	}
+}
+
+func TestOversizeFailureRecoversOnNextWrite(t *testing.T) {
+	db, _ := blockedHistory(t)
+	rec := SessionRecord{ID: "large", CapturedContent: []CapturedRequest{{RequestBody: strings.Repeat("x", maxPendingBytes)}}}
+	if _, err := db.SaveSessionEnd(rec, nil, nil); err == nil {
+		t.Fatal("oversized failure was hidden")
+	}
+	if st := db.HistoryStats(); st.Dropped != 1 || st.PendingBytes != 0 || st.Pending != 0 {
+		t.Fatalf("oversize retained: %+v", st)
+	}
+	if _, err := db.DB().Exec("DROP TRIGGER unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveSessionEnd(SessionRecord{ID: "small", EndTime: time.Now()}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if st := db.HistoryStats(); st.Degraded || st.Dropped != 1 || st.Recovered != 0 {
+		t.Fatalf("stale readiness after successful write: %+v", st)
+	}
+}
+
+func TestBadEndingDoesNotBlockOtherSessions(t *testing.T) {
+	db, path := blockedHistory(t)
+	for _, id := range []string{"pending", "also-pending"} {
+		if _, err := db.SaveSessionEnd(SessionRecord{ID: id, EndTime: time.Now()}, nil, nil); err == nil {
+			t.Fatal("write failure was hidden")
+		}
+	}
+	if _, err := db.DB().Exec("DROP TRIGGER unavailable; CREATE TRIGGER broken BEFORE INSERT ON sessions WHEN NEW.id='pending' BEGIN SELECT RAISE(ABORT, 'unavailable'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveSessionEnd(SessionRecord{ID: "healthy", EndTime: time.Now()}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if st := db.HistoryStats(); !st.Degraded {
+		t.Fatalf("pending ending was forgotten: %+v", st)
+	}
+	if err := db.Close(); err == nil {
+		t.Fatal("failed ending missing at shutdown")
+	}
+	if st := db.HistoryStats(); st.Dropped != 1 || st.Recovered != 1 {
+		t.Fatalf("one bad record blocked a healthy one: %+v", st)
+	}
+	after, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer after.Close()
+	for _, id := range []string{"also-pending", "healthy"} {
+		if saved, readErr := after.GetSession(id); readErr != nil || saved == nil {
+			t.Fatalf("missing %q, %v", id, readErr)
+		}
+	}
+}

@@ -153,6 +153,12 @@ func (s *SQLiteStore) outcomeInTx(ctx context.Context, tx *sql.Tx, client, evalu
 // Without this write a restart before the next end could expose an old kill.
 // A session with no saved ending has no outcome to invalidate.
 func (s *SQLiteStore) MarkResumed(ctx context.Context, id string, start time.Time) error {
+	// An ending replayed after resume could make stale evidence eligible.
+	s.history.mu.Lock()
+	defer s.history.mu.Unlock()
+	if s.history.pendingFor(id) {
+		return errHistoryPending
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

@@ -57,6 +57,7 @@ type Manager struct {
 
 	// Callback for when sessions end (for persistence)
 	onSessionEnd SessionEndCallback
+	admitSession func() bool
 
 	// Mutex for session lifecycle operations (check-and-delete atomicity)
 	sessionMu sync.Mutex
@@ -373,9 +374,19 @@ func (m *Manager) persistInflight() {
 	}
 }
 
+// SetSessionAdmission installs a new-session check before serving requests.
+// Existing sessions, kill and termination do not need admission.
+func (m *Manager) SetSessionAdmission(allow func() bool) { m.admitSession = allow }
+
 // GetOrCreate retrieves an existing session or creates a new one.
 // Returns nil if the session was previously killed (caller should reject request).
 func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
+	sess, _ := m.Acquire(id, backend, clientAddr)
+	return sess
+}
+
+// Acquire returns the session and whether storage pressure blocked creation.
+func (m *Manager) Acquire(id, backend, clientAddr string) (*Session, bool) {
 	if id == "" {
 		id = m.generateID()
 	}
@@ -390,7 +401,7 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 		// Acquiring the session is activity: the timeout pass must not end
 		// it between here and the request registering itself.
 		if sess.touchIfActive() {
-			return sess
+			return sess, false
 		}
 		// Session exists but is not active
 		if sess.GetState() == Killed {
@@ -399,7 +410,7 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 				"session_id", id,
 				"client", clientAddr,
 			)
-			return nil
+			return nil, false
 		}
 		// TimedOut or Completed sessions - allow new session with same ID.
 		// Its end is normally reported already. If not (its own request is
@@ -408,9 +419,12 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 		m.reportEnd(sess)
 	}
 
+	if m.admitSession != nil && !m.admitSession() {
+		return nil, true
+	}
 	sess := m.createSession(id, backend, clientAddr)
 	if sess == nil {
-		return nil
+		return nil, false
 	}
 
 	slog.Info("session created",
@@ -419,7 +433,7 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 		"client", clientAddr,
 	)
 
-	return sess
+	return sess, false
 }
 
 // GetOrCreateByClient retrieves or creates a session based on client IP and backend.
@@ -427,6 +441,12 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 // from the same client to the same backend into a single session.
 // Each (client, backend) pair gets its own session for granular control.
 func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string) *Session {
+	sess, _ := m.AcquireByClient(clientAddr, backendName, backendURL)
+	return sess
+}
+
+// AcquireByClient returns the session and whether storage pressure blocked creation.
+func (m *Manager) AcquireByClient(clientAddr, backendName, backendURL string) (*Session, bool) {
 	// Extract IP from client address (remove port)
 	clientIP := extractIP(clientAddr)
 
@@ -445,7 +465,7 @@ func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string
 		// Acquiring the session is activity; see GetOrCreate.
 		if sess.touchIfActive() {
 			m.sessionMu.Unlock()
-			return sess
+			return sess, false
 		}
 		// Session exists but is not active - check state
 		if sess.GetState() == Killed {
@@ -458,7 +478,7 @@ func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string
 					"backend", backendName,
 					"kill_block_mode", m.killBlockConfig.Mode,
 				)
-				return nil // BLOCK - don't create new session
+				return nil, false // BLOCK - don't create new session
 			}
 			// Kill block expired - allow new session
 			slog.Info("kill block expired, allowing new session",
@@ -481,9 +501,12 @@ func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string
 		m.reportEnd(replaced)
 	}
 
+	if m.admitSession != nil && !m.admitSession() {
+		return nil, true
+	}
 	sess := m.createSession(sessionID, backendURL, clientAddr)
 	if sess == nil {
-		return nil
+		return nil, false
 	}
 
 	// Update client mapping (now includes backend)
@@ -497,7 +520,7 @@ func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string
 		"backend", backendName,
 	)
 
-	return sess
+	return sess, false
 }
 
 // killBlockOf returns the block that applies to a killed session: the one its
