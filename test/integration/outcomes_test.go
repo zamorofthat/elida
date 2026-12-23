@@ -17,6 +17,7 @@ func TestAgentOutcomeThroughProxy(t *testing.T) {
 	dir := t.TempDir()
 	e := &elidaProcess{proxy: freeAddr(t), control: freeAddr(t), log: filepath.Join(dir, "elida.log")}
 	t.Setenv("TEST_OUTCOME_KEY", "ci-only-key")
+	t.Setenv("ELIDA_REVIEWER_KEY", "review-only-key")
 	cfg := fmt.Sprintf(`listen: %q
 backend: %q
 proxy:
@@ -31,7 +32,7 @@ control:
   listen: %q
   auth: {enabled: true, api_key: control-only-key}
   outcome_reporters:
-    - {name: ci, client: team, key: "${TEST_OUTCOME_KEY}"}
+    - {name: ci, client: team, key: "${TEST_OUTCOME_KEY}", reviewer: owner, reviewer_key: "${ELIDA_REVIEWER_KEY}"}
 storage:
   enabled: true
   path: %q
@@ -98,5 +99,5 @@ storage:
 			t.Fatal("unsafe or incomplete history")
 		}
 	}
-	t.Run("compare revisions", func(t *testing.T) { testComparisonRunner(t, e) })
+	t.Run("compare revisions", func(t *testing.T) { testComparisonRunner(t, e, call) })
 }

@@ -1,6 +1,6 @@
 # Agent improvement memory
 
-**Status** — Post-1.0 proposal. Phases 1 through 3 are implemented on the feature branch as opt-in local APIs. This work does not change the release candidate.
+**Status** — Post-1.0 proposal. Phases 1 through 4 are implemented on the feature branch as opt-in local APIs. This work does not change the release candidate.
 
 ## Purpose
 
@@ -50,6 +50,10 @@ The end-to-end fixture runs six synthetic attempts through the proxy and deliber
 ## Phase 4 — Review recommendations
 
 Allow customer-selected optimizers to propose changes offline using only evidence within their scope. Treat evaluator input as untrusted data. A proposal must cite its evidence and include a rollback revision. Require explicit human approval, a limited rollout and regression checks. Outcomes alone never change routing, policy, model weights or prompts.
+
+The [offline tool](../../benchmarks/agent-outcomes/README.md#offline-recommendations) passes a filtered history to the chosen optimizer. ELIDA accepts only revision labels, an objective and a timestamped evidence reference. The [review API](../api.md#recommendation-review-experimental-opt-in) separates the reporter from a named reviewer. A pending proposal needs an accepted matched comparison with a measured gain before the reviewer can approve a canary of at most 5%.
+
+A second comparison uses new executions started after approval. The operator reports actual exposure and handles deployment and rollback. ELIDA records the check and flags regressions or excessive exposure for rollback. It never deploys changes. The end-to-end test simulates approval and detects a regression using synthetic traffic on loopback. Actual exposure and reviewer identity remain operator attestations.
 
 ## Phase 1 acceptance
 

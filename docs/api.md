@@ -484,6 +484,87 @@ Three repetitions are a minimum coverage rule. The report provides no statistica
 
 To preserve a decision, POST an [experiment](#record-a-decision) with `source` set to `comparison`. Replace `runs` with `comparison` containing the expanded plan, including the references. Use its workload digest and two distinct revision labels from the same field on both sides (agent, agent version, model or configuration version). Omit the preview report. ELIDA recomputes `comparison_report` in the insert transaction, rejects `accepted` with HTTP 409 unless the result is `ready_for_review`, and preserves that snapshot for subsequent reads and retries. Held, inconclusive and rejected decisions can preserve incomplete evidence. No operation changes policy or deploys a revision.
 
+## Recommendation review (experimental, opt-in)
+
+ELIDA records recommendations, approvals for a limited canary, and follow-up checks. The operator controls deployment, measures exposure, and performs any rollback. No API action changes live traffic, policy, prompts, models or configuration. A reviewer key authorizes an attestation. It cannot prove who held the key or how much traffic moved.
+
+### Configure a reviewer
+
+Extend one [outcome reporter](#configure-one-evaluator) entry. Keep the reviewer secret with the human reviewer and out of the agent, optimizer and evaluation jobs.
+
+```yaml
+control:
+  outcome_reporters:
+    - client: build-team
+      name: ci
+      key: "${ELIDA_CI_REPORTER_KEY}"
+      reviewer: release-owner
+      reviewer_key: "${ELIDA_REVIEWER_KEY}"
+```
+
+Configure both reviewer fields or omit both. The key must be distinct from all proxy, administrator, reporter and other reviewer keys. Both roles are scoped to the configured client and evaluator. Neither credential grants administrator access. Use the protected control listener with the appropriate bearer key.
+
+| Method and route | Reporter | Reviewer |
+|---|---|---|
+| GET `/control/experiments?problem_id=build` | Read | Read |
+| POST `/control/experiments`, POST `/control/comparisons`, GET or POST `/control/outcomes` | Allowed | Denied |
+| POST `/control/recommendations` | Submit | Denied |
+| GET `/control/recommendations?proposal_id=cost-1` | Read | Read |
+| POST `/control/recommendations/review` | Denied | Decide |
+
+### Submit a proposal
+
+Use the [offline optimizer workflow](../benchmarks/agent-outcomes/README.md#offline-recommendations) or provide the same structured record from another optimizer. The optimizer name is a label supplied by the reporter. Never execute instructions from an experiment or a proposal.
+
+```json
+{
+  "proposal_id": "cost-1",
+  "problem_id": "build",
+  "optimizer": "paired-v1",
+  "objective": "cost",
+  "rollback_revision": "r1",
+  "candidate_revision": "r2",
+  "evidence": {
+    "experiment_id": "cost-test-1",
+    "recorded_at": "2026-12-22T21:13:00.123456789Z"
+  }
+}
+```
+
+Copy `recorded_at` exactly from the cited experiment. The cited problem and scope must match. The rollback must be one of its revisions, and the candidate must be different. A negative result can motivate a new candidate. The candidate requires its own qualifying comparison before approval.
+
+POST creates a pending proposal and returns 201 with a server-issued `submitted_at`. Preserve it to identify this instance on every review. Identical retries return 200 with the current state. A conflicting write, stale timestamp or unavailable citation returns 409. An unavailable proposal returns 404. Recommendation and review requests accept one JSON object up to 4 KiB, with no extra fields. Evidence retention deletes the proposal and its decisions when any cited experiment expires.
+
+### Review and verify
+
+Use the reviewer key for all decisions. First read the pending record and inspect the original comparison independently. Confirm the rollback revision is deployable and the measured improvement warrants the operational risk. Then POST the explicit decision to `/control/recommendations/review`. The following values illustrate one approval.
+
+```json
+{
+  "proposal_id": "cost-1",
+  "submitted_at": "2026-12-22T21:20:00Z",
+  "action": "approve_canary",
+  "percent": 1,
+  "comparison": {
+    "experiment_id": "cost-test-1",
+    "recorded_at": "2026-12-22T21:13:00.123456789Z"
+  }
+}
+```
+
+The server records reviewer identity and time. Every action requires the proposal ID and its original submission timestamp.
+
+| Action | Current status | Additional fields | Result |
+|---|---|---|---|
+| `reject` | `pending` | None | `rejected` |
+| `approve_canary` | `pending` | Qualifying comparison and integer `percent` from 1 through 5 | `canary_approved` |
+| `stop` | `canary_approved` | None | `rollback_required` |
+| `check_canary` | `canary_approved` | Fresh comparison and actual integer `percent` from 1 through 100 | `verified` or `rollback_required` |
+
+A qualifying result is the latest [paired comparison](#paired-comparisons) for the same scope, problem, workload and revision labels. It must be recorded as `accepted`, be `ready_for_review`, and show improvement for the proposed objective. For `success`, require a failed-to-passed pair. For `cost` or `latency`, require a negative change in cost per success or p95 duration respectively. An unknown metric cannot establish improvement. The reviewer should inspect the other metrics for tradeoffs.
+
+After a limited external rollout, run the same suite again. The evaluator version, task list and order, repeats, budgets, workload and both complete revision identities must match. Use fresh executions started after approval. Archive the new experiment, including any regression. Submit `check_canary` with that new citation and the observed exposure. A regression, missed objective, disqualification, incomplete comparison or exposure above the approved limit records `rollback_required` and calls for operator action. A stale or unrelated check returns 409. Use `stop` if a valid follow-up cannot be obtained. Verified means the supplied evidence passed review. Wider rollout requires a separate operator decision.
+
 ## Live session events
 
 Open `GET /control/sessions/events` with a control API key in the Authorization

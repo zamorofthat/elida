@@ -50,7 +50,7 @@ Status, failure codes, score, cost and retry count follow the outcome API. Leave
 
 ## Run and review
 
-Save the plan as `plan.json` without a `pairs` field. Pass the adapter executable and any fixed arguments after the file name. Give the runner a reporter key through `ELIDA_CI_REPORTER_KEY`. Use a separate agent key for the adapter. The runner removes `ELIDA_CI_REPORTER_KEY` and `ELIDA_CONTROL_API_KEY` from the direct child's environment. Other environment variables are inherited. Only run a trusted adapter in an isolated environment.
+Save the plan as `plan.json` without a `pairs` field. Pass the adapter executable and any fixed arguments after the file name. Give the runner a reporter key through `ELIDA_CI_REPORTER_KEY`. Use a separate agent key for the adapter. The runner removes `ELIDA_CI_REPORTER_KEY`, `ELIDA_CONTROL_API_KEY` and `ELIDA_REVIEWER_KEY` from the direct child's environment. Other environment variables are inherited. Only run a trusted adapter in an isolated environment.
 
 ```sh
 umask 077
@@ -85,3 +85,46 @@ curl -fsS -H "Authorization: Bearer ${ELIDA_CI_REPORTER_KEY:?missing key}" \
   -H 'Content-Type: application/json' --data-binary "@$out/experiment.json" \
   http://127.0.0.1:9421/control/experiments
 ```
+
+## Offline recommendations
+
+Use a separate trusted environment for each role. Keep the reporter and reviewer keys outside the optimizer. Do not pass private workloads or instruction text to it. Treat the optimizer's output as untrusted data. ELIDA accepts a revision reference and objective through the [recommendation review API](../../docs/api.md#recommendation-review-experimental-opt-in). No optimizer command executes in the service.
+
+### 1. Export evidence
+
+With the scoped reporter key set, export a single problem through the loopback control API. Choose the problem ID used when archiving the experiments.
+
+```sh
+umask 077
+review_dir=$(mktemp -d) || exit 1
+python3 -B benchmarks/agent-outcomes/recommend.py export build \
+  > "$review_dir/evidence.json" || exit 1
+```
+
+The exporter follows history pages and emits a JSON document with `problem_id` and `experiments`, newest first. Each record includes its citation, decision, source, workload digest and revision labels. Comparisons include evaluator version, coverage, task wins and losses, and latency and cost changes. Standalone outcomes include the two verdicts. KV diagnostics include valid rounds, missed sends and per-build prefix switch totals. Free-text annotations, credentials, session references, raw trials and prompts are excluded. The remaining identifiers can still be sensitive. Keep the file private and preserve its client and evaluator boundary.
+
+### 2. Suggest a revision offline
+
+Give only the filtered file to your chosen local optimizer. For the bundled rule, supply the deployed rollback revision and a candidate to check. This step requires no credentials or network.
+
+```sh
+python3 -B benchmarks/agent-outcomes/recommend.py suggest "$review_dir/evidence.json" \
+  --rollback r1 --candidate r2 --objective cost --id cost-1 \
+  > "$review_dir/proposal.json"
+```
+
+Exit 0 produces a pending proposal body. Exit 1 prints `null` when the newest record for this pair does not show a qualifying improvement. Exit 2 indicates input or API failure. The built-in rule does not skip a newer hold to reuse an older success. It checks one of `success`, `latency` or `cost`. It never predicts performance from an unrelated model or ranks incomparable workloads.
+
+A custom optimizer may instead suggest a new candidate based on a failed attempt. Return exactly the [proposal fields](../../docs/api.md#submit-a-proposal), including the original experiment ID and timestamp. Do not include scripts, commands, prompts, notes or a decision. Run and archive the matched comparison before requesting canary approval.
+
+### 3. Submit for independent review
+
+Inspect the JSON as data. After a successful suggestion, send it from the reporter environment. The reviewer should independently read back the proposal and cited comparison using their own scoped key.
+
+```sh
+curl -fsS -H "Authorization: Bearer ${ELIDA_CI_REPORTER_KEY:?missing key}" \
+  -H 'Content-Type: application/json' --data-binary "@$review_dir/proposal.json" \
+  http://127.0.0.1:9421/control/recommendations
+```
+
+Preserve the returned `submitted_at`. Follow the [human review and canary procedure](../../docs/api.md#review-and-verify). The reviewer records an explicit decision. The deployment system limits exposure and carries out any rollback. Keep the evidence until the check and any rollback are complete.

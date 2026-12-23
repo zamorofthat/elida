@@ -37,7 +37,7 @@ def reporter(port, key):
 
 def invoke(command, job):
     env = os.environ.copy()
-    for key in ("ELIDA_CI_REPORTER_KEY", "ELIDA_CONTROL_API_KEY"):
+    for key in ("ELIDA_CI_REPORTER_KEY", "ELIDA_CONTROL_API_KEY", "ELIDA_REVIEWER_KEY"):
         env.pop(key, None)
     result = subprocess.run(command, input=json.dumps(job).encode(), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, env=env, check=True,

@@ -946,6 +946,7 @@ func Load(path string) (*Config, error) {
 	for i := range cfg.Control.OutcomeReporters {
 		r := &cfg.Control.OutcomeReporters[i]
 		r.Key = expandEnvRefs(r.Key)
+		r.ReviewerKey = expandEnvRefs(r.ReviewerKey)
 	}
 	for name, b := range cfg.Backends {
 		b.URL = expandEnvRefs(b.URL)

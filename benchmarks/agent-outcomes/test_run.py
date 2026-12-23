@@ -97,7 +97,7 @@ class Suite(unittest.TestCase):
         self.assertFalse(self.outcomes)
         self.assertEqual(len(result["errors"]), 6)
 
-    @mock.patch.dict(os.environ, ELIDA_CI_REPORTER_KEY="secret", ELIDA_CONTROL_API_KEY="admin")
+    @mock.patch.dict(os.environ, ELIDA_CI_REPORTER_KEY="secret", ELIDA_CONTROL_API_KEY="admin", ELIDA_REVIEWER_KEY="review")
     @mock.patch("run.subprocess.run")
     def test_driver_does_not_receive_control_credentials(self, command):
         command.return_value.stdout=b'{}'
@@ -105,4 +105,5 @@ class Suite(unittest.TestCase):
         kwargs = command.call_args.kwargs
         self.assertNotIn("ELIDA_CI_REPORTER_KEY", kwargs["env"])
         self.assertNotIn("ELIDA_CONTROL_API_KEY", kwargs["env"])
+        self.assertFalse("ELIDA_REVIEWER_KEY" in kwargs["env"])
         self.assertEqual(kwargs["timeout"], 2)

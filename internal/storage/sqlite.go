@@ -536,6 +536,22 @@ func (s *SQLiteStore) migrate() error {
 	CREATE INDEX IF NOT EXISTS idx_experiment_history ON experiments(client, evaluator, problem_id, seq);
 	CREATE INDEX IF NOT EXISTS idx_experiment_retention ON experiments(recorded_at);
 
+	CREATE TABLE IF NOT EXISTS recommendations (
+		client TEXT NOT NULL,
+		evaluator TEXT NOT NULL,
+		proposal_id TEXT NOT NULL,
+		evidence_id TEXT NOT NULL,
+		approval_id TEXT NOT NULL DEFAULT '',
+		check_id TEXT NOT NULL DEFAULT '',
+		payload TEXT NOT NULL,
+		PRIMARY KEY (client, evaluator, proposal_id)
+	);
+	CREATE TRIGGER IF NOT EXISTS expire_recommendations AFTER DELETE ON experiments
+	BEGIN
+		DELETE FROM recommendations WHERE client=OLD.client AND evaluator=OLD.evaluator
+			AND OLD.experiment_id IN (evidence_id,approval_id,check_id);
+	END;
+
 	-- Voice session CDR table
 	CREATE TABLE IF NOT EXISTS voice_sessions (
 		id TEXT PRIMARY KEY,

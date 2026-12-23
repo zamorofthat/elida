@@ -8,9 +8,11 @@ import (
 // OutcomeReporter grants access only to the named client's outcomes and experiments for
 // this evaluator. Keys are independent of proxy and control credentials.
 type OutcomeReporter struct {
-	Client string `yaml:"client"`
-	Name   string `yaml:"name"`
-	Key    string `yaml:"key" json:"-"`
+	Reviewer    string `yaml:"reviewer,omitempty"`
+	ReviewerKey string `yaml:"reviewer_key,omitempty" json:"-"`
+	Client      string `yaml:"client"`
+	Name        string `yaml:"name"`
+	Key         string `yaml:"key" json:"-"`
 }
 
 func (c *Config) validateOutcomeReporters() error {
@@ -40,6 +42,12 @@ func (c *Config) validateOutcomeReporters() error {
 			return fmt.Errorf("outcome reporter %d requires a unique client/evaluator pair and a distinct resolved key", i)
 		}
 		seen[identity], keys[r.Key] = true, true
+		if r.Reviewer != "" || r.ReviewerKey != "" {
+			if !proxyClientName.MatchString(r.Reviewer) || !usableCredential(r.ReviewerKey) || keys[r.ReviewerKey] {
+				return fmt.Errorf("outcome reporter %d requires a reviewer name and a separate resolved reviewer key", i)
+			}
+			keys[r.ReviewerKey] = true
+		}
 	}
 	return nil
 }

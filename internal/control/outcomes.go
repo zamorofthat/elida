@@ -57,9 +57,15 @@ func (h *Handler) handleReporter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	// Reviewers may inspect the evidence and record decisions, but cannot
+	// create outcomes, experiments or proposals. Reporters cannot review.
+	reviewerRead := r.Method == http.MethodGet && (r.URL.Path == recommendationPath || r.URL.Path == "/control/experiments")
 	var reporter config.OutcomeReporter
 	for _, candidate := range h.outcomeReporters {
-		if secureCompare(key, candidate.Key) {
+		if r.URL.Path != reviewPath && secureCompare(key, candidate.Key) {
+			reporter = candidate
+		}
+		if (reviewerRead || r.URL.Path == reviewPath) && candidate.ReviewerKey != "" && secureCompare(key, candidate.ReviewerKey) {
 			reporter = candidate
 		}
 	}
@@ -74,6 +80,8 @@ func (h *Handler) handleReporter(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
+	case recommendationPath, reviewPath:
+		h.handleRecommendations(w, r, reporter)
 	case "/control/comparisons":
 		h.handleComparison(w, r, reporter)
 	case "/control/experiments":
