@@ -90,3 +90,51 @@ The hardened binary ran the same workload with all four rotations. The correct a
 The two runs used 200 unique sessions and 200 model requests, including 32 directed setup requests. An independent check matched execution references, prompt digests, trial coverage and outcomes. The fixtures, frozen code and checksums remain in the private evidence directory. No session was missing.
 
 The eight functions are the independent tasks. Each rotation reuses the same code. The runner issued concurrent requests to a single local model slot, and the confirmation overlapped repository checks. Recorded request times include queueing and cannot support a latency claim. The results apply to short codes under this prompt and model. A useful next test would measure free-form repairs of unrelated bugs in an isolated workspace, with hidden checks and feedback from genuinely observed earlier fixes.
+
+## Free-form Go repairs
+
+**Decision — keep feedback opt-in.** Two local models wrote their own Go implementations for eight historical ELIDA bugs. The short diagnostic codes led to zero additional passing repairs. In one follow-up, a specific observation about a failing field helped the model produce a verified fix.
+
+### Initial repairs
+
+Each task included the issue, broken code, signature and supporting types. The models could write replacement functions and helpers. They had no list of patches, reference implementation or hidden tests. The initial attempt allowed one retry with compiler feedback.
+
+| Task | Historical fix | Qwen2.5 7B | Gemma 4 12B |
+|---|---|---|---|
+| Preserve a provider URL prefix and escaping | `560bc9e` | Failed tests | Failed tests |
+| Extract nested tool calls exactly once | `57cc5a8` | Compile error | Failed tests |
+| Merge forwarded and flagged request captures | `64a8434` | Compile error | Failed tests |
+| Choose the same matching replica | `3f6d0e8` | Compile error | Passed |
+| Deep-copy flagged session snapshots | `300b0dc` | Failed tests | Failed tests |
+| Avoid phantom statistics after a panel member panics | `869ea9a` | Failed tests | Passed |
+| Count discarded entries on session restore | `0458b41` | Compile error | Passed |
+| Reassemble streaming usage lines across reads | `00c3189` | Compile error | Failed tests |
+
+The harness extracted or reduced the affected code into isolated tasks, including simplified data types. Every starting version failed its intended check and every reference implementation passed. All generated patches ran in disposable Linux containers with Go 1.27.5, no network, no host workspace and resource limits. A second set of tests checked additional inputs. All three initial passes survived those checks.
+
+The three passing edits also passed the full router, panel and session package tests in a disposable copy of `3f6d0e8`, which has the model-selection signature used in the task. The router and panel functions were substituted directly. For restore, a small adapter assigned the generated helper's four fields inside the real session constructor. No generated patch was applied to the working tree.
+
+### Matched retries
+
+For each initial failure that compiled and received a diagnosis, both arms saw the same failed patch supplied by the local runner. The control received `test_failure`. The other arm received the code from `{{ELIDA_DIAGNOSTIC}}` through [ELIDA's evaluation CLI](../../docs/eval.md#verifier-diagnostics-and-corrections). Each pair used the same seed. Two seeds per task reversed the launch order. Compile failures stayed in the initial totals and had no compatible diagnostic code.
+
+| Model | Initial passes | Tasks retried | Generic feedback | Diagnostic code |
+|---|---|---|---|---|
+| Qwen2.5 7B | 0/8 | 3 | 0/6 | 0/6 |
+| Gemma 4 12B | 3/8 | 5 | 0/10 | 0/10 |
+
+Ten of the sixteen matched retries produced identical code in both arms. The remaining six changed the code without passing. The two models saw different subsets of failures, and the repeated seeds reuse tasks. Neither arm produced a passing retry eligible for action recall in this study.
+
+Four Gemma capture-merge retries passed the original Go regression file but failed the hidden tests. They lost the known HTTP status from the flagged record when the forwarded record had status zero. The [new regression](../../internal/storage/merge_captures_test.go) rejected all four and passed with the repository implementation.
+
+### Separate snapshot reproduction
+
+After reviewing the failures, we selected one snapshot case for a follow-up with Gemma. A separate probe changed `Semantic.Model` on a cloned violation and observed the same change in the original. With the same failed patch and seed, `state_error` alone failed. Adding the observed behavior produced a deep copy that passed the primary, additional and reproduction checks on the reduced types. The runner supplied the observation directly. ELIDA stored only a verified `copy_before_mutation` action and the original failure reference.
+
+Two further matched retries compared citing a successful repair with supplying the action code from that repair. Both conditions failed twice. This is one selected example. The observation and code labels need a prospective comparison on new tasks before drawing conclusions about productivity.
+
+### Evidence and limits
+
+The main study used 48 sessions and 58 model requests. The separate reproduction used seven sessions and seven requests. All 55 sessions had unique IDs, and independent rescoring reproduced every primary verdict. Private evidence includes the generated patches, compiler attempts, verifier results, trial references, digests and test logs.
+
+The local models used Q4_K_M weights, temperature 0.25 and up to 950 output tokens per request. A local adapter used ELIDA's Codex launcher interface. These results measure constrained, function-level coding with local models. Hosted Codex and Claude Code, interactive repository navigation and end-to-end developer productivity remain untested.
