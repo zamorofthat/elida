@@ -293,13 +293,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Get or create session
 	sessionID := r.Header.Get(h.sessionHeader)
 	var sess *session.Session
+	var admissionBlocked bool
 
 	if sessionID != "" {
-		sess = h.manager.GetOrCreate(sessionID, backend.URL.String(), r.RemoteAddr)
+		sess, admissionBlocked = h.manager.Acquire(sessionID, backend.URL.String(), r.RemoteAddr)
 	} else {
-		sess = h.manager.GetOrCreateByClient(session.RealClientAddr(r), backend.Name, backend.URL.String())
+		sess, admissionBlocked = h.manager.AcquireByClient(session.RealClientAddr(r), backend.Name, backend.URL.String())
 	}
 
+	if admissionBlocked {
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"history_unavailable"}`))
+		return
+	}
 	if sess == nil {
 		// Session was killed - reject request
 		w.Header().Set("Content-Type", "application/json")

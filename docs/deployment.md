@@ -173,6 +173,77 @@ to match.
 
 ---
 
+### Recovering session history
+
+With SQLite storage enabled, ELIDA commits each session ending, its final
+events and its integrity metadata in one transaction. Kill takes effect
+even if that transaction fails. A successful kill acknowledges enforcement.
+Check history separately when you need evidence of persistence.
+
+By default, failed endings stay in memory for retry. The limit is 256
+endings or 8 MiB of serialized data per process, whichever comes first.
+Graceful shutdown makes one final attempt. A crash or a restart during
+a storage outage can lose buffered endings.
+
+#### Enable durable recovery
+
+Set `storage.recovery.enabled` to write each completed session to a local
+SQLite queue before committing it to history. Use a dedicated directory
+on a separate persistent volume so a full history disk leaves room to
+queue endings. Keep the existing `storage.path` for your installation.
+
+```yaml
+storage:
+  enabled: true
+  path: /var/lib/elida/elida.db
+  recovery:
+    enabled: true
+    path: /var/lib/elida/recovery
+    max_size: 512MB
+    mode: strict
+```
+
+Mount the recovery volume at the configured directory before starting
+ELIDA. Use one queue per history database and one writer per queue. Protect
+the directory and backups like the primary database. Queued records use
+the same capture and redaction settings and may contain sensitive data.
+ELIDA creates a private `recovery.db` and refuses to start if it cannot
+open the queue or its identity conflicts with the history database.
+
+ELIDA replays pending endings in order at startup and retries automatically.
+It records the replay position in the transaction that saves history, events
+and integrity metadata. A stop between that commit and queue cleanup leaves
+only cleanup to repeat. Replay never resends a model request or telemetry.
+This protects completed queue writes across process restarts. Active sessions,
+individual WebSocket frames and work interrupted before the queue commit
+are outside that guarantee.
+
+The queue database defaults to 512 MB. Allow extra disk space for the
+SQLite journal. In `strict` mode (the default when enabled), ELIDA pauses
+new sessions when the queue reaches 90% of its budget, a queue operation
+fails, or available volume space falls to 10% of the budget or less.
+The volume check runs on Linux, macOS and Windows. This margin leaves
+room for existing sessions to finish but does not reserve physical space.
+`best_effort` keeps accepting sessions under pressure. Both modes preserve
+kill and terminate. If the queue cannot accept an ending, ELIDA tries a
+direct history commit when it can preserve session order. If neither
+store can retain the ending, ELIDA logs the loss and increments `dropped`.
+
+#### Respond to a storage outage
+
+1. Keep liveness on `/control/health`. Route traffic away when
+   `/control/ready` returns 503. Leave the process running if possible.
+2. Check `history` on [`/control/stats`](api.md). Restore write access
+   or free space on the affected volume. Failed writes retry every half
+   second without incoming traffic. Keep both databases intact.
+3. Wait for `pending` to reach zero, `admission_blocked` to clear and
+   readiness to return 200. Investigate any increase in `dropped` even
+   after recovery. A healthy probe does not undo a loss.
+4. Before changing or disabling recovery, drain the queue and stop ELIDA.
+   Back up and restore the history database and queue together, including
+   SQLite sidecar files. Keep the paired queue if re-enabling recovery.
+   An independent restore can leave the replay positions inconsistent.
+
 ## Measuring what ELIDA costs and how it holds up
 
 `scripts/soak.sh` is the workload used to measure ELIDA. It runs on one machine, on loopback, against a deterministic stand-in for a model API, with synthetic prompts.
