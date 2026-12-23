@@ -115,11 +115,11 @@ func (s *SQLiteStore) RecordExperiment(ctx context.Context, client, evaluator st
 
 	v := &ExperimentView{Experiment: e, RecordedAt: time.Now().UTC()}
 	if e.Runs != nil {
-		v.Baseline, err = verifiedResult(ctx, tx, client, evaluator, e.Runs.Baseline, e.BaselineRevision)
+		v.Baseline, err = s.verifiedResult(ctx, tx, client, evaluator, e.Runs.Baseline, e.BaselineRevision)
 		if err != nil {
 			return nil, false, err
 		}
-		v.Candidate, err = verifiedResult(ctx, tx, client, evaluator, e.Runs.Candidate, e.CandidateRevision)
+		v.Candidate, err = s.verifiedResult(ctx, tx, client, evaluator, e.Runs.Candidate, e.CandidateRevision)
 		if err != nil {
 			return nil, false, err
 		}
@@ -128,7 +128,7 @@ func (s *SQLiteStore) RecordExperiment(ctx context.Context, client, evaluator st
 		}
 	}
 	if e.Comparison != nil {
-		v.Report, err = compareInTx(ctx, tx, client, evaluator, e.Comparison)
+		v.Report, err = s.compareInTx(ctx, tx, client, evaluator, e.Comparison)
 		if err != nil {
 			return nil, false, err
 		}
@@ -152,8 +152,8 @@ func (s *SQLiteStore) RecordExperiment(ctx context.Context, client, evaluator st
 	return v, true, nil
 }
 
-func verifiedResult(ctx context.Context, tx *sql.Tx, client, evaluator string, ref RunReference, revision string) (*TaskOutcome, error) {
-	v, _, err := outcomeInTx(ctx, tx, client, evaluator, ref.ExecutionID, ref.StartTime, nil)
+func (s *SQLiteStore) verifiedResult(ctx context.Context, tx *sql.Tx, client, evaluator string, ref RunReference, revision string) (*TaskOutcome, error) {
+	v, _, err := s.outcomeInTx(ctx, tx, client, evaluator, ref.ExecutionID, ref.StartTime, nil)
 	if err != nil {
 		return nil, err
 	}

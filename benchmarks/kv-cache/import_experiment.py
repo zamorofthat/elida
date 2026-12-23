@@ -59,7 +59,8 @@ def verified_trial(folder, read, spec, row, manifest):
     if row["trace_sha256"] != digest:
         raise ValueError("trial trace mismatch")
     requests = trace["requests"]
-    if len({(r["session"], r["turn"]) for r in requests}) != 640:
+    counts = {(r["session"], r["turn"]): r["prompt_tokens"] for r in requests}
+    if len(requests) != 640 or len(counts) != 640:
         raise ValueError("missing or duplicate request identities")
     summary = c.lab.kv.summarize(requests)
     summary["switches"] = c.trace_stats(trace)["switches"]
@@ -73,7 +74,7 @@ def verified_trial(folder, read, spec, row, manifest):
             not math.isfinite(row["rps"]) or row["rps"] <= 0 or
             any(type(row[k]) not in (int, float) for k in ("p50_ms", "p95_ms", "rps"))):
         raise ValueError("trace does not support reported metrics")
-    return {k: row[k] for k in FIELDS}
+    return {k: row[k] for k in FIELDS}, counts
 
 
 def import_report(root, review):
@@ -118,8 +119,14 @@ def import_report(root, review):
                 or data["tolerance_ms"] != 5 or data["order"] != order or data["rate"] != order[0]["rate"]
                 or len(data["trials"]) != len(order)):
             raise ValueError("unmatched stage inputs")
-        trials = [verified_trial(folder, read, spec, row, manifest)
-                  for spec, row in zip(order, data["trials"])]
+        trials = []
+        prompts = None
+        for spec, row in zip(order, data["trials"]):
+            trial, counts = verified_trial(folder, read, spec, row, manifest)
+            if prompts is not None and prompts != counts:
+                raise ValueError("per-turn prompt counts changed")
+            prompts = counts
+            trials.append(trial)
         comparison = c.compare(data["trials"])
         complete = all(g["status"] == "complete" for g in comparison.values())
         if (comparison != data["comparison"] or

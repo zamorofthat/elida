@@ -7,6 +7,8 @@ go test -count=1 ./test/integration -run '^TestAgentOutcomeThroughProxy$' -v
 python3 -B -m unittest discover -s benchmarks/agent-outcomes
 ```
 
+See the [local agent evaluation](local-evaluation.md) for a real model run, including the failed pilot and follow-up questions.
+
 ## Prepare a plan
 
 Freeze the task list, fixture versions, evaluator, budgets and acceptance criteria before the first run. Use unique held-out task IDs. Record the SHA-256 of a stable private workload manifest, including fixture digests. The example digest is a placeholder. Use the same files for both arms and keep the actual tasks and prompts outside the plan.
@@ -23,11 +25,11 @@ Freeze the task list, fixture versions, evaluator, budgets and acceptance criter
 }
 ```
 
-Choose one change per comparison if you want to attribute its effect. The plan can also describe two complete configurations. Budget for twice the number of tasks times the number of repeats. The example launches twelve attempts. Real adapters can incur provider charges.
+Choose one change per comparison if you want to attribute its effect. The plan can also describe two complete configurations. Budget for twice the number of tasks times the number of repeats. The example launches twelve attempts. Real adapters can incur provider charges. The runner checks that the expanded plan fits the 32 KiB request limit before launching any attempts. It reserves 2,304 bytes for the experiment fields in compact JSON. Shorten task IDs or split the suite if needed.
 
 ## Adapter contract
 
-Write a trusted local adapter for the agent and evaluator you use. It reads one JSON object from stdin and writes one small JSON verdict to stdout. It receives `execution_id`, `task_id`, `repeat`, `workload_sha256`, `budget`, `evaluator_version` and the selected `revision` object.
+Write a trusted local adapter for the agent and evaluator you use. It reads one JSON object from stdin and writes one JSON verdict of at most 4,096 bytes to stdout. The runner stops a timed-out or oversized adapter. On POSIX it stops the adapter’s process group. It receives `execution_id`, `task_id`, `repeat`, `workload_sha256`, `budget`, `evaluator_version` and the selected `revision` object.
 
 1. Verify the workload digest against your private fixtures. Use a clean workspace and a fresh agent state for every run. Use the same seed or input variant for the two sides of one repeat and independent variants across repeats.
 2. Run the selected revision through ELIDA's named proxy key. Send the supplied execution ID in the configured session header for every request. Enforce the request cap in the adapter. Set a deadline for any child processes or remote work it starts.
@@ -71,7 +73,7 @@ To save a review, use the [comparison API instructions](../../docs/api.md#paired
 After reviewing the report, prepare a private `decision.json` with the [experiment annotations](../../docs/api.md#record-a-decision), including the problem ID, a fresh experiment ID and your decision. Leave out all run references and reports. For the example plan, the following command uses the distinct model names as revision labels. Use `agent_version` or `config_version` instead for a change along that dimension.
 
 ```sh
-jq --slurpfile result "$out/result.json" '
+jq -c --slurpfile result "$out/result.json" '
   $result[0].comparison as $plan |
   . + {
     source: "comparison",

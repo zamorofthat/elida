@@ -378,6 +378,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Body cannot be read during WebSocket handshake. After the auth check
 	// above: an upgrade is a request like any other, and proxy.auth guards it.
 	if p.wsHandler != nil && isWebSocketRequest(r) {
+		// The WebSocket handler uses the raw header even with a named key.
+		if p.reservedOutcomeID(r.Header.Get(p.config.Session.Header)) {
+			http.Error(w, "Reserved session ID", http.StatusForbidden)
+			return
+		}
 		p.wsHandler.ServeHTTP(w, r)
 		return
 	}
@@ -444,6 +449,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// field / configured path; backend-independent so failover doesn't split
 	// a conversation) -> per-(client,backend) IP-hash fallback.
 	sessionID := p.resolveSessionID(r, requestBody)
+	if authClient == "" && p.reservedOutcomeID(sessionID) {
+		http.Error(w, "Named client required", http.StatusForbidden)
+		return
+	}
 	identityBackend := backend.Name
 	if group := p.config.Backends[backend.Name].KVGroup; p.kv != nil && group != "" && r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
 		// Replica selection can change between turns. Implicit identities must
@@ -3141,4 +3150,21 @@ func (p *Proxy) violationFrameworks(v policy.Violation) []string {
 		return v.Frameworks
 	}
 	return p.policy.RuleFrameworks(v.RuleName)
+}
+
+// Only the named HTTP authentication path may construct a reporter's
+// client:execution namespace, including on shared-key and trusted paths.
+func (p *Proxy) reservedOutcomeID(id string) bool {
+	if len(p.config.Control.OutcomeReporters) == 0 {
+		return false
+	}
+	client, _, ok := strings.Cut(id, ":")
+	if ok {
+		for _, reporter := range p.config.Control.OutcomeReporters {
+			if reporter.Client == client {
+				return true
+			}
+		}
+	}
+	return false
 }

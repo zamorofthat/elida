@@ -410,7 +410,26 @@ type semanticDecisionsColumn struct {
 
 // SQLiteStore provides persistent storage for session history
 type SQLiteStore struct {
-	db *sql.DB
+	db   *sql.DB
+	live func(context.Context, string) (*session.Session, error)
+}
+
+// WithLiveSessions binds outcome lookups to the control plane's current
+// sessions. The original store still owns the shared database connection.
+func (s *SQLiteStore) WithLiveSessions(live session.Store) *SQLiteStore {
+	view := &SQLiteStore{db: s.db}
+	// A Redis read error must not be treated as an absent live session.
+	if remote, ok := live.(interface {
+		GetContext(context.Context, string) (*session.Session, error)
+	}); ok {
+		view.live = remote.GetContext
+	} else if live != nil {
+		view.live = func(_ context.Context, id string) (*session.Session, error) {
+			sess, _ := live.Get(id)
+			return sess, nil
+		}
+	}
+	return view
 }
 
 // SchemaVersion is the version of the database layout this release reads and
@@ -749,7 +768,7 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	prior, err := loadPriorHistory(tx, record.ID, record.StartTime)
+	prior, err := loadPriorHistory(tx, &record)
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
 	}

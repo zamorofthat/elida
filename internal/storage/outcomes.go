@@ -57,7 +57,7 @@ func (s *SQLiteStore) Outcome(ctx context.Context, client, evaluator, executionI
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	v, created, err := outcomeInTx(ctx, tx, client, evaluator, executionID, start, report)
+	v, created, err := s.outcomeInTx(ctx, tx, client, evaluator, executionID, start, report)
 	if err != nil || !created {
 		return v, created, err
 	}
@@ -67,7 +67,7 @@ func (s *SQLiteStore) Outcome(ctx context.Context, client, evaluator, executionI
 	return v, true, nil
 }
 
-func outcomeInTx(ctx context.Context, tx *sql.Tx, client, evaluator, executionID string, start time.Time, report *TaskOutcome) (*OutcomeView, bool, error) {
+func (s *SQLiteStore) outcomeInTx(ctx context.Context, tx *sql.Tx, client, evaluator, executionID string, start time.Time, report *TaskOutcome) (*OutcomeView, bool, error) {
 	id := client + ":" + executionID
 	v := &OutcomeView{Client: client, Evaluator: evaluator, ExecutionID: executionID}
 	var prior sql.NullString
@@ -81,6 +81,7 @@ func outcomeInTx(ctx context.Context, tx *sql.Tx, client, evaluator, executionID
         FROM sessions s LEFT JOIN session_outcomes o ON
             o.session_id=s.id AND o.evaluator=?
         WHERE s.id=? AND json_extract(s.metadata, '$.client')=?
+          AND COALESCE(json_extract(s.metadata, '$.resumed'), '') <> 'true'
           AND s.state IN ('completed','timeout','killed')`, evaluator, id, client).
 		Scan(&v.StartTime, &v.State, &v.DurationMS, &v.RequestCount, &v.TokensIn, &v.TokensOut, &v.TokensCached, &reportedStart, &prior, &v.RecordedAt, &v.hasFailover)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -88,6 +89,15 @@ func outcomeInTx(ctx context.Context, tx *sql.Tx, client, evaluator, executionID
 	}
 	if err != nil {
 		return nil, false, err
+	}
+	if s.live != nil {
+		current, liveErr := s.live(ctx, id)
+		if liveErr != nil {
+			return nil, false, liveErr
+		}
+		if current != nil && !current.MatchesOutcome(v.StartTime) {
+			return nil, false, nil
+		}
 	}
 	if report != nil && !start.Equal(v.StartTime) {
 		return nil, false, ErrOutcomeStale
@@ -124,4 +134,27 @@ func outcomeInTx(ctx context.Context, tx *sql.Tx, client, evaluator, executionID
 	}
 	v.Outcome, v.RecordedAt = report, &now
 	return v, true, nil
+}
+
+// MarkResumed invalidates a saved ending before the live session resumes.
+// Without this write a restart before the next end could expose an old kill.
+// A session with no saved ending has no outcome to invalidate.
+func (s *SQLiteStore) MarkResumed(ctx context.Context, id string, start time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var saved time.Time
+	err = tx.QueryRowContext(ctx, "SELECT start_time FROM sessions WHERE id=?", id).Scan(&saved)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || !saved.Equal(start) {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE sessions SET metadata=json_set(metadata, '$.resumed', 'true') WHERE id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

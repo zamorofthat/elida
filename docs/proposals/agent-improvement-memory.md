@@ -47,6 +47,8 @@ The [local runner](../../benchmarks/agent-outcomes/README.md) uses a fixed task 
 
 The end-to-end fixture runs six synthetic attempts through the proxy and deliberately fails one candidate attempt. It tests evidence handling and the CI exit code. Real model conclusions require a trusted evaluator, private held-out workload and actual paired runs.
 
+A [local Qwen evaluation](../../benchmarks/agent-outcomes/local-evaluation.md) tested an agent using the two archived GPU experiments as evidence. On six new questions, adding per-build summaries to the lookup tool improved correct answers from two to four. Both variants missed two questions. The decision remains on hold pending an independent workload.
+
 ## Phase 4 — Review recommendations
 
 Allow customer-selected optimizers to propose changes offline using only evidence within their scope. Treat evaluator input as untrusted data. A proposal must cite its evidence and include a rollback revision. Require explicit human approval, a limited rollout and regression checks. Outcomes alone never change routing, policy, model weights or prompts.

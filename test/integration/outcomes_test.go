@@ -99,5 +99,19 @@ storage:
 			t.Fatal("unsafe or incomplete history")
 		}
 	}
+	// Resume keeps the start time. A saved kill must not outlive that ending.
+	call(e.control, "POST", "/control/sessions/team:run-1/resume", "control-only-key", "", 200)
+	path := "/control/outcomes?execution_id=run-1"
+	call(e.control, "GET", path, "ci-only-key", "", 404)
+	body := fmt.Sprintf(`{"execution_id":"run-1","start_time":%q,"task_id":"build","agent":"codex","agent_version":"v1","model":"claude-test","config_version":"abc","evaluator_version":"v1","status":"passed"}`, first)
+	call(e.control, "POST", "/control/outcomes", "ci-only-key", body, 404)
+	call(e.control, "POST", "/control/experiments", "ci-only-key", strings.Replace(report, "compile-1", "compile-2", 1), 409)
+	call(e.control, "POST", "/control/sessions/team:run-1/kill", "control-only-key", "", 200)
+	// Even a delayed report from the original ending carries this start time.
+	// Reusing it must fail closed after another kill.
+	call(e.control, "GET", path, "ci-only-key", "", 404)
+	call(e.control, "POST", "/control/outcomes", "ci-only-key", body, 404)
+	call(e.control, "POST", "/control/sessions/team:run-2/terminate", "control-only-key", "", 200)
+	call(e.control, "GET", "/control/outcomes?execution_id=run-2", "ci-only-key", "", 200)
 	t.Run("compare revisions", func(t *testing.T) { testComparisonRunner(t, e, call) })
 }

@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -81,6 +82,17 @@ class Suite(unittest.TestCase):
         self.assertEqual(len(result["errors"]), 2)
         self.assertNotIn("NO_ECHO", json.dumps(result))
 
+    def test_expanded_plan_must_fit_before_launch(self):
+        self.plan.update(repeats=1, tasks=[f"{i:0128d}" for i in range(64)])
+        with self.assertRaisesRegex(ValueError, "size"):
+            run.suite(self.plan, self.api, self.driver, wait=0)
+        self.assertFalse(self.jobs)
+
+    def test_adapter_deadline(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run.invoke([sys.executable, "-c", "import time;time.sleep(5)"],
+                       {"budget": {"max_duration_ms": 100}})
+
     def test_invalid_plan_does_not_launch(self):
         def reject(*args):
             raise ValueError("invalid plan")
@@ -98,12 +110,20 @@ class Suite(unittest.TestCase):
         self.assertEqual(len(result["errors"]), 6)
 
     @mock.patch.dict(os.environ, ELIDA_CI_REPORTER_KEY="secret", ELIDA_CONTROL_API_KEY="admin", ELIDA_REVIEWER_KEY="review")
-    @mock.patch("run.subprocess.run")
-    def test_driver_does_not_receive_control_credentials(self, command):
-        command.return_value.stdout=b'{}'
-        run.invoke(["driver"], {"budget": self.plan["budget"]})
-        kwargs = command.call_args.kwargs
-        self.assertNotIn("ELIDA_CI_REPORTER_KEY", kwargs["env"])
-        self.assertNotIn("ELIDA_CONTROL_API_KEY", kwargs["env"])
-        self.assertFalse("ELIDA_REVIEWER_KEY" in kwargs["env"])
-        self.assertEqual(kwargs["timeout"], 2)
+    def test_driver_does_not_receive_control_credentials(self):
+        code = ("import json,os;print(json.dumps([k in os.environ for k in "
+                "('ELIDA_CI_REPORTER_KEY','ELIDA_CONTROL_API_KEY','ELIDA_REVIEWER_KEY')]))")
+        self.assertEqual(run.invoke([sys.executable, "-c", code], {"budget": self.plan["budget"]}),
+                         [False, False, False])
+
+    def test_oversize_adapter_is_stopped_before_deadline(self):
+        with self.assertRaisesRegex(ValueError, "oversize"):
+            run.invoke([sys.executable, "-c",
+                        "import sys,time;sys.stdout.write('x'*8192);sys.stdout.flush();time.sleep(5)"],
+                       {"budget":{"max_duration_ms":1500}})
+
+    def test_limit_is_inclusive_and_exit_status_matters(self):
+        code = "import sys;sys.stdout.write('{}'+' '*4094)"
+        self.assertEqual(run.invoke([sys.executable, "-c", code], {"budget": self.plan["budget"]}), {})
+        with self.assertRaises(subprocess.CalledProcessError):
+            run.invoke([sys.executable, "-c", code+";sys.exit(1)"], {"budget": self.plan["budget"]})

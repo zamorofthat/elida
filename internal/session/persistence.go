@@ -35,12 +35,14 @@ func saveCopy(store dataPutter, s *Session, request bool) {
 			out.State, out.EndTime, out.Terminated = cur.State, cur.EndTime, cur.Terminated
 			out.KillBlockMode, out.KillBlockDuration = cur.KillBlockMode, cur.KillBlockDuration
 		}
-		if cur.Metadata[sessionOnlyKey] == "true" {
-			out.Metadata = maps.Clone(local.Metadata)
-			if out.Metadata == nil {
-				out.Metadata = map[string]string{}
+		// A stale request cannot undo a lifetime restriction.
+		for _, key := range []string{sessionOnlyKey, "resumed"} {
+			if cur.Metadata[key] == "true" {
+				if out.Metadata == nil {
+					out.Metadata = map[string]string{}
+				}
+				out.Metadata[key] = "true"
 			}
-			out.Metadata[sessionOnlyKey] = "true"
 		}
 		if prev := s.saved; prev != nil {
 			out.TokensIn += cur.TokensIn - prev.TokensIn

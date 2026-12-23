@@ -165,30 +165,20 @@ func (s *SQLiteStore) ReviewRecommendation(ctx context.Context, client, evaluato
 	load := func(ref Citation) (*ExperimentView, error) {
 		return citedExperiment(ctx, tx, client, evaluator, v.ProblemID, ref)
 	}
-	status, err := v.nextStatus(r, load)
-	if err != nil {
-		return nil, err
-	}
-	// A hold or regression archived after a success supersedes it. Apply
-	// this check to custom optimizers as well as the built-in suggestion.
-	if status == "canary_approved" || status == "verified" {
-		var latest string
-		err = tx.QueryRowContext(ctx, `
-			SELECT experiment_id FROM experiments
-			WHERE client=? AND evaluator=? AND problem_id=?
-			  AND json_extract(payload,'$.source')='comparison'
-			  AND json_extract(payload,'$.baseline_revision')=?
-			  AND json_extract(payload,'$.candidate_revision')=?
-			  AND json_extract(payload,'$.workload_sha256')=(
-			      SELECT json_extract(payload,'$.workload_sha256') FROM experiments
-			      WHERE client=? AND evaluator=? AND experiment_id=?)
-			ORDER BY seq DESC LIMIT 1`, client, evaluator, v.ProblemID, v.RollbackRevision, v.CandidateRevision,
-			client, evaluator, v.Evidence.ExperimentID).Scan(&latest)
+	var current *ExperimentView
+	if r.Comparison != nil {
+		current, err = load(*r.Comparison)
 		if err != nil {
 			return nil, err
 		}
-		if latest != r.Comparison.ExperimentID {
-			return nil, ErrCanary
+	}
+	status, err := v.nextStatus(r, current, load)
+	if err != nil {
+		return nil, err
+	}
+	if r.Comparison != nil {
+		if err = v.checkLatest(ctx, tx, client, evaluator, current, status); err != nil {
+			return nil, err
 		}
 	}
 	record := &ReviewRecord{ReviewRequest: r, Reviewer: reviewer, ReviewedAt: time.Now().UTC()}
@@ -213,6 +203,63 @@ func (s *SQLiteStore) ReviewRecommendation(ctx context.Context, client, evaluato
 	return v, nil
 }
 
+// Both approvals and checks must cite the latest matching archive.
+// A new archive ID cannot rehabilitate runs that predate a hold or
+// regression. Only a new set of attempts can clear that decision.
+func (v *RecommendationView) checkLatest(ctx context.Context, tx *sql.Tx, client, evaluator string, current *ExperimentView, status string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT experiment_id, payload
+		FROM experiments
+		WHERE client=? AND evaluator=? AND problem_id=?
+		  AND json_extract(payload,'$.source')='comparison'
+		  AND json_extract(payload,'$.baseline_revision')=?
+		  AND json_extract(payload,'$.candidate_revision')=?
+		  AND json_extract(payload,'$.workload_sha256')=?
+		ORDER BY seq DESC`, client, evaluator, v.ProblemID, v.RollbackRevision, v.CandidateRevision, current.WorkloadSHA256)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	latest := true
+	for rows.Next() {
+		var id, payload string
+		if err := rows.Scan(&id, &payload); err != nil {
+			return err
+		}
+		if latest {
+			if id != current.ExperimentID {
+				return ErrCanary
+			}
+			if status == "rollback_required" {
+				return nil
+			}
+			latest = false
+			continue
+		}
+		// An accepted comparison can still miss this proposal's objective.
+		var previous ExperimentView
+		if err := json.Unmarshal([]byte(payload), &previous); err != nil {
+			return err
+		}
+		if !v.qualifies(&previous) {
+			for _, pair := range current.Comparison.Pairs {
+				if pair.Baseline == nil || pair.Candidate == nil ||
+					!pair.Baseline.StartTime.After(previous.RecordedAt) || !pair.Candidate.StartTime.After(previous.RecordedAt) {
+					return ErrCanary
+				}
+			}
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if latest {
+		return ErrCanary
+	}
+	return nil
+}
+
 func (r *ReviewRecord) citedID() string {
 	if r == nil || r.Comparison == nil {
 		return ""
@@ -220,7 +267,7 @@ func (r *ReviewRecord) citedID() string {
 	return r.Comparison.ExperimentID
 }
 
-func (v *RecommendationView) nextStatus(r ReviewRequest, load func(Citation) (*ExperimentView, error)) (string, error) {
+func (v *RecommendationView) nextStatus(r ReviewRequest, current *ExperimentView, load func(Citation) (*ExperimentView, error)) (string, error) {
 	switch v.Status {
 	case "pending":
 		if r.Action == "reject" {
@@ -233,11 +280,7 @@ func (v *RecommendationView) nextStatus(r ReviewRequest, load func(Citation) (*E
 		if err != nil {
 			return "", err
 		}
-		e, err := load(*r.Comparison)
-		if err != nil {
-			return "", err
-		}
-		if e.WorkloadSHA256 != original.WorkloadSHA256 || !v.qualifies(e) {
+		if current.WorkloadSHA256 != original.WorkloadSHA256 || !v.qualifies(current) {
 			return "", ErrCanary
 		}
 		return "canary_approved", nil
@@ -252,14 +295,10 @@ func (v *RecommendationView) nextStatus(r ReviewRequest, load func(Citation) (*E
 		if err != nil {
 			return "", err
 		}
-		after, err := load(*r.Comparison)
-		if err != nil {
-			return "", err
-		}
-		if !freshCanary(before, after, v.Review.ReviewedAt) {
+		if !freshCanary(before, current, v.Review.ReviewedAt) {
 			return "", ErrCanary
 		}
-		if r.Percent > v.Review.Percent || !v.qualifies(after) {
+		if r.Percent > v.Review.Percent || !v.qualifies(current) {
 			return "rollback_required", nil
 		}
 		return "verified", nil

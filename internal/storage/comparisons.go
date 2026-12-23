@@ -95,10 +95,10 @@ func (s *SQLiteStore) Compare(ctx context.Context, client, evaluator string, p *
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	return compareInTx(ctx, tx, client, evaluator, p)
+	return s.compareInTx(ctx, tx, client, evaluator, p)
 }
 
-func compareInTx(ctx context.Context, tx *sql.Tx, client, evaluator string, p *ComparisonPlan) (*ComparisonReport, error) {
+func (s *SQLiteStore) compareInTx(ctx context.Context, tx *sql.Tx, client, evaluator string, p *ComparisonPlan) (*ComparisonReport, error) {
 	type slot struct {
 		task   string
 		repeat int
@@ -115,7 +115,7 @@ func compareInTx(ctx context.Context, tx *sql.Tx, client, evaluator string, p *C
 				if ref == nil {
 					return TrialResult{Status: "missing"}, nil
 				}
-				v, _, err := outcomeInTx(ctx, tx, client, evaluator, ref.ExecutionID, ref.StartTime, nil)
+				v, _, err := s.outcomeInTx(ctx, tx, client, evaluator, ref.ExecutionID, ref.StartTime, nil)
 				if err != nil {
 					return TrialResult{}, err
 				}

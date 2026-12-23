@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -14,12 +16,16 @@ class RejectedVerdict(ValueError):
     """Bad trial data can exclude one arm without losing other observations."""
 
 
+def encode(value):
+    return json.dumps(value, allow_nan=False, separators=(",", ":")).encode()
+
+
 def reporter(port, key):
     # Loopback only. Never send the reporter key to a host or redirect from a plan.
     def request(path, body=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         try:
-            data = json.dumps(body, allow_nan=False).encode() if body is not None else None
+            data = encode(body) if body is not None else None
             conn.request("POST" if data else "GET", path, data,
                          {"Authorization": "Bearer "+key, "Content-Type": "application/json"})
             response = conn.getresponse()
@@ -39,12 +45,40 @@ def invoke(command, job):
     env = os.environ.copy()
     for key in ("ELIDA_CI_REPORTER_KEY", "ELIDA_CONTROL_API_KEY", "ELIDA_REVIEWER_KEY"):
         env.pop(key, None)
-    result = subprocess.run(command, input=json.dumps(job).encode(), stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, env=env, check=True,
-                            timeout=job["budget"]["max_duration_ms"]/1000)
-    if len(result.stdout) > 4096:
-        raise ValueError("oversize verdict")
-    return json.loads(result.stdout)
+    timeout = job["budget"]["max_duration_ms"]/1000
+    # Read at most one byte beyond the verdict limit. The watchdog covers
+    # both pipe I/O and waiting for exit, including a stalled adapter.
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=env, start_new_session=os.name == "posix") as proc:
+        def stop():
+            if os.name != "posix":
+                proc.kill()
+                return
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        deadline = time.monotonic()+timeout
+        watchdog = threading.Timer(timeout, stop)
+        watchdog.start()
+        try:
+            with proc.stdin:
+                proc.stdin.write(encode(job))
+            data = proc.stdout.read(4097)
+            if len(data) > 4096:
+                raise ValueError("oversize verdict")
+            code = proc.wait()
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(command, timeout)
+            if code:
+                raise subprocess.CalledProcessError(code, command)
+        finally:
+            watchdog.cancel()
+            watchdog.join()
+            if proc.returncode is None:
+                stop()
+    return json.loads(data)
 
 
 def outcome(job, verdict):
@@ -67,6 +101,13 @@ def suite(plan, api, driver, wait):
         raise ValueError("the input plan must not contain run references")
     comparison = dict(plan, pairs=[])
     api("/control/comparisons", comparison)  # Validate before starting any work.
+    # Each reference contains 32 hex digits and an RFC3339Nano timestamp.
+    # Leave room for all bounded annotations in a compact experiment POST.
+    ref = dict(execution_id="0"*32, start_time="2000-01-01T00:00:00.123456789+00:00")
+    full = [dict(task_id=t, repeat=i, baseline=ref, candidate=ref)
+            for t in plan["tasks"] for i in range(1, plan["repeats"]+1)]
+    if len(encode(dict(plan, pairs=full))) > 32768-2304:
+        raise ValueError("expanded comparison exceeds archive size limit")
     errors, pending = [], []
     for task in plan["tasks"]:
         for repeat in range(1, plan["repeats"]+1):

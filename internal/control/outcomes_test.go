@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"elida/internal/config"
+	"elida/internal/session"
 	"elida/internal/storage"
 )
 
@@ -202,4 +204,86 @@ func TestOutcomeIsolationAndLifetime(t *testing.T) {
 	}
 	outcomeSession(t, db, "b", start)
 	check("ci-b", `"outcome":null`)
+}
+
+type unavailableLiveSessions struct{ *session.MemoryStore }
+
+func (unavailableLiveSessions) GetContext(context.Context, string) (*session.Session, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func TestOutcomeLiveStoreUnavailable(t *testing.T) {
+	db, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	outcomeSession(t, db, "a", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	h := New(unavailableLiveSessions{session.NewMemoryStore()}, nil, WithHistory(db), WithAuth("admin"),
+		WithOutcomeReporters([]config.OutcomeReporter{{Client: "a", Name: "ci", Key: "ci-a"}}))
+	if w := outcomeRequest(h, "POST", outcomeURL, "ci-a", outcomeJSON); w.Code != 503 {
+		t.Fatalf("unverified outcome returned %d", w.Code)
+	}
+}
+
+func TestOutcomeResumeInvalidatesHistoryBeforeEviction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	db, err := storage.NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := session.NewMemoryStore()
+	manager := session.NewManager(live, time.Minute)
+	h := New(live, manager, WithHistory(db), WithAuth("admin"),
+		WithOutcomeReporters([]config.OutcomeReporter{{Client: "a", Name: "ci", Key: "ci-a"}}))
+	sess := session.NewSession("a:run", "backend", "client")
+	sess.StartTime = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	sess.SetMetadata("client", "a")
+	sess.Kill()
+	live.Put(sess)
+	rec := storage.SessionRecord{ID: sess.ID, State: "killed", StartTime: sess.StartTime, EndTime: *sess.EndTime,
+		Metadata: map[string]string{"client": "a"}}
+	if err = db.SaveSession(rec); err != nil {
+		t.Fatal(err)
+	}
+	if w := outcomeRequest(h, "POST", outcomeURL, "ci-a", outcomeJSON); w.Code != 201 {
+		t.Fatal(w.Code)
+	}
+	if w := outcomeRequest(h, "POST", "/control/sessions/a:run/resume", "admin", ""); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	// Simulate restart before the next session-end callback.
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// If persistence fails, resume must not make the live session active.
+	sess.Kill()
+	if w := outcomeRequest(h, "POST", "/control/sessions/a:run/resume", "admin", ""); w.Code != 503 || sess.IsActive() {
+		t.Fatalf("resume with closed history returned %d, active=%v", w.Code, sess.IsActive())
+	}
+	db, err = storage.NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	h = outcomeTestHandler(db)
+	check := func() {
+		t.Helper()
+		if w := outcomeRequest(h, "GET", getOutcome, "ci-a", ""); w.Code != 404 {
+			t.Fatal(w.Code)
+		}
+		if w := outcomeRequest(h, "POST", outcomeURL, "ci-a", outcomeJSON); w.Code != 404 {
+			t.Fatal(w.Code)
+		}
+	}
+	check()
+	// A late save of the original ending must not restore eligibility.
+	if err = db.SaveSession(rec); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	outcomeSession(t, db, "a", sess.StartTime.Add(time.Hour))
+	if w := outcomeRequest(h, "GET", getOutcome, "ci-a", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"outcome":null`) {
+		t.Fatal(w.Code)
+	}
 }

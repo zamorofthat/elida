@@ -723,6 +723,14 @@ func (s *Session) GetState() State {
 	return s.State
 }
 
+// MatchesOutcome checks whether the stored ending still identifies one
+// unambiguous run. Administrative termination can move the end time.
+func (s *Session) MatchesOutcome(start time.Time) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.State != Active && s.StartTime.Equal(start) && s.Metadata["resumed"] != "true"
+}
+
 // IsActive returns true if the session is still active
 func (s *Session) IsActive() bool {
 	return s.GetState() == Active
@@ -786,6 +794,12 @@ func (s *Session) Resume() bool {
 		return false // Cannot resume terminated sessions
 	}
 	if s.State == Killed {
+		// Resume preserves StartTime. Delayed reports from the first ending
+		// cannot be distinguished from reports after a later kill.
+		if s.Metadata == nil {
+			s.Metadata = make(map[string]string)
+		}
+		s.Metadata["resumed"] = "true"
 		s.State = Active
 		s.EndTime = nil
 		s.KillBlockMode, s.KillBlockDuration = "", 0

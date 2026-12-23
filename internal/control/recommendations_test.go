@@ -138,7 +138,7 @@ func TestRecommendationScopesAndValidation(t *testing.T) {
 }
 
 // Record fresh attempts using the same matched plan after approval.
-func followupComparison(t *testing.T, f comparisonFixture, fail bool) storage.Citation {
+func freshComparison(t *testing.T, f comparisonFixture, prefix string, change func(*storage.TaskOutcome)) comparisonFixture {
 	t.Helper()
 	f.plan.Pairs = append([]storage.ComparisonPair{}, f.plan.Pairs...)
 	for i, pair := range f.plan.Pairs {
@@ -148,12 +148,11 @@ func followupComparison(t *testing.T, f comparisonFixture, fail bool) storage.Ci
 			if err != nil {
 				t.Fatal(err)
 			}
-			if fail && run.Outcome.Model == "m2" {
-				run.Outcome.Status = "failed"
-				run.Outcome.FailureCode = "test_failure"
+			if change != nil && run.Outcome.Model == "m2" {
+				change(run.Outcome)
 			}
 			start := time.Now().UTC()
-			id := "second-" + old.ExecutionID
+			id := prefix + old.ExecutionID
 			err = f.db.SaveSession(storage.SessionRecord{ID: "a:" + id, State: "completed", StartTime: start, EndTime: start, RequestCount: 1, Metadata: map[string]string{"client": "a"}})
 			if err != nil {
 				t.Fatal(err)
@@ -166,6 +165,18 @@ func followupComparison(t *testing.T, f comparisonFixture, fail bool) storage.Ci
 		}
 		f.plan.Pairs[i] = pair
 	}
+	return f
+}
+
+func followupComparison(t *testing.T, f comparisonFixture, fail bool) storage.Citation {
+	t.Helper()
+	var change func(*storage.TaskOutcome)
+	if fail {
+		change = func(o *storage.TaskOutcome) {
+			o.Status, o.FailureCode = "failed", "test_failure"
+		}
+	}
+	f = freshComparison(t, f, "second-", change)
 	if fail {
 		return archiveComparison(t, f, "regressed", "rejected")
 	}
@@ -197,6 +208,10 @@ func TestRecommendationCanary(t *testing.T) {
 			review(bad, 409)
 			// A more recent hold must block approval from stale positive evidence.
 			review(a, 409)
+			oldPass := archiveComparison(t, f, "old-pass", "accepted")
+			bad.Comparison = &oldPass
+			review(bad, 409)
+			f = freshComparison(t, f, "new-", nil)
 			latest := archiveComparison(t, f, "approved", "accepted")
 			a.Comparison = &latest
 			if v := review(a, 200); v.Status != "canary_approved" || v.Review.Reviewer != "owner" {
@@ -253,4 +268,35 @@ func TestRecommendationCanaryStopOrOverrun(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRecommendationRecycledCanary(t *testing.T) {
+	f, p := proposalFixture(t)
+	a := submittedProposal(t, f, p)
+	recommendationCall(t, f.h, "POST", reviewURL, "reviewer-a", a, 200)
+	good := freshComparison(t, f, "good-", nil)
+	archiveComparison(t, good, "canary1", "accepted")
+	failed := followupComparison(t, f, true)
+	replay := archiveComparison(t, good, "canary1-again", "accepted")
+	a.Action = "check_canary"
+	a.Comparison = &replay
+	recommendationCall(t, f.h, "POST", reviewURL, "reviewer-a", a, 409)
+	a.Comparison = &failed
+	recommendationCall(t, f.h, "POST", reviewURL, "reviewer-a", a, 409)
+	// Superseded evidence must never prevent an explicit stop.
+	a.Action, a.Comparison, a.Percent = "stop", nil, 0
+	w := recommendationCall(t, f.h, "POST", reviewURL, "reviewer-a", a, 200)
+	if !strings.Contains(w.Body.String(), `"status":"rollback_required"`) {
+		t.Fatal(w.Body)
+	}
+}
+
+func TestRecommendationAcceptedMissSupersedesEarlierWin(t *testing.T) {
+	f, p := proposalFixture(t)
+	a := submittedProposal(t, f, p)
+	slower := freshComparison(t, f, "slower-", func(o *storage.TaskOutcome) { o.Trial.ElapsedMS = 900 })
+	archiveComparison(t, slower, "slower", "accepted")
+	replayed := archiveComparison(t, f, "same-executions", "accepted")
+	a.Comparison = &replayed
+	recommendationCall(t, f.h, "POST", reviewURL, "reviewer-a", a, 409)
 }

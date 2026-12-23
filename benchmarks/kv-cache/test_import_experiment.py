@@ -113,3 +113,21 @@ class Imports(unittest.TestCase):
         finally:
             path.write_bytes(original)
             checksums(self.root)
+
+    def test_changed_prompt_counts_with_matching_totals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            review=archive(root)
+            path=root/"primary"/"comparison.json"
+            data=json.loads(path.read_bytes())
+            trial=data["trials"][0]
+            trace=path.parent/trial["trace"]
+            raw=json.loads(trace.read_bytes())
+            raw["requests"][0]["prompt_tokens"]+=1
+            raw["requests"][1]["prompt_tokens"]-=1
+            trace.write_text(json.dumps(raw))
+            trial["trace_sha256"]=c.build.sha(trace)
+            path.write_text(json.dumps(data))
+            review["evidence_sha256"]=checksums(root)
+            with self.assertRaisesRegex(ValueError,"prompt counts"):
+                importer.import_report(root, review)

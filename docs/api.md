@@ -340,7 +340,7 @@ control:
       key: "${ELIDA_CI_REPORTER_KEY}"
 ```
 
-The reporter name follows the client name rules. A client/name pair identifies an evaluator across key rotations. Each reporter can read the run counters for its client and only its own verdicts and experiment history. Give distinct clients separate names and never reassign a name while its history remains. Run the agent with its named proxy key via `X-Elida-API-Key`. Shared proxy credentials and requests that bypass authentication through trusted networks lack a named identity.
+The reporter name follows the client name rules. A client/name pair identifies an evaluator across key rotations. Each reporter can read the run counters for its client and only its own verdicts and experiment history. Give distinct clients separate names and never reassign a name while its history remains. Run the agent with its named proxy key via `X-Elida-API-Key`. Shared proxy credentials and requests that bypass authentication through trusted networks lack a named identity. ELIDA reserves the configured reporter client's session prefix. Shared and trusted HTTP requests and raw WebSocket upgrades that supply this prefix receive 403.
 
 ### Read the run and report the result
 
@@ -386,6 +386,8 @@ Send one JSON object of at most 4,096 bytes. Unknown fields are rejected. Use op
 GET and POST return the session state, start time, duration in milliseconds, request and token counters, execution ID, client, evaluator and `outcome`. A pending verdict is `null`. After submission, `outcome` holds the evaluator-supplied fields and `recorded_at` gives the server timestamp. Missing measurements remain absent. An explicit zero stays zero.
 
 The first POST returns 201. An identical retry returns 200 with the original timestamp. A different result or a stale start time returns 409. Malformed input returns 400, an oversized body 413 and the wrong media type 415. A missing or invalid reporter key returns 401. The route returns 403 when disabled, 404 for unavailable, active or out-of-scope sessions, and 503 when the history store is unavailable. Session expiry under the storage retention policy also deletes outcomes.
+
+A resumed execution is ineligible for evaluation, including after it ends again. A delayed verdict still carries the original start time, so use a fresh execution ID for the next evaluated attempt. Resume returns 503 if ELIDA cannot invalidate a reporter client's saved ending. A failed live session lookup also prevents recording an outcome. Previously archived decisions retain their original evidence.
 
 ## Experiment history (experimental, opt-in)
 
@@ -562,6 +564,8 @@ The server records reviewer identity and time. Every action requires the proposa
 | `check_canary` | `canary_approved` | Fresh comparison and actual integer `percent` from 1 through 100 | `verified` or `rollback_required` |
 
 A qualifying result is the latest [paired comparison](#paired-comparisons) for the same scope, problem, workload and revision labels. It must be recorded as `accepted`, be `ready_for_review`, and show improvement for the proposed objective. For `success`, require a failed-to-passed pair. For `cost` or `latency`, require a negative change in cost per success or p95 duration respectively. An unknown metric cannot establish improvement. The reviewer should inspect the other metrics for tradeoffs.
+
+Approval and follow-up checks must both cite the newest matching comparison, even when the result would call for rollback. After a hold, rejection, inconclusive result or missed objective, every attempt supporting a positive decision must have started after that result was recorded. Reposting an earlier success under a new experiment ID cannot clear it. Use `stop` to request rollback without citing a comparison.
 
 After a limited external rollout, run the same suite again. The evaluator version, task list and order, repeats, budgets, workload and both complete revision identities must match. Use fresh executions started after approval. Archive the new experiment, including any regression. Submit `check_canary` with that new citation and the observed exposure. A regression, missed objective, disqualification, incomplete comparison or exposure above the approved limit records `rollback_required` and calls for operator action. A stale or unrelated check returns 409. Use `stop` if a valid follow-up cannot be obtained. Verified means the supplied evidence passed review. Wider rollout requires a separate operator decision.
 

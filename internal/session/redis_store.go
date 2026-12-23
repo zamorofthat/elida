@@ -88,25 +88,28 @@ func (s *RedisStore) indexKey() string {
 
 // Get retrieves a session by ID
 func (s *RedisStore) Get(id string) (*Session, bool) {
-	ctx := context.Background()
-
-	data, err := s.client.Get(ctx, s.sessionKey(id)).Bytes()
-	if err == redis.Nil {
-		return nil, false
-	}
+	sess, err := s.GetContext(context.Background(), id)
 	if err != nil {
 		slog.Error("Redis Get error", "session_id", id, "error", err)
-		return nil, false
 	}
+	return sess, sess != nil
+}
 
+// GetContext distinguishes a missing session from a failed read for callers
+// that need to verify the absence of a live session.
+func (s *RedisStore) GetContext(ctx context.Context, id string) (*Session, error) {
+	data, err := s.client.Get(ctx, s.sessionKey(id)).Bytes()
+	if err == redis.Nil {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
 	var sd sessionData
 	if err := json.Unmarshal(data, &sd); err != nil {
-		slog.Error("Failed to unmarshal session", "session_id", id, "error", err)
-		return nil, false
+		return nil, err
 	}
-
-	sess := s.sessionFromData(&sd)
-	return sess, true
+	return s.sessionFromData(&sd), nil
 }
 
 // Put stores a session
