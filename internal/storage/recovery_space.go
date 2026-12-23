@@ -9,5 +9,9 @@ func (q *recoveryQueue) hasSpace() bool {
 	if err := unix.Statfs(q.dir, &fs); err != nil {
 		return false
 	}
-	return fs.Bavail*uint64(fs.Bsize) > uint64(q.reserve)
+	size := fs.Bsize
+	if size <= 0 {
+		return false
+	}
+	return q.aboveReserve(fs.Bavail, uint64(size))
 }

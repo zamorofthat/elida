@@ -236,3 +236,47 @@ func TestRecoveryQueueWriteFailureFallsBackAndReopens(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoveryReserveBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		available, blockSize uint64
+		reserve              int64
+		want                 bool
+	}{
+		{"at reserve", 2, 4096, 8192, false},
+		{"one byte above", 2, 4096, 8191, true},
+		{"one byte below", 2, 4096, 8193, false},
+		{"large volume", 1 << 52, 4096, 8192, true},
+		{"invalid block size", 1, 0, 8192, false},
+		{"invalid reserve", 1, 4096, -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := recoveryQueue{reserve: tc.reserve}
+			if got := q.aboveReserve(tc.available, tc.blockSize); got != tc.want {
+				t.Fatalf("aboveReserve = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecoveryRejectsQueueSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.db")
+	if err := os.WriteFile(outside, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "recovery.db")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	db, _ := blockedHistory(t)
+	if err := db.EnableRecovery(dir, 1<<20, true); err == nil {
+		t.Fatal("accepted a symlink as the recovery queue")
+	}
+	if info, err := os.Stat(outside); err != nil || info.Size() != 0 {
+		t.Fatal("target outside the recovery directory changed")
+	}
+}

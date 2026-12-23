@@ -83,8 +83,13 @@ func openRecoveryQueue(dir string, limit int64, strict bool) (*recoveryQueue, er
 	if !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm()&0022 != 0) {
 		return nil, errors.New("recovery directory must be private and not a symlink")
 	}
-	path := filepath.Join(dir, "recovery.db")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	const queueName = "recovery.db"
+	f, err := root.OpenFile(queueName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err == nil {
 		if err = f.Close(); err != nil {
 			return nil, err
@@ -92,14 +97,14 @@ func openRecoveryQueue(dir string, limit int64, strict bool) (*recoveryQueue, er
 	} else if !errors.Is(err, os.ErrExist) {
 		return nil, err
 	}
-	info, err = os.Lstat(path)
+	info, err = root.Lstat(queueName)
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
 		return nil, errors.New("recovery.db must be a private regular file")
 	}
-	name := filepath.ToSlash(path)
+	name := filepath.ToSlash(filepath.Join(dir, queueName))
 	if runtime.GOOS == "windows" {
 		name = "/" + name
 	}
@@ -343,6 +348,16 @@ func (s *SQLiteStore) retryDurable() {
 		w.timer = time.AfterFunc(10*time.Millisecond, s.retryHistory)
 	}
 	s.updateRecovery()
+}
+
+// Compare in whole blocks to avoid overflowing the byte count on large
+// filesystems. Exactly the reserved amount is insufficient for admission.
+func (q *recoveryQueue) aboveReserve(available, blockSize uint64) bool {
+	reserve := q.reserve
+	if reserve < 0 || blockSize == 0 {
+		return false
+	}
+	return available > uint64(reserve)/blockSize
 }
 
 // CanStartSession is only consulted on a new session, never a kill or an

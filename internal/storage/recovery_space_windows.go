@@ -11,5 +11,5 @@ func (q *recoveryQueue) hasSpace() bool {
 	if err := windows.GetDiskFreeSpaceEx(path, &available, nil, nil); err != nil {
 		return false
 	}
-	return available > uint64(q.reserve)
+	return q.aboveReserve(available, 1)
 }
