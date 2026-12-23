@@ -42,6 +42,13 @@ jobs:
         with:
           bun-version-file: web/package.json
 
+      # Vitest runs under Node even when launched with Bun.
+      - name: Set up Node for dashboard tests
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+
       - name: Check bun.lock is up to date
         run: |
           cd web
@@ -102,6 +109,9 @@ jobs:
       security-events: write  # For SARIF upload
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -167,10 +177,27 @@ jobs:
           sarif_file: semgrep.sarif
           category: semgrep
 
+      - name: Install pinned TruffleHog
+        env:
+          VERSION: "3.101.0"
+          SHA256: "6e23e5a51c4be627243c31300c3b00f0aa8582d8de691c6be1d0a0b4e4108b67"
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d "$RUNNER_TEMP/trufflehog-XXXXXX")
+          url="https://github.com/trufflesecurity/trufflehog/releases/download/v${VERSION}/trufflehog_${VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$url" -o "$dir/scanner.tar.gz"
+          echo "$SHA256  $dir/scanner.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/scanner.tar.gz" -C "$dir" trufflehog
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Check secret scan coverage on synthetic commits
+        run: bash scripts/test-scan-history.sh
+
       - name: Run TruffleHog (secrets in git history)
-        uses: trufflesecurity/trufflehog@f714bf454f350590f4a24c3ddb1aef02c35bf5b6 # main
-        with:
-          extra_args: --only-verified
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash scripts/scan-history.sh "$BASE_SHA" "$HEAD_SHA"
 
   test:
     name: Unit Tests${{ matrix.suffix }}
@@ -226,7 +253,7 @@ jobs:
         # the cause shows on the PR's checks page without opening the log.
         run: |
           set -o pipefail
-          if ! go test -v -race -coverpkg=./internal/... -coverprofile=coverage.out ./internal/... ./test/unit/... 2>&1 | tee unit-test.log; then
+          if ! go test -v -race -coverpkg=./internal/... -coverprofile=coverage.out ./cmd/elida ./internal/... ./test/unit/... 2>&1 | tee unit-test.log; then
             grep -E -B8 -A2 '^\s*--- FAIL|^panic:|^WARNING: DATA RACE|^FAIL\s' unit-test.log | head -80 > unit-test-failures.txt || true
             msg=$(sed -e 's/%/%25/g' unit-test-failures.txt | awk '{printf "%s%%0A", $0}')
             echo "::error title=Unit test failures::${msg}"
