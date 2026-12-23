@@ -96,15 +96,24 @@ with open("received","w") as f: f.write(sys.argv[-1])
 			t.Fatal(err)
 		}
 		var earlier string
-		for i := 0; i < 2; i++ {
+		for i := 0; i < 3; i++ {
 			args := []string{"eval", "--task", "compile", "--model", "claude-test", "--agent-version", "1", "--revision", fmt.Sprintf("r%d", i), "--wait", "3s"}
 			prompt := "private-task"
-			if i == 1 {
+			var script string
+			switch i {
+			case 0:
+				args = append(args, "--diagnostics")
+				script = `import sys;print("boundary_error");sys.exit(1)`
+			case 1:
+				args = append(args, "--against", earlier, "--diagnostics")
+				prompt += " {{ELIDA_PRIOR}} {{ELIDA_DIAGNOSTIC}}"
+				script = `assert open("received").read()=="private-task failed (test_failure) boundary_error";print("adjust_bounds")`
+			case 2:
 				args = append(args, "--against", earlier)
-				prompt += " {{ELIDA_PRIOR}}"
+				prompt += " {{ELIDA_CORRECTION}}"
+				script = `assert open("received").read()=="private-task adjust_bounds"`
 			}
-			// The independent verifier fails first, despite a successful model request.
-			args = append(args, tool, prompt, "--", python, "-c", `import sys;sys.exit(open("received").read()!="private-task failed (test_failure)")`)
+			args = append(args, tool, prompt, "--", python, "-c", script)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			cmd := exec.CommandContext(ctx, filepath.Join(dir, "elida"), args...)
 			cmd.Dir = dir
@@ -113,7 +122,7 @@ with open("received","w") as f: f.write(sys.argv[-1])
 			cmd.Stderr = &diag
 			out, runErr := cmd.Output()
 			cancel()
-			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1-i || (i == 1 && runErr != nil) {
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != max(1-i, 0) || (i > 0 && runErr != nil) {
 				t.Fatalf("%s run %d: %v %.240s", tool, i, runErr, diag.String())
 			}
 			var result struct {
@@ -128,13 +137,16 @@ with open("received","w") as f: f.write(sys.argv[-1])
 			if json.Unmarshal(out, &result) != nil || result.Count != 1 || !session.SafeID(result.ID) || result.ID == earlier || strings.Contains(string(out), "private-task") || strings.Contains(string(out), cfg.Control.Auth.APIKey) {
 				t.Fatal("missing run or unsafe output")
 			}
-			if i == 0 && (result.Status != "failed" || result.Previous != nil || result.Recall) || i == 1 && (result.Status != "passed" || result.Previous == nil || result.Previous.ID != earlier || !result.Recall) {
+			if i == 0 && (result.Status != "failed" || result.Previous != nil || result.Recall) || i > 0 && (result.Status != "passed" || result.Previous == nil || result.Previous.ID != earlier || !result.Recall) {
 				t.Fatalf("unexpected verdict or prior attribution for %s run %d", tool, i)
+			}
+			if i == 0 && !bytes.Contains(out, []byte(`"diagnostic":"boundary_error"`)) || i == 1 && !bytes.Contains(out, []byte(`"action":"adjust_bounds"`)) {
+				t.Fatal("missing diagnostic or correction")
 			}
 			earlier = result.ID
 		}
 	}
-	if len(upstream.requests()) != 4 {
+	if len(upstream.requests()) != 6 {
 		t.Fatalf("wrong request count %d", len(upstream.requests()))
 	}
 }

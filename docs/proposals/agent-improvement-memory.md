@@ -12,7 +12,7 @@ The [Self-Improvement Memory paper](https://arxiv.org/abs/2611.18856) motivates 
 
 See the [configuration and reporting example](../api.md#task-outcomes-experimental-opt-in).
 
-[`elida eval`](../eval.md) can launch a named agent and grade it with a local executable, or grade an existing session using a scoped CI reporter. An operator can compare a previous result and optionally include its fixed verdict in an agent argument. This is a standalone measurement. Use the paired workflow in phase 3 for comparisons that could support rollout.
+[`elida eval`](../eval.md) can launch a named agent and grade it with a local executable, or grade an existing session using a scoped CI reporter. An operator can compare a previous result and optionally share its verdict, a [verifier diagnostic or a previously successful action](../eval.md#verifier-diagnostics-and-corrections). An action links a passing retry to one specific diagnosed failure. The original records must still match at recall. This is a standalone measurement. Use the paired workflow in phase 3 for comparisons that could support rollout.
 
 A trusted runner gives each execution a fresh ID in the configured session header. The proxy adds the authenticated client namespace. Run one task attempt per session. The evaluator reads a small summary after history is saved, then reports the outcome with the exact start time it read. The runner should pass that start time along to any delayed jobs. Never reuse IDs for retries or refresh a stale timestamp to force a write.
 
@@ -49,7 +49,7 @@ The [local runner](../../benchmarks/agent-outcomes/README.md) uses a fixed task 
 
 The end-to-end fixture runs six synthetic attempts through the proxy and deliberately fails one candidate attempt. It tests evidence handling and the CI exit code. Real model conclusions require a trusted evaluator, private held-out workload and actual paired runs.
 
-A [local Qwen evaluation](../../benchmarks/agent-outcomes/local-evaluation.md) tested an agent using the two archived GPU experiments as evidence. On six new questions, adding per-build summaries to the lookup tool improved correct answers from two to four. Both variants missed two questions. The decision remains on hold pending an independent workload.
+A [local Qwen evaluation](../../benchmarks/agent-outcomes/local-evaluation.md) tested an agent using the two archived GPU experiments as evidence. On six new questions, adding per-build summaries to the lookup tool improved correct answers from two to four. Both variants missed two questions. A [separate Go repair study](../../benchmarks/agent-outcomes/local-evaluation.md#go-edit-selection-with-verifier-feedback) found no change in patch selection with either verifier diagnostics or a prior action. The decision remains on hold.
 
 ## Phase 4 — Review recommendations
 

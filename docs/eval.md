@@ -32,7 +32,7 @@ The first standalone `--` after the tool name separates the tool's arguments fro
 
 ### Output and exit codes
 
-Stdout contains one JSON result with the execution ID, start time, labels, verdict, request count and token totals. Both child processes write to local stderr. Their output can be sensitive. The outcome submission includes only the execution reference, verdict and labels. Normal proxy capture settings still apply.
+Stdout contains one JSON result with the execution ID, start time, labels, verdict, request count and token totals. By default both child processes write to local stderr. Their output can be sensitive. The submission contains the execution reference, verdict, labels and any explicit diagnostic or correction. Normal proxy capture settings still apply.
 
 | Exit | Meaning |
 |---|---|
@@ -56,9 +56,55 @@ elida eval --task parser --agent-version "$CODEX_VERSION" --model "$MODEL" \
 
 ELIDA checks that the reporter, task, tool, tool version, model and evaluator version match. With `--against` alone, only the operator sees the previous result. The optional `{{ELIDA_PRIOR}}` placeholder in a tool argument shares a fixed verdict such as `failed (test_failure)`. The substitution excludes prior text, model replies, IDs and commands. The verifier receives its original arguments.
 
-The JSON includes `previous` and `recall_used`. The latter records whether ELIDA filled the placeholder. It cannot establish that a model acted on the information. The private JSON preserves the comparison link. The server stores individual outcomes.
+The JSON includes `previous` and `recall_used`. The latter records whether ELIDA filled a placeholder. It cannot establish that a model acted on the information. The comparison link stays in the private JSON unless the verifier explicitly records a correction.
 
-**Feedback remains experimental.** In a small local pilot, including the verdict lost one of three cases and improved none. A single pair is insufficient for a recommendation or canary. The [paired comparison API](api.md#paired-comparisons) supports independent tasks and multiple repeats.
+**Feedback remains experimental.** In a small local pilot, including the verdict lost one of three cases and improved none. In a separate study, [neither diagnostics nor prior actions changed which Go edits the model selected](../benchmarks/agent-outcomes/local-evaluation.md#balanced-confirmation). A single pair is insufficient for a recommendation or canary. The [paired comparison API](api.md#paired-comparisons) supports independent tasks and multiple repeats.
+
+## Verifier diagnostics and corrections
+
+With `--diagnostics`, a trusted wrapper around the tests can report why a check failed or what change it verified on a passing retry. The wrapper owns stdout. It emits a single code of at most 64 bytes including an optional line ending. Test logs belong on local stderr. ELIDA discards invalid output and exits 2 without submitting it.
+
+| Verifier exit | Stdout | Result |
+|---|---|---|
+| 1 | One diagnostic from the table below | A failed check with `failure_code=test_failure` and a diagnostic |
+| 0 | `passed` | A pass without a claim about the fix |
+| 0 | One matching action from the table below | A pass linked to the failed execution supplied by `--against` |
+
+| Diagnostic | Allowed actions |
+|---|---|
+| `boundary_error` | `adjust_bounds`, `handle_empty` |
+| `invalid_input` | `validate_input`, `reject_malformed` |
+| `order_error` | `preserve_order`, `sort_values` |
+| `duplicate_error` | `deduplicate`, `retain_duplicates` |
+| `case_error` | `normalize_case`, `preserve_case` |
+| `unit_error` | `convert_units`, `correct_rounding` |
+| `state_error` | `reset_state`, `copy_before_mutation` |
+
+For example, a verifier can isolate an empty-input failure with a specific test, then check that a later edit handles empty input and passes the full suite. A passing suite alone warrants only `passed`. The verifier must derive the code independently. Forwarding agent output or the contents of a file under agent control can mislabel the evidence. An infrastructure failure calls for a different exit code such as 2.
+
+The following example assumes the initial evaluation used `--diagnostics` and a trusted `check-parser` wrapper that returned `boundary_error`. A new attempt can receive the diagnosis.
+
+```sh
+failed=$(jq -er 'select(.diagnostic == "boundary_error") | .execution_id' first.json) || exit 2
+elida eval --diagnostics --against "$failed" --task parser \
+  --agent-version "$CODEX_VERSION" --model "$MODEL" --revision r2 \
+  --evaluator-version parser-tests-v1 \
+  codex exec --model "$MODEL" 'Fix the parser. Prior issue was {{ELIDA_DIAGNOSTIC}}.' \
+  -- /opt/checks/check-parser > retry.json
+```
+
+If the wrapper confirms `handle_empty` and exits 0, the recorded correction refers to the original failure by ID and start time. A later attempt can reference the **passing** execution to receive the action.
+
+```sh
+fixed=$(jq -er 'select(.correction != null) | .execution_id' retry.json) || exit 2
+elida eval --against "$fixed" --task parser \
+  --agent-version "$CODEX_VERSION" --model "$MODEL" --revision r3 \
+  --evaluator-version parser-tests-v1 \
+  codex exec --model "$MODEL" 'Fix the parser. Previous fix was {{ELIDA_CORRECTION}}.' \
+  -- /opt/checks/check-parser > replay.json
+```
+
+Recall checks the original failure again before launch. Missing history, a changed timestamp, an incompatible action or mismatched scope stops the run. Only the selected fixed code reaches the tool. The operator selects the previous execution explicitly. There is no automatic search, prompt change or execution of earlier commands. A correction is a verifier observation about one run. It gives no guarantee that repeating the change will help.
 
 ## CI with an existing execution
 

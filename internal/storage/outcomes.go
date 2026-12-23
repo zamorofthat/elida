@@ -19,6 +19,8 @@ func ValidOutcomeLabel(value string) bool { return outcomeLabel.MatchString(valu
 // TaskOutcome contains evaluator claims only. Do not add the agent's
 // transcript, tool arguments or free-form diagnostics here.
 type TaskOutcome struct {
+	Diagnostic       string        `json:"diagnostic,omitempty"`
+	Correction       *Correction   `json:"correction,omitempty"`
 	Trial            *TrialContext `json:"trial,omitempty"`
 	TaskID           string        `json:"task_id"`
 	Agent            string        `json:"agent"`
@@ -127,6 +129,9 @@ func (s *SQLiteStore) outcomeInTx(ctx context.Context, tx *sql.Tx, client, evalu
 		return v, false, nil
 	}
 
+	if err = s.verifyDiagnosticEvidence(ctx, tx, v, report); err != nil {
+		return nil, false, err
+	}
 	data, err := json.Marshal(report)
 	if err != nil {
 		return nil, false, err

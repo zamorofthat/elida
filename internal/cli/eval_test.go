@@ -319,7 +319,7 @@ func TestEvalMissingVerifierDoesNotLaunch(t *testing.T) {
 	}
 	o := evalOptions{execution: "first", timeout: time.Second, check: []string{filepath.Join(h.Dir, "nonexistent")}}
 	o.outcome.Agent = "claude"
-	if _, err = o.runCommands(cfg, true, nil, &out); err == nil {
+	if _, err = o.runCommands(cfg, true, nil, nil, &out); err == nil {
 		t.Fatal("missing verifier accepted")
 	}
 	if _, err = os.Stat(marker); !os.IsNotExist(err) {

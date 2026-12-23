@@ -382,8 +382,12 @@ Send one JSON object of at most 4,096 bytes. Unknown fields are rejected. Use op
 | `task_id`, `agent`, `agent_version`, `model`, `config_version`, `evaluator_version` | Required labels, 1–128 characters matching `[A-Za-z0-9][A-Za-z0-9._:/@+-]*` |
 | `status` | `passed`, `failed` or `inconclusive` |
 | `failure_code` | Required for failed runs only. Use `test_failure`, `timeout`, `policy_denied`, `tool_error`, `invalid_output` or `other` |
+| `diagnostic` | Optional [verifier code](eval.md#verifier-diagnostics-and-corrections) on a failed `test_failure` only |
+| `correction` | Optional on a passing run. Includes a matching `action` and a `failure` object with the earlier `execution_id` and exact `start_time` |
 | `score` | Optional number from 0 to 1 inclusive |
 | `cost_usd_micros`, `retries` | Optional nonnegative integers. One million microdollars equals one US dollar |
+
+For example, a failed verification may include `"diagnostic":"boundary_error"`. A passing retry can include `"correction":{"failure":{"execution_id":"build-1042-1","start_time":"2026-01-01T00:00:00Z"},"action":"adjust_bounds"}`. The server validates the earlier failure in the same transaction. Diagnostics and corrections require at least one request and no failover. The two runs need distinct IDs, increasing start times and the same client, evaluator, task, tool, tool version, model and evaluator version. An unavailable or incompatible failure returns 409. These fields are claims by the trusted reporter. A stored correction preserves its reference after the failure expires. The CLI checks the referenced failure again before recall.
 
 GET and POST return the session state, start time, duration in milliseconds, request and token counters, execution ID, client, evaluator and `outcome`. A pending verdict is `null`. After submission, `outcome` holds the evaluator-supplied fields and `recorded_at` gives the server timestamp. Missing measurements remain absent. An explicit zero stays zero.
 

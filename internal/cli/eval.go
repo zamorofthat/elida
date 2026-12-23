@@ -21,6 +21,7 @@ import (
 )
 
 type evalOptions struct {
+	diagnostics        bool
 	start              time.Time
 	outcome            storage.TaskOutcome
 	execution, against string
@@ -38,6 +39,7 @@ func runEval(args []string, _ string, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.outcome.AgentVersion, "agent-version", "", "agent version (required)")
 	fs.StringVar(&o.outcome.ConfigVersion, "revision", "", "configuration revision (required)")
 	fs.StringVar(&o.outcome.EvaluatorVersion, "evaluator-version", "exit-v1", "version of the independent check")
+	fs.BoolVar(&o.diagnostics, "diagnostics", false, "read one fixed diagnostic or action code from verifier stdout")
 	fs.StringVar(&o.execution, "execution", "", "evaluate an existing execution instead of launching an agent")
 	fs.TextVar(&o.start, "start-time", time.Time{}, "expected RFC3339 start time for --execution")
 	fs.StringVar(&o.against, "against", "", "compare against an earlier execution of this task")
@@ -47,7 +49,7 @@ func runEval(args []string, _ string, stdout, stderr io.Writer) int {
 	usage := func(w io.Writer) {
 		outln(w, "Usage: elida eval [flags] claude|codex [agent arguments] -- CHECK [arguments]")
 		outln(w, "       elida eval [flags] --execution ID AGENT -- CHECK [arguments]")
-		outln(w, "Use {{ELIDA_PRIOR}} in an agent argument to include the --against verdict.")
+		outln(w, "Use {{ELIDA_PRIOR}}, {{ELIDA_DIAGNOSTIC}} or {{ELIDA_CORRECTION}} in agent arguments with --against.")
 		fs.SetOutput(w)
 		fs.PrintDefaults()
 	}
@@ -96,11 +98,13 @@ func (o evalOptions) valid() bool {
 }
 
 type evalPrevious struct {
-	StartTime   time.Time `json:"start_time"`
-	ExecutionID string    `json:"execution_id"`
-	Revision    string    `json:"revision"`
-	Status      string    `json:"status"`
-	FailureCode string    `json:"failure_code,omitempty"`
+	Diagnostic  string              `json:"diagnostic,omitempty"`
+	Correction  *storage.Correction `json:"correction,omitempty"`
+	StartTime   time.Time           `json:"start_time"`
+	ExecutionID string              `json:"execution_id"`
+	Revision    string              `json:"revision"`
+	Status      string              `json:"status"`
+	FailureCode string              `json:"failure_code,omitempty"`
 }
 
 type evalResult struct {
@@ -113,12 +117,20 @@ type evalResult struct {
 	TokensCached int64         `json:"tokens_cached"`
 }
 
+const correctionMarker = "{{ELIDA_CORRECTION}}"
+
 // Prior data is untrusted. Interpolate only the fixed result vocabulary,
 // never revision names, evaluator annotations or content from history.
 func recallArgs(args []string, previous *evalPrevious) ([]string, error) {
 	const marker = "{{ELIDA_PRIOR}}"
-	var text string
+	var text, diagnostic, action string
 	if previous != nil {
+		if previous.Status == "failed" && previous.FailureCode == "test_failure" && storage.ValidDiagnostic(previous.Diagnostic) {
+			diagnostic = previous.Diagnostic
+		}
+		if c := previous.Correction; c != nil && previous.Status == "passed" && storage.ValidAction(c.Action) {
+			action = c.Action
+		}
 		switch previous.Status {
 		case "passed", "inconclusive":
 			if previous.FailureCode == "" {
@@ -136,12 +148,19 @@ func recallArgs(args []string, previous *evalPrevious) ([]string, error) {
 	}
 	result := slices.Clone(args)
 	for i, arg := range result {
-		if strings.Contains(arg, marker) {
-			if previous == nil {
-				return nil, errors.New("use --against to supply a previous verdict")
+		for _, field := range []struct{ marker, value string }{
+			{marker, text},
+			{"{{ELIDA_DIAGNOSTIC}}", diagnostic},
+			{correctionMarker, action},
+		} {
+			if strings.Contains(arg, field.marker) {
+				if field.value == "" {
+					return nil, errors.New("missing compatible --against evidence for " + field.marker)
+				}
+				arg = strings.ReplaceAll(arg, field.marker, field.value)
 			}
-			result[i] = strings.ReplaceAll(arg, marker, text)
 		}
+		result[i] = arg
 	}
 	return result, nil
 }
@@ -158,10 +177,27 @@ func (o evalOptions) previous(ctx context.Context, r *evalReporter) (*evalPrevio
 		return nil, errors.New("previous evaluated execution unavailable")
 	}
 	a, b := view.Outcome, o.outcome
-	if a.TaskID != b.TaskID || a.Agent != b.Agent || a.AgentVersion != b.AgentVersion || a.Model != b.Model || a.EvaluatorVersion != b.EvaluatorVersion || !storage.ValidOutcomeLabel(a.ConfigVersion) {
+	if !a.MatchesTask(&b) || !storage.ValidOutcomeLabel(a.ConfigVersion) {
 		return nil, errors.New("previous task, agent, model or evaluator version does not match")
 	}
-	return &evalPrevious{StartTime: view.StartTime, ExecutionID: view.ExecutionID, Revision: a.ConfigVersion, Status: a.Status, FailureCode: a.FailureCode}, nil
+	prev := &evalPrevious{StartTime: view.StartTime, ExecutionID: view.ExecutionID, Revision: a.ConfigVersion, Status: a.Status, FailureCode: a.FailureCode, Diagnostic: a.Diagnostic}
+	if a.Diagnostic != "" && (a.Status != "failed" || a.FailureCode != "test_failure" || !storage.ValidDiagnostic(a.Diagnostic)) {
+		return nil, errors.New("invalid prior diagnostic")
+	}
+	if c := a.Correction; c != nil && slices.ContainsFunc(o.args, func(arg string) bool { return strings.Contains(arg, correctionMarker) }) {
+		if a.Status != "passed" || !session.SafeID(c.Failure.ExecutionID) || c.Failure.ExecutionID == view.ExecutionID || !storage.ValidAction(c.Action) {
+			return nil, errors.New("invalid prior correction")
+		}
+		failure, readErr := r.request(ctx, c.Failure.ExecutionID, nil)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if !c.MatchesFailure(failure, a, view.StartTime) {
+			return nil, storage.ErrCorrectionEvidence
+		}
+		prev.Correction = c
+	}
+	return prev, nil
 }
 
 func (o evalOptions) evaluate(stderr io.Writer) (*evalResult, error) {
@@ -202,7 +238,7 @@ func (o evalOptions) evaluate(stderr io.Writer) (*evalResult, error) {
 		}
 	}
 	outf(stderr, "elida eval: execution %s\n", o.execution)
-	reason, err := o.runCommands(cfg, launch, agentArgs, stderr)
+	reason, err := o.runCommands(cfg, launch, agentArgs, prev, stderr)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +268,7 @@ func (o evalOptions) evaluate(stderr io.Writer) (*evalResult, error) {
 	}, nil
 }
 
-func (o evalOptions) runCommands(cfg *config.Config, launch bool, agentArgs []string, stderr io.Writer) (string, error) {
+func (o *evalOptions) runCommands(cfg *config.Config, launch bool, agentArgs []string, prev *evalPrevious, stderr io.Writer) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
 	defer cancel()
 	// Resolve the verifier before launching. Never take an executable or its
@@ -249,26 +285,47 @@ func (o evalOptions) runCommands(cfg *config.Config, launch bool, agentArgs []st
 			return "", launchErr
 		}
 		agent.Stdin = os.Stdin
-		if reason, runErr := runEvalProcess(ctx, agent, stderr, "tool_error"); reason != "" || runErr != nil {
-			return reason, runErr
+		code, runErr := runEvalProcess(ctx, agent, stderr, stderr)
+		if runErr != nil {
+			return "", runErr
+		}
+		if code != 0 {
+			return "tool_error", nil
 		}
 	}
-	return runEvalProcess(ctx, check, stderr, "test_failure")
+	var output diagnosticOutput
+	stdout := stderr
+	if o.diagnostics {
+		stdout = &output
+	}
+	code, err := runEvalProcess(ctx, check, stdout, stderr)
+	if err != nil {
+		return "", err
+	}
+	if o.diagnostics {
+		if err = output.apply(code, prev, &o.outcome); err != nil {
+			return "", err
+		}
+	}
+	if code != 0 {
+		return "test_failure", nil
+	}
+	return "", nil
 }
 
-func runEvalProcess(ctx context.Context, cmd *exec.Cmd, stderr io.Writer, failed string) (string, error) {
-	cmd.Stdout, cmd.Stderr = stderr, stderr
+func runEvalProcess(ctx context.Context, cmd *exec.Cmd, stdout, stderr io.Writer) (int, error) {
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = 2 * time.Second
 	err := cmd.Run()
 	if ctx.Err() != nil {
-		return "", errors.New("time limit reached, no verdict submitted")
+		return 0, errors.New("time limit reached, no verdict submitted")
 	}
 	if err == nil {
-		return "", nil
+		return 0, nil
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() > 0 {
-		return failed, nil
+		return exit.ExitCode(), nil
 	}
-	return "", errors.New("process did not finish normally, no verdict submitted")
+	return 0, errors.New("process did not finish normally, no verdict submitted")
 }

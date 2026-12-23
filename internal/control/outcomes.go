@@ -32,6 +32,12 @@ func (b outcomeRequestBody) valid() bool {
 	if b.Score != nil && (*b.Score < 0 || *b.Score > 1) || b.CostUSDMicros != nil && *b.CostUSDMicros < 0 || b.Retries != nil && *b.Retries < 0 {
 		return false
 	}
+	if b.Diagnostic != "" && (b.Status != "failed" || b.FailureCode != "test_failure" || !storage.ValidDiagnostic(b.Diagnostic)) {
+		return false
+	}
+	if c := b.Correction; c != nil && (b.Status != "passed" || !storage.ValidAction(c.Action) || c.Failure.ExecutionID == b.ExecutionID || !session.SafeID(c.Failure.ExecutionID) || c.Failure.StartTime.IsZero()) {
+		return false
+	}
 	switch b.Status {
 	case "passed", "inconclusive":
 		return b.FailureCode == ""
@@ -111,7 +117,7 @@ func (h *Handler) handleOutcomes(w http.ResponseWriter, r *http.Request, reporte
 
 	view, created, err := h.historyStore.Outcome(r.Context(), reporter.Client, reporter.Name, body.ExecutionID, body.StartTime, report)
 	switch {
-	case errors.Is(err, storage.ErrOutcomeConflict), errors.Is(err, storage.ErrOutcomeStale):
+	case errors.Is(err, storage.ErrOutcomeConflict), errors.Is(err, storage.ErrOutcomeStale), errors.Is(err, storage.ErrCorrectionEvidence):
 		http.Error(w, err.Error(), http.StatusConflict)
 	case err != nil:
 		http.Error(w, "Outcome storage unavailable", http.StatusServiceUnavailable)

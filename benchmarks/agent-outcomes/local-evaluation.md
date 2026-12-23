@@ -59,3 +59,34 @@ For each question the [evaluation CLI](../../docs/eval.md) recorded a first atte
 | Spill, fixed AIPerf uncached token change | Fail | Fail | Fail |
 
 The fixture verified that the CLI supplied the requested feedback and that both new executions cited the correct prior result. The feedback arm lost one case and gained none. Three repeated questions from familiar archives cannot establish a general effect. The experiment also cannot separate the wording change from the effect of the verdict itself. Keep the failed cases as regression fixtures. For a future experiment, compare a fixed diagnostic from the verifier with a neutral prompt of similar length on independent engineering tasks.
+
+## Go edit selection with verifier feedback
+
+**Decision — keep recall opt-in.** This workload uses eight Go functions from ELIDA and no GPU archives. The test asks whether a fixed code about an earlier failure or successful edit helps a local model select a passing patch.
+
+Each task masks one expression or statement. Four reviewed replacements were compiled in isolated copies of the functions before inference. A separate Go test accepted one replacement per function and rejected the other three. The agent could select a patch by letter. The verifier ran the corresponding compiled test. No model-generated source was executed.
+
+For each task, two directed replays established the history. One selected a known failing edit and recorded the verifier's diagnostic. The second selected a known passing edit and linked its action to that failure. Those 16 requests were excluded from scoring. This setup measures the use of supplied history. It does not establish that the agent discovered the corrections.
+
+Three new sessions per ordering received the same task, code and ordered choices. Only the last prompt tag changed. The control received `review_record`, the diagnostic group received `{{ELIDA_DIAGNOSTIC}}` from the failing run and the action group received `{{ELIDA_CORRECTION}}` from the passing run. The launcher checked the rendered prompt digest. The local Qwen model and launcher fixture were the same as in the CLI pilot, with temperature zero, seed 370 and a constrained JSON choice. Each attempt used one model request.
+
+In the first run, all three groups passed **12 of 24** attempts. Every matched triple had the same verdict. Changing the order of the options changed the verdict on seven of the eight tasks. This run used three rotations and preceded the additional API check for empty sessions and failover.
+
+### Balanced confirmation
+
+The hardened binary ran the same workload with all four rotations. The correct answer appeared exactly once at each position per task. The verifier found **15 of 32** passes in each group. Neither kind of feedback changed a selected patch in any matched comparison. All 72 scored prompts repeated from the first run kept their verdicts.
+
+| Function under test | Neutral | Diagnostic | Prior action |
+|---|---|---|---|
+| `joinPath` | 1/4 | 1/4 | 1/4 |
+| `chatEndpoint` | 1/4 | 1/4 | 1/4 |
+| `lookupPath` | 1/4 | 1/4 | 1/4 |
+| `parseVersion` | 2/4 | 2/4 | 2/4 |
+| `overCap` | 4/4 | 4/4 | 4/4 |
+| `sortTurns` | 3/4 | 3/4 | 3/4 |
+| `distinctTokens` | 2/4 | 2/4 | 2/4 |
+| `clampHead` | 1/4 | 1/4 | 1/4 |
+
+The two runs used 200 unique sessions and 200 model requests, including 32 directed setup requests. An independent check matched execution references, prompt digests, trial coverage and outcomes. The fixtures, frozen code and checksums remain in the private evidence directory. No session was missing.
+
+The eight functions are the independent tasks. Each rotation reuses the same code. The runner issued concurrent requests to a single local model slot, and the confirmation overlapped repository checks. Recorded request times include queueing and cannot support a latency claim. The results apply to short codes under this prompt and model. A useful next test would measure free-form repairs of unrelated bugs in an isolated workspace, with hidden checks and feedback from genuinely observed earlier fixes.
