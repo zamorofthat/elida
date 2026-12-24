@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"elida/internal/config"
@@ -245,34 +246,59 @@ func mustDeadline(t *testing.T, ctx context.Context) time.Time {
 }
 
 func TestDecisionWiring_HungProviderLeavesShutdownBudget(t *testing.T) {
-	// A provider that never returns must not consume the whole shutdown
-	// budget: shutdownDecision returns at its sub-deadline.
 	quietLogs(t)
+	for _, tc := range []struct {
+		name string
+		pin  func(*app)
+	}{
+		{"async_only", pinAsyncOnly},
+		{"inline", pinInline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkHungProviderShutdown(t, tc.pin)
+			})
+		})
+	}
+}
+
+func checkHungProviderShutdown(t *testing.T, pin func(*app)) {
 	g := &gate{}
 	g.blocked.Store(true)
 	cfg := decisionTestConfig(t)
-	cfg.Decision.InlineTimeout = 20 * time.Millisecond
+	// The async job timeout (30 times the inline budget) must outlast
+	// shutdown. Only the drain deadline should cancel the blocked call.
+	cfg.Decision.InlineTimeout = 100 * time.Millisecond
 	a := newDecisionApp(t, cfg, g)
+	pin(a)
 	if err := a.setupDecision(context.Background()); err != nil {
 		t.Fatalf("setupDecision: %v", err)
 	}
+
+	// One window goes straight to async or is requeued after the inline
+	// timeout. Wait until the worker is blocked, without spending wall time.
 	sess := a.newTestSession(t, "sess-hung")
 	a.decisionRunner.AssessRequest(context.Background(), sess, "req-1", []runner.Message{
-		{Role: "tool", Index: 0, Content: strings.Repeat("The quarterly report lists every office. ", 40)},
+		{Role: "tool", Content: "The quarterly report lists every office."},
 	})
-	if a.decisionScheduler.Metrics().AsyncQueued == 0 {
-		t.Fatal("fixture: async work must be outstanding")
+	synctest.Wait()
+	if m := a.decisionScheduler.Metrics(); m.AsyncQueued != 1 || m.InFlight != 1 {
+		t.Errorf("want one blocked async call before shutdown, got %+v", m)
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
 	a.shutdownDecision(shutdownCtx)
-	if took := time.Since(start); took > 1500*time.Millisecond {
-		t.Fatalf("drain took %v of a 2s budget; it must leave the reserve for later steps", took)
+	if took := time.Since(start); took != time.Second {
+		t.Errorf("drain took %v, want 1s of the 2s shutdown budget", took)
 	}
 	if shutdownCtx.Err() != nil {
-		t.Fatal("the shutdown budget itself must not be spent by the drain")
+		t.Error("the drain spent the shutdown budget")
+	}
+	synctest.Wait()
+	if m := a.decisionScheduler.Metrics(); m.AsyncCanceled != 1 || m.InFlight != 0 {
+		t.Errorf("want one canceled job and no provider calls left, got %+v", m)
 	}
 }
 
