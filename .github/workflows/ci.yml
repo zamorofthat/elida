@@ -759,7 +759,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Keep Apple Silicon by default. If that pool cannot start jobs,
+        # an operator can select the standard Intel pool for new runs.
+        # Never accept an arbitrary runner label or retry a failed test
+        # automatically on a different architecture.
+        os:
+          - ubuntu-latest
+          - ${{ vars.ELIDA_MACOS_INSTALLER_ARCH == 'intel' && 'macos-26-intel' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
