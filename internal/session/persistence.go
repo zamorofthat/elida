@@ -66,7 +66,7 @@ func saveCopy(store dataPutter, s *Session, request bool) {
 }
 
 func accountingBaseline(d *sessionData) *sessionData {
-	return &sessionData{TokensIn: d.TokensIn, TokensOut: d.TokensOut, TokensCached: d.TokensCached,
+	return &sessionData{ResumeCount: d.ResumeCount, TokensIn: d.TokensIn, TokensOut: d.TokensOut, TokensCached: d.TokensCached,
 		BytesIn: d.BytesIn, BytesOut: d.BytesOut, RequestCount: d.RequestCount, CacheByBackend: d.CacheByBackend}
 }
 
@@ -144,7 +144,7 @@ func (m *Manager) RequireSessionCache(s *Session, escalate bool) (bool, error) {
 
 // Two requests can both observe a missing ID. Only the first may create
 // the instance. The other must use the same start time and accounting.
-func (m *Manager) createSession(id, backend, addr string) *Session {
+func (m *Manager) createSession(id, backend, addr string) (*Session, error) {
 	candidate := NewSession(id, backend, addr)
 	if store, ok := m.store.(dataPutter); ok {
 		data := sessionToData(candidate)
@@ -157,8 +157,7 @@ func (m *Manager) createSession(id, backend, addr string) *Session {
 			return data
 		})
 		if err != nil {
-			slog.Error("session creation failed", "session_id", id, "error", err)
-			return nil
+			return nil, storeError(id, err)
 		}
 		if created {
 			// The first request must listen to the same Redis kill signal
@@ -169,24 +168,25 @@ func (m *Manager) createSession(id, backend, addr string) *Session {
 				candidate.saved = accountingBaseline(data)
 			}
 			m.live.Load().publish(id, LiveEvent{Type: "session_started"})
-			return candidate
+			return candidate, nil
 		}
-		if current, exists := m.store.Get(id); exists && current.touchIfActive() {
-			return current
+		current, err := m.Lookup(id)
+		if current != nil && current.touchIfActive() {
+			return current, nil
 		}
-		return nil
+		return nil, err
 	}
 	m.sessionMu.Lock()
 	defer m.sessionMu.Unlock()
 	if cur, ok := m.store.Get(id); ok {
 		if cur.touchIfActive() {
-			return cur
+			return cur, nil
 		}
 		if cur.GetState() == Killed {
-			return nil
+			return nil, nil
 		}
 	}
 	m.live.Load().publish(id, LiveEvent{Type: "session_started"})
 	m.store.Put(candidate)
-	return candidate
+	return candidate, nil
 }

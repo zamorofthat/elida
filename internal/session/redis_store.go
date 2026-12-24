@@ -67,6 +67,7 @@ func NewRedisStore(cfg RedisConfig, sessionTTL time.Duration) (*RedisStore, erro
 	defer cancel()
 
 	if err := client.Ping(ctx).Err(); err != nil {
+		_ = client.Close()
 		return nil, fmt.Errorf("failed to connect to Redis: %w", err)
 	}
 
@@ -84,6 +85,12 @@ func NewRedisStore(cfg RedisConfig, sessionTTL time.Duration) (*RedisStore, erro
 	}
 
 	store.pubsub = client.Subscribe(ctx, store.killTopic)
+	// Subscribe returns before Redis confirms the subscription. Close the
+	// startup window in which the first kill can reach no listeners.
+	if _, err := store.pubsub.ReceiveTimeout(ctx, 5*time.Second); err != nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("subscribe to Redis kill notifications: %w", err)
+	}
 
 	// Start listening for kill signals in background
 	go store.listenForKillSignals()
@@ -242,8 +249,12 @@ func (s *RedisStore) List(filter func(*Session) bool) []*Session {
 
 	var result []*Session
 	for _, id := range ids {
-		sess, ok := s.Get(id)
-		if !ok {
+		sess, err := s.GetContext(ctx, id)
+		if err != nil {
+			slog.Error("Redis session lookup failed", "session_id", id, "error", err)
+			continue
+		}
+		if sess == nil {
 			// Session expired, remove from index
 			s.client.SRem(ctx, s.indexKey(), id)
 			continue
@@ -266,7 +277,14 @@ func (s *RedisStore) Count(filter func(*Session) bool) int {
 // PublishKill broadcasts a kill signal to all instances
 func (s *RedisStore) PublishKill(sessionID string) error {
 	ctx := context.Background()
-	return s.client.Publish(ctx, s.killTopic, sessionID).Err()
+	subscribers, err := s.client.Publish(ctx, s.killTopic, sessionID).Result()
+	if err != nil {
+		return err
+	}
+	if subscribers == 0 {
+		return fmt.Errorf("kill notification had no Redis subscribers")
+	}
+	return nil
 }
 
 // listenForKillSignals listens for kill signals from other instances

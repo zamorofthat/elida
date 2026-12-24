@@ -279,17 +279,13 @@ func TestRedisStore_KillChannel(t *testing.T) {
 	}
 
 	// Publish kill via the store's method
-	_ = store.PublishKill("kill-chan-test")
-
-	// Wait a bit for the pub/sub message to be processed
-	time.Sleep(100 * time.Millisecond)
-
-	// Verify channel is now closed
+	if err := store.PublishKill("kill-chan-test"); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-killChan:
-		// Expected - channel is closed
-	default:
-		t.Error("expected kill channel to be closed after publish")
+	case <-time.After(2 * time.Second):
+		t.Fatal("kill notification was accepted but never processed")
 	}
 }
 
