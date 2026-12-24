@@ -20,6 +20,9 @@ func TestE2EResponsePolicy(t *testing.T) {
 	marker := policy.Rule{Name: "marker", Type: "content_match", Target: "response", Action: "block", Severity: "critical", Patterns: []string{"private_marker"}}
 	tool := policy.Rule{Name: "tool", Type: "tool_blocked", Action: "block", Severity: "critical", Patterns: []string{"restricted_tool"}}
 	entropy := policy.Rule{Name: "entropy", Type: "content_entropy", Target: "response", Action: "block", Severity: "critical", ThresholdFloat: 5.5, MinSamples: 100}
+	toolTerminate := tool
+	toolTerminate.Action = "terminate"
+	const toolReply = `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"restricted_tool","arguments":"{}"}}]}}]}`
 	terminate := entropy
 	terminate.Action = "terminate"
 	requestOnly := entropy
@@ -44,6 +47,7 @@ data: [DONE]
 		{name: "primary_block", rules: []policy.Rule{marker}, body: restricted, want: 403},
 		{name: "fallback_block", failover: true, rules: []policy.Rule{marker}, body: restricted, want: 403},
 		{name: "fallback_allowed", failover: true, rules: []policy.Rule{marker}, body: `{"content":"welcome"}`, want: 200},
+		{name: "primary_tool_terminate", rules: []policy.Rule{toolTerminate}, body: toolReply, want: 403, terminated: true},
 		{name: "fallback_split_tool", failover: true, stream: true, rules: []policy.Rule{tool}, body: call, want: 403},
 		{name: "fallback_entropy", failover: true, stream: true, rules: []policy.Rule{entropy}, body: dense, want: 403},
 		{name: "primary_entropy_terminate", stream: true, rules: []policy.Rule{terminate}, body: dense, want: 403, terminated: true},

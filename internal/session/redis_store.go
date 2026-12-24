@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -289,9 +290,31 @@ func (s *RedisStore) PublishKill(sessionID string) error {
 
 // listenForKillSignals listens for kill signals from other instances
 func (s *RedisStore) listenForKillSignals() {
-	ch := s.pubsub.Channel()
+	// Redis Pub/Sub has no replay. The initial SUBSCRIBE was consumed at
+	// startup, so every subsequent acknowledgement closes a possible gap.
+	// Coalesce reconnects and keep receiving kills during the scan.
+	recheck := make(chan struct{}, 1)
+	defer close(recheck)
+	go func() {
+		for range recheck {
+			s.recheckKillSignals()
+		}
+	}()
 
-	for msg := range ch {
+	for event := range s.pubsub.ChannelWithSubscriptions() {
+		if sub, ok := event.(*redis.Subscription); ok {
+			if sub.Kind == "subscribe" && sub.Channel == s.killTopic {
+				select {
+				case recheck <- struct{}{}:
+				default:
+				}
+			}
+			continue
+		}
+		msg, ok := event.(*redis.Message)
+		if !ok {
+			continue
+		}
 		sessionID := msg.Payload
 		slog.Debug("Received kill signal", "session_id", sessionID)
 
@@ -314,6 +337,63 @@ func (s *RedisStore) listenForKillSignals() {
 			}
 		}
 		signal.stop()
+	}
+}
+
+// Revalidate the exact local signals that could have missed a notification.
+// A kill followed by a resume must stop the old requests even though Redis
+// now says Active. Never hold the map lock across network operations.
+func (s *RedisStore) recheckKillSignals() {
+	type pending struct {
+		id     string
+		signal *redisKillSignal
+		cmd    *redis.StringCmd
+	}
+	s.mu.RLock()
+	var checks []pending
+	for id, signal := range s.killChans {
+		select {
+		case <-signal.done:
+		default:
+			checks = append(checks, pending{id: id, signal: signal})
+		}
+	}
+	s.mu.RUnlock()
+
+	ctx := context.Background()
+	for batch := range slices.Chunk(checks, 64) {
+		pipe := s.client.Pipeline()
+		for i := range batch {
+			batch[i].cmd = pipe.Get(ctx, s.sessionKey(batch[i].id))
+		}
+		// One missing key can fail Exec. Inspect each result independently.
+		_, _ = pipe.Exec(ctx)
+		for _, check := range batch {
+			raw, err := check.cmd.Bytes()
+			var cur struct {
+				ID      string    `json:"id"`
+				State   *State    `json:"state"`
+				Start   time.Time `json:"start_time"`
+				Resumes uint64    `json:"resume_count"`
+			}
+			valid := err == nil && json.Unmarshal(raw, &cur) == nil && cur.ID == check.id && cur.State != nil && !cur.Start.IsZero()
+			s.mu.Lock()
+			signal := check.signal
+			if s.killChans[check.id] == signal {
+				if !valid {
+					// Fail closed for existing work. A later successful read
+					// can establish a fresh listener for a healthy session.
+					signal.stop()
+					delete(s.killChans, check.id)
+				} else if *cur.State != Active || signal.resumes != cur.Resumes ||
+					(!signal.start.IsZero() && !signal.start.Equal(cur.Start)) {
+					signal.stop()
+				}
+			}
+			s.mu.Unlock()
+		}
+		// Release the wire records before fetching the next batch.
+		clear(batch)
 	}
 }
 

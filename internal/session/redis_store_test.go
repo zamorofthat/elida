@@ -138,3 +138,14 @@ func TestRedisPublishRequiresSubscriber(t *testing.T) {
 		}
 	}
 }
+
+func TestRedisPublishTransportFailure(t *testing.T) {
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	store := &RedisStore{client: client, killTopic: "test"}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PublishKill("s"); !errors.Is(err, redis.ErrClosed) {
+		t.Fatalf("lost Redis publish error: %v", err)
+	}
+}
