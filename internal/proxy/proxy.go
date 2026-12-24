@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -488,19 +489,23 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var sess *session.Session
-	var admissionBlocked bool
+	var admissionErr error
 	if sessionID != "" {
-		sess, admissionBlocked = p.manager.Acquire(sessionID, backend.URL.String(), r.RemoteAddr)
+		sess, admissionErr = p.manager.Acquire(sessionID, backend.URL.String(), r.RemoteAddr)
 	} else if p.config.Session.GenerateIfMissing {
 		// No derivable identity - use client IP + backend based session tracking
-		sess, admissionBlocked = p.manager.AcquireByClient(session.RealClientAddr(r), identityBackend, backend.URL.String())
+		sess, admissionErr = p.manager.AcquireByClient(session.RealClientAddr(r), identityBackend, backend.URL.String())
 	}
 
-	if admissionBlocked {
+	if admissionErr != nil {
 		w.Header().Set("Retry-After", "1")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":"history_unavailable"}`))
+		if errors.Is(admissionErr, session.ErrHistoryUnavailable) {
+			_, _ = w.Write([]byte(`{"error":"history_unavailable"}`))
+		} else {
+			_, _ = w.Write([]byte(`{"error":"session_store_unavailable"}`))
+		}
 		return
 	}
 	if sess == nil {
@@ -682,9 +687,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				StatusCode:  http.StatusForbidden,
 			})
 
-			if result.ShouldTerminate {
-				// Terminate the session for serious violations
-				p.terminateSession(sess)
+			if result.ShouldTerminate && p.terminateSession(sess) {
 				slog.Warn("request blocked and session terminated by policy",
 					"session_id", sess.ID,
 					"violations", len(result.Violations),
@@ -702,7 +705,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			if result.ShouldBlock {
+			if result.ShouldBlock || result.ShouldTerminate {
 				slog.Warn("request blocked by policy",
 					"session_id", sess.ID,
 					"violations", len(result.Violations),
@@ -974,9 +977,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // state is written first because Manager.Terminate re-reads the stored
 // session to build the end-of-session record, and the stored copy predates
 // this request.
-func (p *Proxy) terminateSession(sess *session.Session) {
+func (p *Proxy) terminateSession(sess *session.Session) bool {
 	p.manager.Persist(sess)
-	p.manager.Terminate(sess.ID)
+	if !p.manager.Terminate(sess.ID) {
+		slog.Error("policy termination unconfirmed", "session_id", sess.ID)
+		return false
+	}
+	return true
 }
 
 // evaluatePolicy checks the session against policy rules
@@ -1240,12 +1247,12 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 	if p.policy != nil && len(responseBody) > 0 {
 		if result := p.policy.EvaluateResponseContent(sess.ID, string(responseBody)); result != nil {
 			if result.ShouldTerminate {
-				p.terminateSession(sess)
-				slog.Warn("response blocked and session terminated by policy",
+				terminated := p.terminateSession(sess)
+				slog.Warn("policy blocked response", "termination_confirmed", terminated,
 					"session_id", sess.ID,
 					"violations", len(result.Violations),
 				)
-				return p.writeBlockedResponse(w, "Response content violates security policy - session terminated", true)
+				return p.writeBlockedResponse(w, "Response content violates security policy", terminated)
 			}
 			if result.ShouldBlock {
 				slog.Warn("response blocked by policy",
@@ -1277,8 +1284,7 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 			policyToolCalls := proxyToolCallsToPolicyToolCalls(toolCalls)
 			if result := p.policy.EvaluateToolCalls(sess.ID, policyToolCalls); result != nil {
 				if result.ShouldTerminate {
-					p.terminateSession(sess)
-					return p.writeBlockedResponse(w, "Tool call violates security policy - session terminated", true)
+					return p.writeBlockedResponse(w, "Tool call violates security policy", p.terminateSession(sess))
 				}
 				if result.ShouldBlock {
 					return p.writeBlockedResponse(w, "Tool call violates security policy", false)
@@ -1397,12 +1403,12 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	if p.policy != nil && len(responseBody) > 0 {
 		if result := p.policy.EvaluateResponseContent(sess.ID, responseBody); result != nil {
 			if result.ShouldTerminate {
-				p.terminateSession(sess)
-				slog.Warn("streaming response blocked and session terminated",
+				terminated := p.terminateSession(sess)
+				slog.Warn("policy blocked response", "termination_confirmed", terminated,
 					"session_id", sess.ID,
 					"violations", len(result.Violations),
 				)
-				return p.writeBlockedResponse(w, "Streaming response violates security policy - session terminated", true)
+				return p.writeBlockedResponse(w, "Streaming response violates security policy", terminated)
 			}
 			if result.ShouldBlock {
 				slog.Warn("streaming response blocked",
@@ -1429,8 +1435,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 			policyToolCalls := proxyToolCallsToPolicyToolCalls(toolCalls)
 			if result := p.policy.EvaluateToolCalls(sess.ID, policyToolCalls); result != nil {
 				if result.ShouldTerminate {
-					p.terminateSession(sess)
-					return p.writeBlockedResponse(w, "Tool call violates security policy - session terminated", true)
+					return p.writeBlockedResponse(w, "Tool call violates security policy", p.terminateSession(sess))
 				}
 				if result.ShouldBlock {
 					return p.writeBlockedResponse(w, "Tool call violates security policy", false)
@@ -1927,6 +1932,7 @@ func (p *Proxy) writeBlockedResponse(w http.ResponseWriter, message string, term
 	}
 	if terminated {
 		response["session_terminated"] = true
+		response["message"] = message + " - session terminated"
 	}
 
 	body, _ := json.Marshal(response)

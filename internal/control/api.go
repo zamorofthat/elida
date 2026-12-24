@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -932,10 +933,29 @@ func (h *Handler) handleSession(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// A failed write can have an unknown outcome. Only a notification error
+// means we positively confirmed the block before the failure.
+func writeSessionError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, session.ErrKillNotification):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "kill_notification_failed", "persisted": true})
+	case errors.Is(err, session.ErrSessionChanged):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "session_changed"})
+	case errors.Is(err, session.ErrSessionNotFound):
+		http.Error(w, "Session not found", http.StatusNotFound)
+	default:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "session_store_unavailable"})
+	}
+}
+
 // getSession handles GET /control/sessions/{id}
 func (h *Handler) getSession(w http.ResponseWriter, id string) {
-	sess, ok := h.manager.Get(id)
-	if !ok {
+	sess, err := h.manager.Lookup(id)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	if sess == nil {
 		http.Error(w, "Session not found", http.StatusNotFound)
 		return
 	}
@@ -993,7 +1013,12 @@ func (h *Handler) killSession(w http.ResponseWriter, r *http.Request, id string)
 	if set {
 		override = &kb
 	}
-	if h.manager.KillWithBlock(id, override) {
+	killed, err := h.manager.KillWithBlockChecked(id, override)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	if killed {
 		block := req.Block
 		if !set {
 			block = "default"
@@ -1012,12 +1037,13 @@ func (h *Handler) killSession(w http.ResponseWriter, r *http.Request, id string)
 // failed over stays on its fallback; this sends its next request back
 // through normal routing.
 func (h *Handler) unpinSession(w http.ResponseWriter, id string) {
-	if _, ok := h.manager.Get(id); !ok {
-		http.Error(w, "Session not found", http.StatusNotFound)
+	unpinned, err := h.manager.UnpinChecked(id)
+	if err != nil {
+		writeSessionError(w, err)
 		return
 	}
 	status := "not_pinned"
-	if h.manager.Unpin(id) {
+	if unpinned {
 		status = "unpinned"
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": status, "session_id": id})
@@ -1039,6 +1065,10 @@ func (h *Handler) resumeSession(w http.ResponseWriter, r *http.Request, id strin
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, session.ErrSessionStore) || errors.Is(err, session.ErrSessionChanged) {
+			writeSessionError(w, err)
+			return
+		}
 		http.Error(w, "Cannot invalidate prior session outcome", http.StatusServiceUnavailable)
 		return
 	}
@@ -1049,7 +1079,12 @@ func (h *Handler) resumeSession(w http.ResponseWriter, r *http.Request, id strin
 		})
 	} else {
 		// Check if it's terminated
-		if sess, ok := h.manager.Get(id); ok && sess.IsTerminated() {
+		sess, err := h.manager.Lookup(id)
+		if err != nil {
+			writeSessionError(w, err)
+			return
+		}
+		if sess != nil && sess.IsTerminated() {
 			http.Error(w, "Session is terminated and cannot be resumed", http.StatusForbidden)
 			return
 		}
@@ -1061,7 +1096,12 @@ func (h *Handler) resumeSession(w http.ResponseWriter, r *http.Request, id strin
 func (h *Handler) terminateSession(w http.ResponseWriter, id string) {
 	slog.Warn("terminate request received", "session_id", id)
 
-	if h.manager.Terminate(id) {
+	terminated, err := h.manager.TerminateChecked(id)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	if terminated {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status":     "terminated",
 			"session_id": id,

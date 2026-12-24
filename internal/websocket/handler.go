@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -293,19 +294,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Get or create session
 	sessionID := r.Header.Get(h.sessionHeader)
 	var sess *session.Session
-	var admissionBlocked bool
+	var admissionErr error
 
 	if sessionID != "" {
-		sess, admissionBlocked = h.manager.Acquire(sessionID, backend.URL.String(), r.RemoteAddr)
+		sess, admissionErr = h.manager.Acquire(sessionID, backend.URL.String(), r.RemoteAddr)
 	} else {
-		sess, admissionBlocked = h.manager.AcquireByClient(session.RealClientAddr(r), backend.Name, backend.URL.String())
+		sess, admissionErr = h.manager.AcquireByClient(session.RealClientAddr(r), backend.Name, backend.URL.String())
 	}
 
-	if admissionBlocked {
+	if admissionErr != nil {
 		w.Header().Set("Retry-After", "1")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":"history_unavailable"}`))
+		if errors.Is(admissionErr, session.ErrHistoryUnavailable) {
+			_, _ = w.Write([]byte(`{"error":"history_unavailable"}`))
+		} else {
+			_, _ = w.Write([]byte(`{"error":"session_store_unavailable"}`))
+		}
 		return
 	}
 	if sess == nil {

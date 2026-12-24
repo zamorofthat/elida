@@ -238,6 +238,12 @@ A resume restores normal expiry and starts a new kill signal for requests
 on each replica. Termination prevents resume. Redis persistence, eviction
 settings and availability still determine whether Redis retains the data.
 
+Redis must allow both `SUBSCRIBE` and `PUBLISH` on `elida:kill`. ELIDA
+waits for subscription confirmation at startup. A connection loss can
+interrupt notifications even when the session store still accepts writes.
+See [kill acknowledgements](api.md#kill-acknowledgements) before retrying a
+failed control operation.
+
 Upgrade replicas together. Existing keys keep their old expiry until
 rewritten. Review outstanding long and permanent blocks during upgrade.
 ELIDA cannot recover a session that Redis already evicted or expired.

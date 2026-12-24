@@ -760,10 +760,9 @@ Each session generates an SDR exported via OpenTelemetry:
 ### Redis Session Store Key Structure
 
 ```
-elida:session:{session_id}     →  Session JSON (with TTL)
-elida:sessions                 →  Set of active session IDs
-elida:kill:{session_id}        →  Pub/sub channel for kill signals
-elida:block:{client_hash}      →  Blocked client entries (with TTL)
+elida:session:{session_id}     →  Session JSON including any block and its expiry policy
+elida:session:_index           →  Set of stored session IDs
+elida:kill                     →  Pub/Sub channel carrying the session ID
 ```
 
 ---

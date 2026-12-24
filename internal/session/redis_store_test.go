@@ -1,8 +1,12 @@
 package session
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 func TestRedisTTLForKilledSession(t *testing.T) {
@@ -97,5 +101,40 @@ func TestRedisFirstLoadKeepsExistingKillListener(t *testing.T) {
 	case <-ch:
 	default:
 		t.Fatal("listener did not observe the kill")
+	}
+}
+
+// Intercept only the Redis command reply. In particular, Redis can accept
+// PUBLISH with no command error while reporting zero subscribers.
+type publishReply int64
+
+func (p publishReply) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (p publishReply) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (p publishReply) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() != "publish" {
+			return next(ctx, cmd)
+		}
+		result, ok := cmd.(*redis.IntCmd)
+		if !ok {
+			return errors.New("unexpected PUBLISH reply type")
+		}
+		result.SetVal(int64(p))
+		return nil
+	}
+}
+
+func TestRedisPublishRequiresSubscriber(t *testing.T) {
+	for _, n := range []int64{0, 1, 3} {
+		client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+		client.AddHook(publishReply(n))
+		store := &RedisStore{client: client, killTopic: "test"}
+		err := store.PublishKill("s")
+		_ = client.Close()
+		if (err == nil) != (n > 0) {
+			t.Errorf("PUBLISH reported %d subscribers, got error %v", n, err)
+		}
 	}
 }

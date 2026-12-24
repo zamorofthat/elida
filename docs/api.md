@@ -253,9 +253,28 @@ Redis keeps a timed block through its deadline. A permanent kill can
 survive an ELIDA restart, and resuming restores normal expiry. See
 [Redis session state](configuration.md#redis-session-state).
 
-A successful kill or terminate confirms enforcement. Use the
-[history recovery procedure](deployment.md#recovering-session-history)
-to check storage health before a restart.
+### Kill acknowledgements
+
+HTTP 200 confirms that ELIDA applied the block. With Redis, ELIDA also
+requires a confirmed write and a `PUBLISH` result of at least one subscriber.
+That subscriber can be the issuing replica. A disconnected replica can miss
+the notification and keep an existing stream open. Subsequent requests check
+the stored block. The same rules apply to `DELETE /control/sessions/{id}`.
+
+| HTTP status | Response | Operator action |
+|---|---|---|
+| 503 | `session_store_unavailable` | ELIDA could not confirm the read or write. The outcome may be unknown. Check `GET /control/sessions/{id}` after recovery before retrying. |
+| 503 | `kill_notification_failed` with `persisted: true` | ELIDA saved the block and signaled local requests. Check Redis Pub/Sub and verify active requests on other replicas. |
+| 409 | `session_changed` | A concurrent lifecycle change or ID reuse invalidated the command. Read the current session before deciding whether to retry. |
+
+Session detail, resume and unpin also return 503 for session store errors.
+An actual missing ID still returns 404. HTTP and WebSocket admission return
+503 before forwarding when ELIDA cannot verify session state. A confirmed
+block still returns 403. Policy violations remain blocked even if ELIDA
+cannot confirm termination.
+
+Use the [history recovery procedure](deployment.md#recovering-session-history)
+to check SQLite history health separately.
 
 ```bash
 # Kill a runaway Claude Code session

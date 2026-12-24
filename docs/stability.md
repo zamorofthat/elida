@@ -106,7 +106,10 @@ Do not treat the feed as a durable record.
 
 ### Upgrades and recovery
 
-A successful kill or terminate response confirms enforcement. Check
+A successful kill or terminate response confirms the block. With Redis it
+also confirms that Redis reported at least one subscriber when publishing
+the kill. Other replicas may miss it. See [kill acknowledgements](api.md#kill-acknowledgements)
+for failure responses and the limits on in-flight cancellation. Check
 `history` in `/control/stats` for persistence failures. SQLite retries failed
 session endings in memory by default. With `storage.recovery.enabled`, a
 committed queue entry survives process restart. Strict mode can reject new
