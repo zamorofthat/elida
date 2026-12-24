@@ -564,9 +564,17 @@ jobs:
         run: go mod download
 
       - name: Run integration tests
-        run: go test -v -race ./test/integration/...
+        run: go test -v -race -coverpkg=./internal/... -coverprofile=coverage-integration.out ./test/integration/...
         env:
           REDIS_ADDR: 127.0.0.1:${{ job.services.redis.ports['6379'] }}
+
+      - name: Upload integration coverage
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: coverage-integration.out
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   # The release job's GoReleaser run, as a snapshot that publishes nothing.
   # release.yml only runs on a tag, so without this a broken release build

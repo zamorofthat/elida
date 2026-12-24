@@ -587,3 +587,61 @@ func TestE2EPolicyReloadDoesNotReopenARunningStream(t *testing.T) {
 		t.Errorf("the next reply got %d %q, want it cut by the new policy before the marker", next.status, next.body)
 	}
 }
+
+func TestKillBeforeReplyNeverRetries(t *testing.T) {
+	for _, phase := range []string{"headers", "body", "fallback"} {
+		t.Run(phase, func(t *testing.T) {
+			waiting, release := make(chan struct{}), make(chan struct{})
+			stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if phase == "body" {
+					_, _ = io.WriteString(w, `{"partial":`)
+					if err := http.NewResponseController(w).Flush(); err != nil {
+						t.Error(err)
+					}
+				}
+				close(waiting)
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+			}))
+			defer stalled.Close()
+			backends := []failoverBackend{}
+			if phase == "fallback" {
+				first, _ := recordingBackend(t, http.StatusBadGateway, `{}`)
+				backends = append(backends, failoverBackend{name: "first", srv: first, cfg: config.BackendConfig{URL: first.URL, Type: "openai", Default: true, Models: []string{"gemma"}}})
+			}
+			last, seen := recordingBackend(t, http.StatusOK, `{}`)
+			p := newFailoverProxy(t, append(backends,
+				failoverBackend{name: "stall", srv: stalled, cfg: config.BackendConfig{URL: stalled.URL, Type: "openai", Default: phase != "fallback", Models: []string{"gemma"}}},
+				failoverBackend{name: "last", srv: last, cfg: config.BackendConfig{URL: last.URL, Type: "openai", Model: "backup"}}))
+			server := httptest.NewServer(p)
+			defer server.Close()
+			defer close(release)
+			done := make(chan e2eReply, 1)
+			go func() { done <- e2ePost(t, server, "cancel-me", false) }()
+			select {
+			case <-waiting:
+			case got := <-done:
+				t.Fatalf("provider never stalled: %+v", got)
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for provider")
+			}
+			if !p.manager.Kill("cancel-me") {
+				t.Fatal("kill failed")
+			}
+			select {
+			case got := <-done:
+				if got.err != nil || got.status != http.StatusForbidden || !strings.Contains(got.body, "session_terminated") || strings.Contains(got.body, "partial") {
+					t.Fatalf("killed reply: %+v", got)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("request still running after kill")
+			}
+			if len(seen()) != 0 {
+				t.Fatal("killed request retried on another provider")
+			}
+		})
+	}
+}

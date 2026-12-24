@@ -510,11 +510,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if sess == nil {
 		// Session was killed - reject request
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		if _, err := w.Write([]byte(`{"error":"session_terminated","message":"Session has been killed and cannot be reused"}`)); err != nil {
-			slog.Warn("write failed", "error", err)
-		}
+		writeKilledSession(w)
 		return
 	}
 	// Write the request's accumulated state back when the request ends, on
@@ -1163,7 +1159,29 @@ func (t requestTarget) servingModel() string {
 	return t.model
 }
 
+func writeKilledSession(w http.ResponseWriter) (int, int64) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	if _, err := w.Write([]byte(`{"error":"session_terminated","message":"Session has been killed and cannot be reused"}`)); err != nil {
+		slog.Warn("write failed", "error", err)
+	}
+	return http.StatusForbidden, 0
+}
+
 func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Request, sess *session.Session, target *requestTarget, streaming bool) (int, int64) {
+	// A kill must interrupt a transport waiting for headers or a stalled
+	// body read. Capture this request's signal before a resume replaces it.
+	kill := sess.KillChan()
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-kill:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	req = req.WithContext(ctx)
 	backend := target.backend
 	// A stream's headers arrive as soon as the backend starts answering, so
 	// a backend that has sent none within first_byte_timeout is hung. The
@@ -1172,6 +1190,12 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 		req = withFirstByteLimit(req, p.failover.FirstByteTimeout())
 	}
 	resp, err := p.sendAttempt(backend, req)
+	select {
+	case <-kill:
+		closeResponse(resp)
+		return writeKilledSession(w)
+	default:
+	}
 
 	// Nothing has reached the client yet, so a failed backend can still be
 	// swapped for a fallback before policy evaluation.
@@ -1182,6 +1206,13 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
 		clientFormat := clientFormatOf(clientReq, backend)
 		fallbackResp, fallbackBackend, ok := p.nextFailoverResponse(failoverRequest(req, clientReq), sess, backend, clientFormat, failureType, nil)
+		select {
+		case <-kill:
+			closeResponse(resp)
+			closeResponse(fallbackResp)
+			return writeKilledSession(w)
+		default:
+		}
 		switch {
 		case ok:
 			closeResponse(resp)
@@ -1226,14 +1257,19 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 		if obs, _ := req.Context().Value(kvObservationKey{}).(*kvObservation); obs != nil && resp.StatusCode == 200 {
 			resp.Body = &timedStream{resp.Body, obs}
 		}
-		return p.writeStream(w, resp, sess, backend)
+		return p.writeStream(w, resp, sess, backend, kill)
 	}
-	return p.writeStandard(w, resp, sess, backend)
+	return p.writeStandard(w, resp, sess, backend, kill)
 }
 
-func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend) (int, int64) {
+func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, kill <-chan struct{}) (int, int64) {
 	// Read response body for logging/metrics
 	responseBody, err := io.ReadAll(resp.Body)
+	select {
+	case <-kill:
+		return writeKilledSession(w)
+	default:
+	}
 	if err != nil {
 		slog.Error("failed to read response",
 			"session_id", sess.ID,
@@ -1318,7 +1354,7 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 	return resp.StatusCode, int64(len(responseBody))
 }
 
-func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend) (int, int64) {
+func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, kill <-chan struct{}) (int, int64) {
 	// Determine streaming format from content type
 	contentType := resp.Header.Get("Content-Type")
 	isSSE := strings.Contains(contentType, "text/event-stream")
@@ -1331,7 +1367,7 @@ func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *se
 
 	if !hasBlockingRules {
 		// No blocking rules - stream directly with async scan for flag-only rules
-		return p.handleStreamingDirect(w, resp, sess, backend, isSSE)
+		return p.handleStreamingDirect(w, resp, sess, backend, isSSE, kill)
 	}
 
 	// Determine streaming scan mode from config
@@ -1347,13 +1383,13 @@ func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *se
 	case "buffered":
 		// Full buffer mode - accumulate entire response before sending
 		// Higher latency but guaranteed pattern detection
-		return p.handleStreamingWithBuffer(w, resp, sess, backend, isSSE)
+		return p.handleStreamingWithBuffer(w, resp, sess, backend, isSSE, kill)
 	case "chunked":
 		fallthrough
 	default:
 		// Chunked mode - scan as chunks arrive with overlap buffer
 		// Lower latency, real-time termination on detection
-		return p.handleStreamingChunked(w, resp, sess, backend, isSSE)
+		return p.handleStreamingChunked(w, resp, sess, backend, isSSE, kill)
 	}
 }
 
@@ -1366,7 +1402,7 @@ func (p *Proxy) streamBufferLimit() int {
 
 // handleStreamingWithBuffer accumulates the full response before sending
 // Used when block/terminate response rules are configured (adds latency)
-func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool) (int, int64) {
+func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool, kill <-chan struct{}) (int, int64) {
 	limit := p.streamBufferLimit()
 	timeout := p.config.Policy.Streaming.BufferTimeout
 	if timeout <= 0 {
@@ -1382,8 +1418,8 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 		return http.StatusGatewayTimeout, 0
 	}
 	select {
-	case <-sess.KillChan():
-		return resp.StatusCode, 0
+	case <-kill:
+		return writeKilledSession(w)
 	default:
 	}
 	if err != nil || n > int64(limit) {
@@ -1480,7 +1516,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 
 // handleStreamingChunked scans chunks as they arrive with overlap for cross-boundary patterns
 // Low latency: chunks are forwarded immediately, stream terminated on detection
-func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool) (int, int64) {
+func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool, kill <-chan struct{}) (int, int64) {
 	// Copy response headers
 	for key, values := range resp.Header {
 		for _, value := range values {
@@ -1513,15 +1549,15 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	buf := make([]byte, streamReadBufSize)
 
 	for {
-		// Check if session was killed
+		n, err := resp.Body.Read(buf)
+		// Discard bytes returned by a read that raced with cancellation.
 		select {
-		case <-sess.KillChan():
+		case <-kill:
 			slog.Warn("streaming aborted: session killed", "session_id", sess.ID)
 			return resp.StatusCode, totalBytes
 		default:
 		}
 
-		n, err := resp.Body.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
 			totalBytes += int64(n)
@@ -1650,7 +1686,7 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 
 // handleStreamingDirect streams directly to client with async scanning
 // Used when only flag actions are configured (no latency impact)
-func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool) (int, int64) {
+func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool, kill <-chan struct{}) (int, int64) {
 	// Copy response headers
 	for key, values := range resp.Header {
 		for _, value := range values {
@@ -1678,9 +1714,10 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Read and forward chunks
 	buf := make([]byte, streamReadBufSize)
 	for {
-		// Check if session was killed
+		n, err := resp.Body.Read(buf)
+		// Discard bytes returned by a read that raced with cancellation.
 		select {
-		case <-sess.KillChan():
+		case <-kill:
 			slog.Warn("streaming aborted: session killed", "session_id", sess.ID)
 			// Record tool calls on live session before async goroutine
 			abortContent := joinChunks(chunks)
@@ -1695,7 +1732,6 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 		default:
 		}
 
-		n, err := resp.Body.Read(buf)
 		if n > 0 {
 			totalBytes += int64(n)
 			chunk := buf[:n]
@@ -2188,6 +2224,9 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 		return nil, nil, false
 	}
 	ctx := originalReq.Context()
+	if ctx.Err() != nil {
+		return nil, nil, false
+	}
 	chat := isChatRequest(originalReq, clientFormat)
 
 	// Read the model up front: which backends can take over depends on it.

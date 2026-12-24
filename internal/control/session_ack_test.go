@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +53,54 @@ func TestControlKillNotificationFailure(t *testing.T) {
 			}
 			if store.calls != 1 || ends != 1 || m.GetOrCreate("s", "a", "") != nil {
 				t.Fatalf("want one publish, one end and a stored block, calls=%d ends=%d", store.calls, ends)
+			}
+		})
+	}
+}
+
+type changingSessionStore struct {
+	*session.CopyStore
+	afterLookup func()
+	failReads   bool
+}
+
+func (s *changingSessionStore) GetContext(_ context.Context, id string) (*session.Session, error) {
+	if s.failReads {
+		return nil, errors.New("private failure detail")
+	}
+	current, _ := s.Get(id)
+	if s.afterLookup != nil {
+		s.afterLookup()
+		s.afterLookup = nil
+	}
+	return current, nil
+}
+
+func TestControlLifecycleRaces(t *testing.T) {
+	for _, tc := range []struct {
+		action string
+		status int
+		code   string
+	}{{"kill", http.StatusConflict, "session_changed"}, {"terminate", http.StatusConflict, "session_changed"}, {"resume", http.StatusServiceUnavailable, "session_store_unavailable"}} {
+		t.Run(tc.action, func(t *testing.T) {
+			store := &changingSessionStore{CopyStore: session.NewCopyStore()}
+			m := session.NewManager(store, time.Minute)
+			m.GetOrCreate("s", "a", "")
+			store.afterLookup = func() {
+				if tc.action == "resume" {
+					store.failReads = true
+					return
+				}
+				store.Delete("s")
+				store.Put(session.NewSession("s", "new", ""))
+			}
+			w := httptest.NewRecorder()
+			New(store, m).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/control/sessions/s/"+tc.action, nil))
+			if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.code) || strings.Contains(w.Body.String(), "private") {
+				t.Fatalf("got %d %s", w.Code, w.Body.String())
+			}
+			if current, ok := store.Get("s"); !ok || !current.IsActive() {
+				t.Fatal("changed session was blocked")
 			}
 		})
 	}

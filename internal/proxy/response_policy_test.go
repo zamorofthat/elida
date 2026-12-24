@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -164,5 +165,48 @@ func TestResponsePolicyChunkedFlagTool(t *testing.T) {
 	p.ServeHTTP(w, req)
 	if w.Code != 200 || !p.policy.IsFlagged("flag-tool") {
 		t.Errorf("expected a delivered but flagged reply, got %d", w.Code)
+	}
+}
+
+// A transport can return buffered bytes after cancellation. Reproduce the
+// interleaving directly, including a resume before Read returns.
+type resumeDuringRead struct{ s *session.Session }
+
+func (r resumeDuringRead) Read(b []byte) (int, error) {
+	r.s.Kill()
+	r.s.Resume()
+	return copy(b, "late bytes"), io.EOF
+}
+
+func TestKillAndResumeDuringResponseRead(t *testing.T) {
+	for _, mode := range []string{"standard", "buffered", "chunked", "direct"} {
+		t.Run(mode, func(t *testing.T) {
+			p := policyProxy(t, false, "text/event-stream", "")
+			p.policy = policy.NewEngine(continuityRule("marker"))
+			p.config.Policy.Streaming.Mode = mode
+			if mode == "direct" {
+				p.policy = nil
+			}
+			sess := session.NewSession("s", "primary", "client")
+			kill := sess.KillChan()
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(resumeDuringRead{sess})}
+			w := httptest.NewRecorder()
+			backend := p.router.GetDefaultBackend()
+			if mode == "standard" {
+				p.writeStandard(w, resp, sess, backend, kill)
+			} else {
+				p.writeStream(w, resp, sess, backend, kill)
+			}
+			if kill == sess.KillChan() || !sess.IsActive() {
+				t.Fatal("new session did not resume during read")
+			}
+			if mode == "standard" || mode == "buffered" {
+				if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "session_terminated") || strings.Contains(w.Body.String(), "late bytes") {
+					t.Fatalf("unexpected refusal: %d %s", w.Code, w.Body)
+				}
+			} else if w.Code != http.StatusOK || w.Body.Len() != 0 {
+				t.Fatalf("bytes sent after kill: %d %s", w.Code, w.Body)
+			}
+		})
 	}
 }

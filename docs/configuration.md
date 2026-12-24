@@ -241,6 +241,10 @@ settings and availability still determine whether Redis retains the data.
 Redis must allow both `SUBSCRIBE` and `PUBLISH` on `elida:kill`. ELIDA
 waits for subscription confirmation at startup. A connection loss can
 interrupt notifications even when the session store still accepts writes.
+After resubscribing, each replica rechecks local sessions with batches of
+up to 64 pipelined `GET` commands. If a record is missing or unreadable,
+ELIDA stops the affected in-flight requests. A later successful lookup
+can admit requests for an active session.
 See [kill acknowledgements](api.md#kill-acknowledgements) before retrying a
 failed control operation.
 

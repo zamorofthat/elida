@@ -62,8 +62,9 @@ when the process exits. See [kill block modes](api.md#kill-block-modes).
 
 [Redis sessions](configuration.md#redis-session-state) can outlive an ELIDA
 restart. Writes retain the effective block through its deadline. Permanent
-blocks have no key expiry. Redis data loss, eviction and missed pub/sub
-notifications during a disconnect remain outside this guarantee.
+blocks have no key expiry. Redis data loss and eviction remain outside this
+guarantee. A disconnected replica checks for missed kills when it
+resubscribes. In-flight cancellation can be delayed during an outage.
 
 ### Routing and failover
 

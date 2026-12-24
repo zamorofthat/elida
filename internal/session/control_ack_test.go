@@ -87,3 +87,60 @@ func TestControlResumeCannotUndoConcurrentTermination(t *testing.T) {
 		t.Fatalf("stale resume undid termination: resumed=%v err=%v", resumed, err)
 	}
 }
+
+func TestAdmissionAndUnpinRequireCommittedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		acquire func(*Manager, string, string, string) (*Session, error)
+	}{{"explicit", (*Manager).Acquire}, {"generated", (*Manager).AcquireByClient}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &rejectedControlStore{CopyStore: NewCopyStore(), reject: true}
+			m := NewManager(store, time.Minute)
+			acquire := func() (*Session, error) { return tc.acquire(m, "127.0.0.1:4000", "primary", "http://primary") }
+			if s, err := acquire(); s != nil || !errors.Is(err, ErrSessionStore) {
+				t.Fatalf("uncommitted admission: session=%v err=%v", s, err)
+			}
+			if store.Count(nil) != 0 {
+				t.Fatal("uncommitted session visible")
+			}
+			store.reject = false
+			s, err := acquire()
+			if err != nil || s == nil {
+				t.Fatalf("admission retry failed: %v", err)
+			}
+			s.SetPinnedBackend("backup")
+			m.Persist(s)
+			store.reject = true
+			if ok, unpinErr := m.UnpinChecked(s.ID); ok || !errors.Is(unpinErr, ErrSessionStore) {
+				t.Fatalf("uncommitted unpin: ok=%v err=%v", ok, unpinErr)
+			}
+			if cur, ok := store.Get(s.ID); !ok || cur.GetPinnedBackend() != "backup" {
+				t.Fatal("rejected write removed pin")
+			}
+			store.reject = false
+			if !m.Unpin(s.ID) {
+				t.Fatal("unpin retry failed")
+			}
+		})
+	}
+}
+
+func TestLateCreateHonorsWinningSessionAndKill(t *testing.T) {
+	for name, store := range map[string]Store{"memory": NewMemoryStore(), "copy": NewCopyStore()} {
+		t.Run(name, func(t *testing.T) {
+			m := NewManager(store, time.Minute)
+			first := m.GetOrCreate("same", "winner", "")
+			// The later request saw a missing key before the first committed.
+			joined, err := m.createSession("same", "loser", "")
+			if err != nil || joined == nil || !joined.StartTime.Equal(first.StartTime) || joined.Backend != "winner" {
+				t.Fatalf("winning lifetime replaced: session=%v err=%v", joined, err)
+			}
+			if !m.Kill("same") {
+				t.Fatal("kill failed")
+			}
+			if late, lateErr := m.createSession("same", "loser", ""); late != nil || lateErr != nil {
+				t.Fatalf("late create after block: session=%v err=%v", late, lateErr)
+			}
+		})
+	}
+}

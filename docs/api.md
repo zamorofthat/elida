@@ -257,9 +257,21 @@ survive an ELIDA restart, and resuming restores normal expiry. See
 
 HTTP 200 confirms that ELIDA applied the block. With Redis, ELIDA also
 requires a confirmed write and a `PUBLISH` result of at least one subscriber.
-That subscriber can be the issuing replica. A disconnected replica can miss
-the notification and keep an existing stream open. Subsequent requests check
-the stored block. The same rules apply to `DELETE /control/sessions/{id}`.
+That subscriber can be the issuing replica. HTTP 200 does not confirm that
+every replica received the kill. The same rules apply to terminate and
+`DELETE /control/sessions/{id}`.
+
+A disconnected replica can keep serving an existing stream until it
+resubscribes. After resubscribing, it checks the stored state of local
+sessions and cancels requests whose original session is no longer active
+or cannot be verified. A kill followed by a resume during the outage still
+cancels the original requests. New requests use the resumed session.
+
+A kill interrupts pending HTTP requests, including a stalled provider read.
+If ELIDA already sent stream headers, the stream ends with its original
+status. If publication failed and a peer stayed connected, an existing
+stream can continue until that peer checks the session again. Subsequent
+requests check the stored block.
 
 | HTTP status | Response | Operator action |
 |---|---|---|
