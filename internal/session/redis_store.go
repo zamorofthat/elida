@@ -85,10 +85,20 @@ func NewRedisStore(cfg RedisConfig, sessionTTL time.Duration) (*RedisStore, erro
 		killTopic: "elida:kill",
 	}
 
-	store.pubsub = client.Subscribe(ctx, store.killTopic)
+	repairCtx, stopRepair := context.WithTimeout(context.Background(), time.Minute)
+	err := store.repairKillTTLs(repairCtx)
+	stopRepair()
+	if err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("repair Redis kill retention: %w", err)
+	}
+
+	subCtx, stopSubscribe := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopSubscribe()
+	store.pubsub = client.Subscribe(subCtx, store.killTopic)
 	// Subscribe returns before Redis confirms the subscription. Close the
 	// startup window in which the first kill can reach no listeners.
-	if _, err := store.pubsub.ReceiveTimeout(ctx, 5*time.Second); err != nil {
+	if _, err := store.pubsub.ReceiveTimeout(subCtx, 5*time.Second); err != nil {
 		_ = store.Close()
 		return nil, fmt.Errorf("subscribe to Redis kill notifications: %w", err)
 	}
@@ -151,19 +161,26 @@ func (s *RedisStore) ttlFor(sd *sessionData, now time.Time) time.Duration {
 	if sd.State != Killed {
 		return s.ttl
 	}
-	if sd.EndTime == nil {
-		return 0
-	}
-	kb := KillBlockConfig{Mode: sd.KillBlockMode, Duration: sd.KillBlockDuration}
-	until := kb.deadline(*sd.EndTime)
+	until := sd.killDeadline()
 	if until == nil {
 		// Redis SET with zero expiration persists the key. For legacy kills
 		// without an explicit mode, leave expiry to manager cleanup.
 		return 0
 	}
+	return max(s.ttl, remainingBlockTTL(*until, now))
+}
+
+func (sd *sessionData) killDeadline() *time.Time {
+	if sd.EndTime == nil {
+		return nil
+	}
+	kb := KillBlockConfig{Mode: sd.KillBlockMode, Duration: sd.KillBlockDuration}
+	return kb.deadline(*sd.EndTime)
+}
+
+func remainingBlockTTL(until, now time.Time) time.Duration {
 	// Redis truncates sub-millisecond expiry. Never round a block down.
-	remaining := until.Add(time.Millisecond - time.Nanosecond).Sub(now)
-	return max(s.ttl, remaining.Truncate(time.Millisecond))
+	return until.Add(time.Millisecond - time.Nanosecond).Sub(now).Truncate(time.Millisecond)
 }
 
 // WATCH guards the whole read/merge/write, including across ELIDA replicas.

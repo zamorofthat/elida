@@ -248,9 +248,27 @@ can admit requests for an active session.
 See [kill acknowledgements](api.md#kill-acknowledgements) before retrying a
 failed control operation.
 
-Upgrade replicas together. Existing keys keep their old expiry until
-rewritten. Review outstanding long and permanent blocks during upgrade.
-ELIDA cannot recover a session that Redis already evicted or expired.
+#### Upgrading Redis sessions
+
+Stop writes on all replicas, back up Redis separately and record outstanding
+blocks before upgrading. Use a dedicated, non-overlapping session key prefix.
+Bring up the new replicas together. An older writer can reintroduce the old
+expiry. Check outstanding blocks before reopening traffic, including after
+a restore. ELIDA cannot recover records already expired or evicted by Redis.
+
+At startup each replica scans the database for that literal prefix, including
+sessions missing from the old index. It reads at most 64 documents per batch.
+Permanent kills lose their expiry. Timed kills retain at least the time left
+on the original block. A kill missing its mode or end time has no Redis
+expiry and remains subject to manager cleanup. The repair preserves session
+contents and never shortens an existing lifetime. It also adds repaired IDs
+to the index. No session traffic is required to trigger the repair.
+
+Allow `SCAN`, `PTTL`, `PERSIST` and `PEXPIRE` in addition to the normal
+transaction, session and pub/sub commands. Budget for a scan on every startup.
+An unreadable record, failed repair or exhausted one-minute scan budget stops
+startup. Check permissions and session data, then retry. Completed batches
+are safe to repeat.
 
 ## Secrets in Config: `${ENV}` Expansion and Auto Provider Keys
 
