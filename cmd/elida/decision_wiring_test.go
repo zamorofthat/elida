@@ -454,7 +454,9 @@ func TestDecisionWiring_EndToEnd(t *testing.T) {
 	cfg.Backend = backend.URL
 	cfg.Storage.Enabled = true
 	cfg.Storage.Path = filepath.Join(t.TempDir(), "elida.db")
-	cfg.Decision.InlineTimeout = 20 * time.Millisecond
+	// The first request deliberately times out. The second must have time
+	// to run preprocessing and inference under race and coverage instrumentation.
+	cfg.Decision.InlineTimeout = 500 * time.Millisecond
 	cfg.Decision.MaxAsyncWindows = 8
 	a := newDecisionApp(t, cfg, g)
 	pinInline(a) // the fixture needs one window tried inline

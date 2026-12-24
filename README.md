@@ -12,31 +12,28 @@ Think Session Border Controller (SBC) from telecom — but instead of managing V
 
 ---
 
-- **Kill runaway agents mid-session** — one API call terminates a session instantly
+- **Stop runaway agents mid-session** — kill a session or terminate it to prevent resume. See [resume and storage limits](docs/api.md#kill-block-modes).
 - **OWASP LLM Top 10 rules** — prompt injection, PII leaks and tool abuse checked in-line; the standard preset flags most request-side matches and blocks credential leaks and dangerous tool calls
-- **Session-aware failover (opt-in)** — carry a session over to another backend when its own fails, across providers too: Claude Code can keep working on an OpenAI-compatible or local model, with its requests and replies translated
+- **Session-aware failover (opt-in)** — retry eligible requests on another backend and pin the session after success. [Cross-format translation](docs/configuration.md#failing-over-to-another-api) requires a separate opt-in and an allowlist.
 - **AI Session Detail Records** — reconstruct full human/agent session timelines, not just isolated tool calls
 - **Real-time dashboard** — watch every request, token burn, and policy violation as it happens
 
 ## 30-Second Quickstart
 
-```bash
-docker run -p 8080:8080 -p 127.0.0.1:9090:9090 \
-  -e ELIDA_BACKEND=https://api.groq.com/openai/v1 \
-  zamorofthat/elida:latest
-```
-
-Point your client at it:
+The packaged configuration routes Claude models to Anthropic. Start the
+container with a private control key and both ports on host loopback.
 
 ```bash
-# Claude Code
-ANTHROPIC_BASE_URL=http://localhost:8080 claude
-
-# Any OpenAI-compatible tool
-OPENAI_BASE_URL=http://localhost:8080 your-tool
+export ELIDA_CONTROL_API_KEY="$(openssl rand -hex 32)"
+docker run -d -p 127.0.0.1:8080:8080 -p 127.0.0.1:9090:9090 \
+  -e ELIDA_CONTROL_API_KEY zamorofthat/elida:latest
+curl -fsS http://127.0.0.1:9090/control/health
 ```
 
-Open the dashboard at [http://localhost:9090](http://localhost:9090). The example publishes the dashboard on host localhost only; add `ELIDA_CONTROL_API_KEY` before exposing it beyond your machine.
+Once the health check succeeds, run `ANTHROPIC_BASE_URL=http://127.0.0.1:8080 claude`
+with your usual provider credentials. Use the control key for the
+[dashboard](http://127.0.0.1:9090). For OpenAI or another provider, configure
+the [backend map](docs/docker.md#multi-backend-configuration).
 
 Prefer not to use Docker? See [Install ELIDA on your computer](docs/install.md) for the `elida` command and its background service. For [automatic local client setup](docs/install.md#connect-claude-code-or-codex), run `elida setup` once, then `elida run claude` or `elida run codex`.
 
@@ -175,6 +172,8 @@ curl http://localhost:9090/control/events
 See the [API Reference](docs/api.md) for all endpoints.
 
 ## Documentation
+
+See the [proposed 1.x compatibility contract](docs/stability.md) for the public interfaces, experimental features and upgrade policy.
 
 | Guide | Description |
 |-------|-------------|

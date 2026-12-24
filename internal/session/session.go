@@ -62,9 +62,8 @@ type Session struct {
 	// Terminated sessions cannot be resumed (for malicious agents)
 	Terminated bool `json:"terminated,omitempty"`
 
-	// KillBlockMode and KillBlockDuration are the block the kill that ended
-	// this session asked for, replacing the configured kill_block for this
-	// session. Empty means the configured block applies. Resume clears them.
+	// The effective block at kill time, including any per-kill override.
+	// Resume clears it. Older records may use the manager's default.
 	KillBlockMode     KillBlockMode `json:"kill_block_mode,omitempty"`
 	KillBlockDuration time.Duration `json:"kill_block_duration,omitempty"`
 
@@ -98,6 +97,7 @@ type Session struct {
 
 	// For kill signaling
 	killChan chan struct{}
+	stopKill func() // idempotent closer when Redis shares the signal across copies
 
 	// Token tracking (for LLM API usage)
 	TokensIn  int64 `json:"tokens_in"`
@@ -754,6 +754,19 @@ func (s *Session) killWith(kb *KillBlockConfig) {
 		if kb != nil {
 			s.KillBlockMode, s.KillBlockDuration = kb.Mode, kb.Duration
 		}
+		s.signalKill()
+	}
+}
+
+// signalKill runs with the session locked.
+func (s *Session) signalKill() {
+	if s.stopKill != nil {
+		s.stopKill()
+		return
+	}
+	select {
+	case <-s.killChan:
+	default:
 		close(s.killChan)
 	}
 }
@@ -761,20 +774,22 @@ func (s *Session) killWith(kb *KillBlockConfig) {
 // Terminate permanently kills the session (cannot be resumed)
 // Use this for malicious or runaway agents
 func (s *Session) Terminate() {
+	s.terminateWith(KillBlockConfig{})
+}
+
+func (s *Session) terminateWith(fallback KillBlockConfig) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.State == Active || s.State == Killed {
 		s.State = Killed
 		s.Terminated = true
+		// Upgrading a prior kill must keep its original block.
+		if s.KillBlockMode == "" {
+			s.KillBlockMode, s.KillBlockDuration = fallback.Mode, fallback.Duration
+		}
 		now := time.Now()
 		s.EndTime = &now
-		// Only close if not already closed
-		select {
-		case <-s.killChan:
-			// Already closed
-		default:
-			close(s.killChan)
-		}
+		s.signalKill()
 	}
 }
 
@@ -806,6 +821,7 @@ func (s *Session) Resume() bool {
 		s.LastActivity = time.Now()
 		// Create new kill channel for future kill operations
 		s.killChan = make(chan struct{})
+		s.stopKill = nil
 		return true
 	}
 	return false
@@ -834,6 +850,8 @@ func (s *Session) lifecycleState() lifecycle {
 
 // KillChan returns the channel that's closed when the session is killed
 func (s *Session) KillChan() <-chan struct{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.killChan
 }
 

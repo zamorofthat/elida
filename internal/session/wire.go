@@ -42,7 +42,11 @@ type sessionData struct {
 	BackendsUsed map[string]int `json:"backends_used,omitempty"`
 	Terminated   bool           `json:"terminated,omitempty"`
 
-	// The block the kill asked for; empty: the configured one.
+	// Redis increments this on a committed resume. A stale read must
+	// never reopen a closed channel for the same active period.
+	ResumeCount uint64 `json:"resume_count,omitempty"`
+
+	// Effective block at kill time. Older records may omit the default.
 	KillBlockMode     KillBlockMode `json:"kill_block_mode,omitempty"`
 	KillBlockDuration time.Duration `json:"kill_block_duration,omitempty"`
 

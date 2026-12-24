@@ -1,0 +1,21 @@
+{
+  "version": "1",
+  "profile": "default",
+  "bundles": [
+    "shared-kernel",
+    "pm2-runtime",
+    "runtime-default"
+  ],
+  "plugins": [
+    {
+      "id": "kerno",
+      "source": "bundled",
+      "spec": "kerno",
+      "stageIds": [
+        "backend-validation"
+      ],
+      "installedAt": "2026-12-09T14:26:07.250Z",
+      "existingTool": true
+    }
+  ]
+}

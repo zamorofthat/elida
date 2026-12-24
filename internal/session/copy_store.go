@@ -14,9 +14,8 @@ import (
 //
 // One deliberate exception to the parity: the kill channel. CopyStore mints a
 // fresh channel on every Get (closed if the stored state is Killed), and does
-// not reproduce RedisStore's killChans reuse, where one channel per session ID
-// survives across Gets. Tests that depend on a Kill waking a goroutine blocked
-// on an earlier Get's KillChan need RedisStore itself.
+// not share RedisStore's kill signals across Gets. Tests for in-flight
+// cancellation across copies need RedisStore itself.
 type CopyStore struct {
 	mu    sync.RWMutex
 	blobs map[string][]byte

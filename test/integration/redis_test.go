@@ -12,7 +12,7 @@ import (
 	"elida/internal/session"
 )
 
-// skipIfNoRedis skips the test if Redis is not available
+// Local Redis is optional. An explicit test address requires a working service.
 func skipIfNoRedis(t *testing.T) {
 	addr := getRedisAddr()
 
@@ -20,10 +20,13 @@ func skipIfNoRedis(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
+	defer client.Close()
 	if err := client.Ping(ctx).Err(); err != nil {
+		if os.Getenv("REDIS_ADDR") != "" {
+			t.Fatalf("configured Redis service unavailable: %v", err)
+		}
 		t.Skip("Redis not available, skipping test")
 	}
-	client.Close()
 }
 
 func getRedisAddr() string {

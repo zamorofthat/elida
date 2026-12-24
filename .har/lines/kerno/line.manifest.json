@@ -1,0 +1,14 @@
+{
+  "kind": "line",
+  "id": "kerno",
+  "title": "Kerno backend validation",
+  "program": "line.json",
+  "files": [],
+  "stages": [],
+  "nextSteps": [
+    "Edit .har/lines/kerno/line.json — name the stations and bind tracker work",
+    "har line describe kerno",
+    "har line gate validate --line kerno"
+  ],
+  "docsPath": ".har/lines/kerno/README.md"
+}

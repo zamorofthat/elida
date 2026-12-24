@@ -458,7 +458,7 @@ func (m *Manager) AcquireByClient(clientAddr, backendName, backendURL string) (*
 		defer lock.Unlock()
 	}
 
-	// Atomic check-and-delete to prevent race between isKillBlockActive and Delete
+	// Serialize the local block check and removal.
 	var replaced *Session
 	m.sessionMu.Lock()
 	if sess, ok := m.store.Get(sessionID); ok {
@@ -470,7 +470,7 @@ func (m *Manager) AcquireByClient(clientAddr, backendName, backendURL string) (*
 		// Session exists but is not active - check state
 		if sess.GetState() == Killed {
 			// Check if kill block has expired based on mode
-			if m.isKillBlockActive(sess) {
+			if m.killBlockRetains(sess) {
 				m.sessionMu.Unlock()
 				slog.Warn("rejected request for killed client session",
 					"session_id", sessionID,
@@ -523,10 +523,10 @@ func (m *Manager) AcquireByClient(clientAddr, backendName, backendURL string) (*
 	return sess, false
 }
 
-// killBlockOf returns the block that applies to a killed session: the one its
-// kill asked for, else the configured one.
-func (m *Manager) killBlockOf(sess *Session) KillBlockConfig {
-	if l := sess.lifecycleState(); l.KillBlockMode != "" {
+// Older records may omit the configured block. New kills snapshot it so a
+// different replica or a changed default cannot shorten the original block.
+func (m *Manager) killBlockOf(l lifecycle) KillBlockConfig {
+	if l.KillBlockMode != "" {
 		return KillBlockConfig{Mode: l.KillBlockMode, Duration: l.KillBlockDuration}
 	}
 	return m.killBlockConfig
@@ -540,17 +540,25 @@ func (m *Manager) KillBlockStatus(sess *Session) (mode KillBlockMode, until *tim
 	if l.State != Killed || l.EndTime == nil {
 		return "", nil
 	}
-	kb := m.killBlockOf(sess)
+	kb := m.killBlockOf(l)
+	return kb.Mode, kb.deadline(*l.EndTime)
+}
+
+// deadline is shared by the API, cleanup and Redis expiry. A nil deadline
+// means the block cannot be expired on a timer.
+func (kb KillBlockConfig) deadline(end time.Time) *time.Time {
+	var until time.Time
 	switch kb.Mode {
 	case KillBlockDuration:
-		t := l.EndTime.Add(kb.Duration)
-		return kb.Mode, &t
+		until = end.Add(kb.Duration)
 	case KillBlockUntilHourChange:
-		t := l.EndTime.In(time.Local).Truncate(time.Hour).Add(time.Hour)
-		return kb.Mode, &t
+		// Use the kill timestamp's offset, even on a replica in a
+		// different zone. Truncating to a UTC hour can expire it early.
+		until = end.Truncate(time.Minute).Add(time.Duration(60-end.Minute()) * time.Minute)
 	default:
-		return kb.Mode, nil
+		return nil
 	}
+	return &until
 }
 
 // ParseKillBlock reads the block a kill asks for: "permanent",
@@ -571,35 +579,6 @@ func ParseKillBlock(s string) (cfg KillBlockConfig, set bool, err error) {
 		return KillBlockConfig{}, false, fmt.Errorf("block %q: want permanent, until_hour_change or a positive duration such as 30m", s)
 	}
 	return KillBlockConfig{Mode: KillBlockDuration, Duration: d}, true, nil
-}
-
-// isKillBlockActive checks if a killed session should still be blocked
-func (m *Manager) isKillBlockActive(sess *Session) bool {
-	if sess.GetState() != Killed || sess.EndTime == nil {
-		return false
-	}
-	kb := m.killBlockOf(sess)
-
-	switch kb.Mode {
-	case KillBlockPermanent:
-		// Permanent block - always active until server restart
-		return true
-
-	case KillBlockDuration:
-		// Block for a specific duration after kill
-		elapsed := time.Since(*sess.EndTime)
-		return elapsed < kb.Duration
-
-	case KillBlockUntilHourChange:
-		// Block until the hour changes (session ID would regenerate)
-		// Since session ID includes the hour, if we got here with the same ID,
-		// we're still in the same hour - so block is active
-		return true
-
-	default:
-		// Unknown mode - default to blocking
-		return true
-	}
 }
 
 // generateClientSessionID creates a session ID based on client IP, backend, and timestamp
@@ -674,6 +653,9 @@ func (m *Manager) KillWithBlock(id string, kb *KillBlockConfig) bool {
 		return false
 	}
 
+	if kb == nil || kb.Mode == "" {
+		kb = &m.killBlockConfig
+	}
 	sess.killWith(kb)
 
 	// Persist the killed state (important for Redis store)
@@ -774,7 +756,7 @@ func (m *Manager) Terminate(id string) bool {
 	// note beforehand whether the kill already reported it.
 	reported := m.endReported(sess)
 
-	sess.Terminate()
+	sess.terminateWith(m.killBlockConfig)
 
 	// Persist the terminated state
 	m.store.Put(sess)
@@ -924,7 +906,7 @@ func (m *Manager) checkKilledSessionsForTermination() {
 	for _, sess := range sessions {
 		if sess.EndTime != nil && time.Since(*sess.EndTime) > m.killResumeTimeout {
 			reported := m.endReported(sess)
-			sess.Terminate()
+			sess.terminateWith(m.killBlockConfig)
 			m.store.Put(sess)
 			if reported {
 				m.keepEndReported(sess) // the end time moved
@@ -945,24 +927,12 @@ func (m *Manager) checkKilledSessionsForTermination() {
 // it stays, not the retention period that applies to every other ended
 // session.
 func (m *Manager) killBlockRetains(sess *Session) bool {
-	if sess.GetState() != Killed || sess.EndTime == nil {
+	l := sess.lifecycleState()
+	if l.State != Killed || l.EndTime == nil {
 		return false
 	}
-	end := *sess.EndTime
-	kb := m.killBlockOf(sess)
-	switch kb.Mode {
-	case KillBlockPermanent:
-		return true // until the process restarts, as documented
-	case KillBlockDuration:
-		return time.Since(end) < kb.Duration
-	case KillBlockUntilHourChange:
-		// Client session IDs carry the hour, so once the hour of the kill is
-		// over the same client gets a new ID and the block has nothing left
-		// to block.
-		return time.Now().Before(end.In(time.Local).Truncate(time.Hour).Add(time.Hour))
-	default:
-		return true // an unknown mode blocks, as isKillBlockActive does
-	}
+	until := m.killBlockOf(l).deadline(*l.EndTime)
+	return until == nil || time.Now().Before(*until)
 }
 
 // cleanup removes old completed/terminated sessions
