@@ -1,0 +1,49 @@
+{
+  "version": "1",
+  "outputDir": ".har",
+  "createdAt": "2026-12-09T14:26:07.234Z",
+  "updatedAt": "2026-12-24T02:38:50.868Z",
+  "adaptationSummary": "ELIDA uses API_PORT for control and FE_PORT for the proxy. Verify checks health and readiness, dashboard and policy, CLI and Go race tests, KV build tags, Vitest, lint and isolated Redis integration. Kerno runs when configured or through its own line.",
+  "profile": "default",
+  "runtimeVersion": "1.0.0",
+  "cliVersion": "2.7.0",
+  "fileChecksums": {
+    ".gitignore": "bd218481a79a9caf",
+    "README.md": "1af1015342fbaefb",
+    "STAGES.md": "9892e944031f2112",
+    "docker-compose.agent.yml": "c6e8c79f7aeef8ac",
+    "ecosystem.agent.template.cjs": "d7edf14d195f9626",
+    "env.template": "c26c61ec840ea156",
+    "gitignore.template": "bd218481a79a9caf",
+    "harness.env": "c0852fd66436bacb",
+    "justfile": "4031b427c60cd8c0",
+    "stages.json": "2a34b8ccb06f6518",
+    "stages/KERNO.md": "e4108090d05a9dc4",
+    "stages/README.sh": "23b2e858dd2dc27a",
+    "stages/agent-usable.sh": "bd1c7af9f01cf62c",
+    "stages/api-health.sh": "8af0c58e0c9feebd",
+    "stages/backend-validation.sh": "da8c80fc72586358",
+    "stages/integration-tests.sh": "2c1bd81bd18fb275",
+    "stages/readiness.sh": "8c8d7574d52d54b4",
+    "stages/unit-tests.sh": "cbc48683c7daa773"
+  },
+  "templateChecksums": {
+    ".gitignore": "bd218481a79a9caf",
+    "README.md": "0db7034160de64f3",
+    "STAGES.md": "9892e944031f2112",
+    "docker-compose.agent.yml": "673cb44119f28c9f",
+    "ecosystem.agent.template.cjs": "bdb3d0ade5c3f22d",
+    "env.template": "f2ff9aecd40e2c2d",
+    "harness.env": "a60722a7be4c36c8",
+    "justfile": "4031b427c60cd8c0",
+    "stages.json": "6e824935dc04c004",
+    "stages/README.sh": "23b2e858dd2dc27a",
+    "stages/api-health.sh": "935bdde7cf0f7cab",
+    "stages/readiness.sh": "8c8d7574d52d54b4"
+  },
+  "agentsAnswered": [
+    "claude",
+    "cursor",
+    "codex"
+  ]
+}

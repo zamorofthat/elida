@@ -11,6 +11,7 @@ bin/
 # Not a secret: the public model pins (upstream commit and artifact sha256s),
 # tracked on purpose as their single source of truth.
 !/scripts/models/pins.env
+!/.har/harness.env
 # Test binary, built with `go test -c`
 *.test
 
@@ -63,6 +64,7 @@ ssl/
 .env
 .env.*
 !.env.example
+ecosystem.agent.*.config.cjs
 secrets/
 credentials/
 

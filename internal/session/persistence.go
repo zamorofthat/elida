@@ -161,7 +161,13 @@ func (m *Manager) createSession(id, backend, addr string) *Session {
 			return nil
 		}
 		if created {
-			candidate.saved = accountingBaseline(data)
+			// The first request must listen to the same Redis kill signal
+			// as subsequent requests, even before the first store.Get.
+			if rs, ok := store.(*RedisStore); ok {
+				candidate = rs.sessionFromData(data)
+			} else {
+				candidate.saved = accountingBaseline(data)
+			}
 			m.live.Load().publish(id, LiveEvent{Type: "session_started"})
 			return candidate
 		}

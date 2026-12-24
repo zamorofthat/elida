@@ -1,6 +1,7 @@
 package session
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,25 @@ type RedisConfig struct {
 	KeyPrefix string `yaml:"key_prefix"`
 }
 
+// Local requests and Redis notifications can observe the same kill.
+// All copies of a session share a single idempotent close operation.
+type redisKillSignal struct {
+	done    chan struct{}
+	stop    func()
+	start   time.Time
+	resumes uint64
+}
+
+func newRedisKillSignal(start time.Time, resumes uint64) *redisKillSignal {
+	ch := make(chan struct{})
+	return &redisKillSignal{
+		done:    ch,
+		stop:    sync.OnceFunc(func() { close(ch) }),
+		start:   start,
+		resumes: resumes,
+	}
+}
+
 // RedisStore implements Store interface using Redis
 type RedisStore struct {
 	client    *redis.Client
@@ -27,7 +47,7 @@ type RedisStore struct {
 
 	// Local cache of kill channels (can't store channels in Redis)
 	mu        sync.RWMutex
-	killChans map[string]chan struct{}
+	killChans map[string]*redisKillSignal
 
 	// Pub/sub for kill signals across instances
 	pubsub    *redis.PubSub
@@ -59,7 +79,7 @@ func NewRedisStore(cfg RedisConfig, sessionTTL time.Duration) (*RedisStore, erro
 		client:    client,
 		keyPrefix: keyPrefix,
 		ttl:       sessionTTL + 5*time.Minute, // Keep slightly longer than session timeout
-		killChans: make(map[string]chan struct{}),
+		killChans: make(map[string]*redisKillSignal),
 		killTopic: "elida:kill",
 	}
 
@@ -117,6 +137,27 @@ func (s *RedisStore) Put(session *Session) {
 	saveCopy(s, session, false)
 }
 
+// A killed session is the block itself. Choose expiry from the merged
+// record, including on a late request save from another replica.
+func (s *RedisStore) ttlFor(sd *sessionData, now time.Time) time.Duration {
+	if sd.State != Killed {
+		return s.ttl
+	}
+	if sd.EndTime == nil {
+		return 0
+	}
+	kb := KillBlockConfig{Mode: sd.KillBlockMode, Duration: sd.KillBlockDuration}
+	until := kb.deadline(*sd.EndTime)
+	if until == nil {
+		// Redis SET with zero expiration persists the key. For legacy kills
+		// without an explicit mode, leave expiry to manager cleanup.
+		return 0
+	}
+	// Redis truncates sub-millisecond expiry. Never round a block down.
+	remaining := until.Add(time.Millisecond - time.Nanosecond).Sub(now)
+	return max(s.ttl, remaining.Truncate(time.Millisecond))
+}
+
 // WATCH guards the whole read/merge/write, including across ELIDA replicas.
 func (s *RedisStore) update(id string, fn func(*sessionData) *sessionData) error {
 	ctx := context.Background()
@@ -136,12 +177,18 @@ func (s *RedisStore) update(id string, fn func(*sessionData) *sessionData) error
 			if next == nil {
 				return nil
 			}
+			if cur != nil && cur.StartTime.Equal(next.StartTime) {
+				next.ResumeCount = cur.ResumeCount
+				if cur.State == Killed && next.State == Active {
+					next.ResumeCount++
+				}
+			}
 			data, err := json.Marshal(next)
 			if err != nil {
 				return err
 			}
 			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-				pipe.Set(ctx, key, data, s.ttl)
+				pipe.Set(ctx, key, data, s.ttlFor(next, time.Now()))
 				pipe.SAdd(ctx, s.indexKey(), id)
 				return nil
 			})
@@ -154,11 +201,6 @@ func (s *RedisStore) update(id string, fn func(*sessionData) *sessionData) error
 		if err != nil {
 			return err
 		}
-		s.mu.Lock()
-		if _, ok := s.killChans[id]; !ok {
-			s.killChans[id] = make(chan struct{})
-		}
-		s.mu.Unlock()
 		return nil
 	}
 	return redis.TxFailedErr
@@ -180,13 +222,8 @@ func (s *RedisStore) Delete(id string) {
 
 	// Clean up local kill channel
 	s.mu.Lock()
-	if ch, ok := s.killChans[id]; ok {
-		select {
-		case <-ch:
-			// Already closed
-		default:
-			close(ch)
-		}
+	if signal := s.killChans[id]; signal != nil {
+		signal.stop()
 		delete(s.killChans, id)
 	}
 	s.mu.Unlock()
@@ -240,33 +277,36 @@ func (s *RedisStore) listenForKillSignals() {
 		sessionID := msg.Payload
 		slog.Debug("Received kill signal", "session_id", sessionID)
 
-		s.mu.Lock()
-		if ch, ok := s.killChans[sessionID]; ok {
-			select {
-			case <-ch:
-				// Already closed
-			default:
-				close(ch)
+		s.mu.RLock()
+		signal := s.killChans[sessionID]
+		s.mu.RUnlock()
+		if signal == nil {
+			continue
+		}
+		if signal.resumes > 0 {
+			// Pub/sub carries only an ID. An earlier kill can arrive after
+			// resume. Check current state before stopping the new requests.
+			raw, err := s.client.Get(context.Background(), s.sessionKey(sessionID)).Bytes()
+			var current struct {
+				State       State  `json:"state"`
+				ResumeCount uint64 `json:"resume_count"`
+			}
+			if err == nil && json.Unmarshal(raw, &current) == nil && current.State == Active && current.ResumeCount == signal.resumes {
+				continue
 			}
 		}
-		s.mu.Unlock()
+		signal.stop()
 	}
 }
 
-// GetKillChan returns the kill channel for a session
+// GetKillChan returns the kill channel for a session.
 func (s *RedisStore) GetKillChan(id string) <-chan struct{} {
-	s.mu.RLock()
-	ch, ok := s.killChans[id]
-	s.mu.RUnlock()
-
-	if !ok {
-		s.mu.Lock()
-		ch = make(chan struct{})
-		s.killChans[id] = ch
-		s.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.killChans[id] == nil {
+		s.killChans[id] = newRedisKillSignal(time.Time{}, 0)
 	}
-
-	return ch
+	return s.killChans[id].done
 }
 
 // Close closes the Redis connection
@@ -280,21 +320,42 @@ func (s *RedisStore) Close() error {
 // sessionFromData converts Redis data to a Session wired to the store's
 // local kill channel for the session.
 func (s *RedisStore) sessionFromData(sd *sessionData) *Session {
-	// Get or create kill channel
 	s.mu.Lock()
-	ch, ok := s.killChans[sd.ID]
-	if !ok {
-		ch = make(chan struct{})
-		s.killChans[sd.ID] = ch
-
-		// If session is already killed, close the channel
-		if sd.State == Killed {
-			close(ch)
+	signal := s.killChans[sd.ID]
+	if signal != nil {
+		// GetKillChan may have registered a listener before the first read.
+		if signal.start.IsZero() {
+			signal.start = sd.StartTime
 		}
+		order := sd.StartTime.Compare(signal.start)
+		if order == 0 {
+			order = cmp.Compare(sd.ResumeCount, signal.resumes)
+		}
+		switch order {
+		case -1:
+			// An out-of-order GET from an older lifetime cannot join or
+			// cancel the current requests.
+			s.mu.Unlock()
+			ch := make(chan struct{})
+			close(ch)
+			return newSessionFromData(sd, ch)
+		case 1:
+			signal.stop()
+			signal = nil
+		}
+	}
+	if signal == nil {
+		signal = newRedisKillSignal(sd.StartTime, sd.ResumeCount)
+		s.killChans[sd.ID] = signal
+	}
+	if sd.State == Killed {
+		signal.stop()
 	}
 	s.mu.Unlock()
 
-	return newSessionFromData(sd, ch)
+	session := newSessionFromData(sd, signal.done)
+	session.stopKill = signal.stop
+	return session
 }
 
 // UpdateSession updates a session in Redis (call after modifying session)

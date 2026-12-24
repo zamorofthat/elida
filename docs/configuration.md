@@ -1,6 +1,7 @@
 # Configuration
 
-ELIDA is configured via `configs/elida.yaml` or environment variables.
+ELIDA is configured via `configs/elida.yaml` or environment variables. See the
+[proposed 1.x contract](stability.md) for stable settings and experimental exclusions.
 
 ## Full YAML Reference
 
@@ -57,8 +58,12 @@ session:
   generate_if_missing: true
   store: "memory"  # "memory" or "redis"
 
-  # Derive session identity from the request body when no X-Session-ID
-  # header is sent (see "Body-Derived Session Identity" below)
+  redis:  # used with store: redis
+    addr: "localhost:6379"
+    password: ""
+    db: 0
+
+  # Derive session identity from the body when neither header supplies it.
   derive_from:
     openai_user: true   # use the OpenAI `user` field (default true)
     body_path: ""        # optional dot-path, e.g. "metadata.conversation_id"
@@ -68,13 +73,13 @@ session:
   kill_block:
     # "duration"          — Block for a specific time after kill
     # "until_hour_change" — Block until the clock hour changes
-    # "permanent"         — Block until server restart
+    # "permanent"         — Until restart in memory, no key expiry in Redis
     mode: "duration"
     duration: 30m
 
 # Control API and dashboard
 control:
-  listen: ":9090"
+  listen: "127.0.0.1:9090"
   enabled: true
   auth:
     enabled: true
@@ -128,12 +133,6 @@ tls:
   cert_file: ""
   key_file: ""
 
-# Redis (when session store is "redis")
-redis:
-  addr: "localhost:6379"
-  password: ""
-  db: 0
-
 # OpenTelemetry
 telemetry:
   enabled: false
@@ -159,15 +158,18 @@ Priority: CLI flag > environment variable > config file.
 
 ## Environment Variables
 
-All configuration can be overridden with environment variables:
+These variables override supported settings. Defaults below refer to the
+binary before loading the packaged YAML. Enable-only switches such as
+`ELIDA_POLICY_ENABLED` act on `true`. Use YAML to disable them.
+Set `session.timeout` and `session.redis.db` in YAML. The binary does
+not read `ELIDA_SESSION_TIMEOUT` or `ELIDA_REDIS_DB`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `ELIDA_LISTEN` | `:8080` | Proxy listen address |
-| `ELIDA_BACKEND` | `http://localhost:11434` | Backend URL |
-| `ELIDA_CONTROL_LISTEN` | `:9090` | Control API address |
+| `ELIDA_BACKEND` | `http://localhost:11434` | Single-backend URL. A nonempty `backends` map takes precedence. |
+| `ELIDA_CONTROL_LISTEN` | `127.0.0.1:9090` | Control API address |
 | `ELIDA_SESSION_STORE` | `memory` | Session store: `memory` or `redis` |
-| `ELIDA_SESSION_TIMEOUT` | `5m` | Session timeout duration |
 | `ELIDA_POLICY_ENABLED` | `false` | Enable policy engine |
 | `ELIDA_POLICY_MODE` | `enforce` | Policy mode: `enforce` or `audit` |
 | `ELIDA_POLICY_PRESET` | — | Policy preset: `minimal`, `standard`, `strict` |
@@ -180,13 +182,12 @@ All configuration can be overridden with environment variables:
 | `ELIDA_TELEMETRY_ENABLED` | `false` | Enable OpenTelemetry |
 | `ELIDA_REDIS_ADDR` | `localhost:6379` | Redis address |
 | `ELIDA_REDIS_PASSWORD` | — | Redis password |
-| `ELIDA_REDIS_DB` | `0` | Redis database number |
 | `ELIDA_CONTROL_API_KEY` | — | API key for control API auth (auto-enables auth) |
 | `ELIDA_PROXY_API_KEY` | — | API key for proxy auth (auto-enables auth) |
 
 ### Redis session state
 
-With `session.store: redis` (`redis.*` above) a session is stored as one JSON
+With `session.store: redis` (`session.redis.*` above) a session is stored as one JSON
 value per session. It carries the durable, content-free state: lifecycle
 (`state`, `end_time`, `terminated`, `start_time`, `last_activity`), the
 backend and client address, the session metadata map, request, byte and token
@@ -217,38 +218,29 @@ each asynchronous semantic delivery that recorded a shadow entry (never for
 deliveries that recorded nothing, so at most one write per recorded shadow
 decision), and every 5 minutes for requests still in flight.
 
-Write cost: one SET per proxied request end, plus one per tracked in-flight
-session every 5 minutes, plus one for a pre-terminate write, plus the
-async-delivery writes above. Each write-back is a read plus a write (GET, SET,
-SADD) rather than a single SET. The manager's 30-second tick re-reads each
-session that looks idle before writing the timeout, and it skips any session
-that has a request in flight in this process (the stored last-activity time
-only advances at write-back, so it can lag a live request). Outside the GET to
-SET window described below, a write-back keeps a kill or terminate that landed
-meanwhile, never recreates a session that was deleted or expired, and never
-changes the state of a request that is still running. A request that finishes
-after its session was killed still writes its accounting afterwards; the
-exported end-of-session record is finalised again at cleanup, not only at
-kill.
+Redis uses `WATCH` and a transaction to update each session. Concurrent
+request saves merge changes to request counts, bytes, tokens and cache
+accounting. They preserve the stored lifecycle, including a concurrent
+kill or termination. Other fields, including the two shadow lists, can
+still lose concurrent changes. Run all replicas on the same version.
 
-Concurrency: concurrent requests for the same session on different replicas
-are last-writer-wins at write-back, for the counters and for both shadow lists
-(their counters can undercount and one replica's shadow entries can be
-dropped). Within a write-back, the GET to SET window has no compare-and-set: a
-change another replica makes between the two is overwritten (a Lua or WATCH
-based CAS is a follow-up). A kill issued on another replica while a request is
-in flight loses at most that request's state since its last periodic write.
-Run all replicas on the same version: an older replica rewrites a session
-without the newer fields.
+Active session keys expire `session.timeout` plus five minutes after the
+last write. A kill stores its effective mode and duration, including any
+per-kill override. Each write uses the longer of the normal key lifetime
+and the time left until the block ends. A late accounting update preserves
+the original deadline. `until_hour_change` uses the offset recorded at kill
+time. Manager cleanup can remove an ended session once both its block and
+the normal retention period have passed.
 
-Known limitation (pre-existing, not changed here): the Redis store caches one
-kill channel per session ID (`RedisStore.killChans`) and never replaces it.
-Kill-then-resume is therefore not supported under Redis: a session that is
-killed and then resumed keeps a closed channel on later loads, and a freshly
-created session's channel is not the one cross-replica kill signals close.
-Kill and resume behavior across replicas is not at parity with the memory
-store; this release only guarantees that a terminated session stays
-terminated.
+A `permanent` kill has **no Redis expiry**. It can survive ELIDA restarts
+and consumes space until an eligible resume or administrative deletion.
+A resume restores normal expiry and starts a new kill signal for requests
+on each replica. Termination prevents resume. Redis persistence, eviction
+settings and availability still determine whether Redis retains the data.
+
+Upgrade replicas together. Existing keys keep their old expiry until
+rewritten. Review outstanding long and permanent blocks during upgrade.
+ELIDA cannot recover a session that Redis already evicted or expired.
 
 ## Secrets in Config: `${ENV}` Expansion and Auto Provider Keys
 
@@ -986,9 +978,9 @@ Guardrails:
   once after the settings store loads, through the same checks. `enforce`
   with a mismatched threshold set there fails startup, as it does in
   `elida.yaml`; any other refused value is logged at WARN and the
-  `elida.yaml` value stays in force. (The `policy` section of `settings.yaml`
-  is still applied only by a save, so the startup cap uses `elida.yaml`'s
-  `policy.mode`.) An `enforce` saved in `settings.yaml` while that
+  `elida.yaml` value stays in force. The startup cap uses the configured `policy.mode`
+  after environment overrides. Saved custom and disabled rules reload
+  independently of that mode. An `enforce` saved in `settings.yaml` while that
   `policy.mode` is `audit` is applied capped to `audit`, not refused; a later
   `policy.mode: enforce` save (or a reset) lifts the cap without
   `?confirm=enforce`. That `enforce` was confirmed when it was saved; a later
@@ -1061,11 +1053,14 @@ promoted member back with `tool_chain_shadow: true`.
 
 ## Session ID Behavior
 
-ELIDA resolves a session ID per request, in order of precedence:
+For HTTP requests ELIDA looks for a session ID in this order.
 
-1. **`X-Session-ID` header** — if present, used verbatim.
-2. **Body-derived identity** (`session.derive_from`) — see below.
-3. **Client-IP + backend fallback** — `client-<hash>-<backend>`; requests from the same client to the same backend are grouped into one session automatically when neither of the above applies.
+1. The configured `session.header`, which defaults to `X-Session-ID`.
+2. `X-Claude-Code-Session-Id` when the value contains 1–64 ASCII letters, digits, dots, underscores, colons or hyphens.
+3. The enabled `session.derive_from` body sources, in the order below.
+4. With `session.generate_if_missing` enabled, a per-client and backend default for a named proxy key or the client-IP and backend fallback otherwise.
+
+A named proxy key scopes the resolved ID to its client. Use the returned session ID for control operations. With no named key, clients that supply the same ID can share a session. The example uses the default header without a named key.
 
 ```bash
 # Use explicit session ID
@@ -1077,7 +1072,7 @@ curl -H "X-Session-ID: my-agent-task-123" http://localhost:8080/api/generate ...
 
 ### Body-Derived Session Identity (`session.derive_from`)
 
-When no `X-Session-ID` header is sent, ELIDA can derive a stable session ID from the JSON request body, so one conversation keeps one session even if routing sends its requests to different backends (failover, load balancing, retries). Derived IDs deliberately contain no backend component — failover never splits a conversation into separate sessions, and the kill-switch stays per-conversation instead of per-host.
+When neither header supplies an ID, ELIDA can derive a stable session ID from the JSON request body, so one conversation keeps one session even if routing sends its requests to different backends (failover, load balancing, retries). Derived IDs deliberately contain no backend component — failover never splits a conversation into separate sessions, and the kill-switch stays per-conversation instead of per-host.
 
 ```yaml
 session:
@@ -1091,19 +1086,22 @@ Precedence when deriving from the body:
 
 1. `session.derive_from.body_path`, then each entry of `session.derive_from.body_paths` in order. The first path that resolves to a non-empty string in the body is used; a path that is missing, empty or not a string is skipped. All of them take precedence over the `user` field.
 2. `session.derive_from.openai_user` — the standard OpenAI `user` field, on by default.
-3. Neither applies (or both are disabled) — falls through to the client-IP + backend fallback above.
+3. Neither applies (or both are disabled) — falls through to the configured fallback above.
 
 Use `body_paths` when one deployment sees the same conversation ID at different places in the body. Paths are dot-separated object keys; array indices are not supported. An entry that is empty, has surrounding spaces, or has an empty segment (`a..b`) fails config validation.
 
 Derived values are formatted as `user-<value>` when the value is short and contains only `[A-Za-z0-9._:-]`, or `user-<16 hex chars>` (a SHA-256-based hash) otherwise — so arbitrary or long `user`/body values never leak verbatim into the session ID.
 
-Set `openai_user: false` and leave `body_path` and `body_paths` empty to disable body-derived identity entirely and always use the client-IP + backend fallback when no `X-Session-ID` header is sent.
+Set `openai_user: false` and leave `body_path` and `body_paths` empty to disable body-derived identity. Header lookup and the configured fallback still apply.
 
 **Security note:** the OpenAI `user` field is client-controlled input — ELIDA trusts whatever value the caller puts in the request body. Session identity is not a cosmetic label: it's the key the kill-switch, risk ladder, and forensic capture all index by. In a single-tenant deployment — one trusted agent stack talking to its own ELIDA instance, ELIDA's common case — this is fine, and it's the whole point of the feature: the agent's own conversation ID keeps its session coherent across failover. In a multi-tenant, shared-key, or unauthenticated deployment, it's a liability: any client that knows or guesses another client's `user` value joins that client's session, and can then trigger a targeted session-kill, poison its risk score toward (or away from) enforcement, or pollute its forensic capture with noise. If clients are mutually untrusted, set `derive_from: {openai_user: false}` and either leave `body_path` empty or point it at a value the clients cannot guess or set for each other. The same holds for every configured body path: the value is whatever the client sent, and each path you add is another field a client can use to name a session.
 
 ## Settings Hierarchy (Layered Configuration)
 
-ELIDA uses a VS Code-style layered settings system. Settings are merged in order, with later layers overriding earlier ones:
+The settings API merges the following layers. At startup, saved custom
+and disabled policy rules apply again. Policy mode and risk ladder start
+from configuration including environment overrides. A settings save can
+change them while ELIDA is running.
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -1150,7 +1148,9 @@ policy:
       action: block
 ```
 
-**Result:** Policy enabled, enforce mode (UI wins), standard preset, plus custom rule.
+Immediately after the UI save, ELIDA enforces the standard preset and the
+custom rule. After a restart with the same environment, the saved rule
+still loads and the policy mode returns to `audit`.
 
 ### Dynamic Reload (Hot-Reload)
 

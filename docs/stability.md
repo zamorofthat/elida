@@ -1,45 +1,127 @@
 # Stability and Compatibility
 
-This page says how much to rely on each part of ELIDA staying the same between
-releases. ELIDA is versioned with [Semantic Versioning](https://semver.org/).
+**Proposed for ELIDA 1.0. Maintainer approval is pending.** Until the first
+stable release, ELIDA may introduce breaking changes in a 0.x release.
+Look for **Breaking** in the changelog and follow the migration instructions.
 
-**Today ELIDA is below version 1**, so any release may change any surface;
-every breaking change is listed in the changelog under **Breaking**, with the
-migration. The levels below describe intent until then.
+Once approved, this contract applies from 1.0.0 through the last 1.x release.
+Use the documentation shipped with the version you run. The
+[release checklist](releases/1.0-readiness.md) records which exact build,
+provider pairs and delivery channels have been qualified.
 
-**From the first stable release the policy on this page is a commitment** for
-every 1.x release. It is published now, as a proposal, so that it can be
-reviewed before that release is made. Until it is approved it may change.
+The proposed distribution scope includes release archives, the shell
+installer, Linux packages, the container image and the Helm chart. Check
+each against the same candidate. Keep Homebrew outside the 1.0 support
+claim until installation, upgrade and rollback have been demonstrated.
 
 ## Levels
 
-- **Stable:** not broken within a major version. What "broken" means for each
-  surface is in the table below. A change that would break one waits for the
-  next major version, after the deprecation notice described under
-  [Deprecation](#deprecation).
-- **Experimental:** works and is tested, but may change or be removed in any
-  release. Changes are still listed in the changelog.
-- **Not covered:** may change in any release without notice.
+- **Stable** interfaces keep the behavior below across minor and patch
+  updates. Breaking changes follow [deprecation](#deprecation), with one
+  narrow [security exception](#security-exceptions).
+- **Experimental** features may change or disappear in any release. We
+  announce changes in the changelog. The [experimental list](#experimental)
+  takes precedence everywhere, including inside a stable response, a Helm
+  value, an exported record or a settings file.
+- **Outside the contract** covers implementation details, undocumented
+  inputs and [the items listed below](#not-covered). A parser accepting an
+  unknown key does not make that key a supported setting.
 
 ## Stable surfaces
 
-| Surface | What is covered |
-|---------|-----------------|
-| Config file | An existing YAML key keeps its name, type and meaning. A config file that a 1.x release accepts is accepted by every later 1.x release and does the same thing. A new key defaults to the behavior before it existed. |
-| Environment variable overrides | An existing `ELIDA_*` variable keeps its name and meaning, and keeps taking precedence over the config file. |
-| Session identity | The order in which a session ID is chosen: header, body path, `user` field, then the client-IP fallback. |
-| Kill behavior | A killed session is refused until its kill block ends, in each documented mode (`duration`, `until_hour_change`, `permanent`). Kill, terminate and resume keep their meaning in the control API. |
-| Failover | When failover is enabled, a session moves to a fallback on the documented conditions, stays there for its lifetime, and the policy that applied on the primary applies on the fallback. |
-| Control API (`/control/*`) | Existing endpoints, methods, status codes and response fields keep their name, type and meaning. New endpoints and new fields may appear; a client must ignore fields it does not know. |
-| Session detail records | Existing fields of the stored and exported record. New fields may appear. |
-| Policy rule names and categories | Existing built-in rule names and their framework categories. |
-| Metric and telemetry names | Names documented in [semantic-detection.md](semantic-detection.md) or [integrations.md](integrations.md). Names that are not documented are not covered. |
-| Helm chart values | An existing value keeps its name and meaning. A values file that a 1.x chart accepts is accepted by every later 1.x chart. |
-| Upgrades | A 1.x release starts on the data and config of any earlier 1.x release. See [What is not promised](#what-is-not-promised) for the other direction. |
+| Surface | Proposed 1.x guarantee |
+|---|---|
+| [Configuration](configuration.md) | Documented YAML keys retain their names, types, accepted values, units and meanings. A valid stable-only 1.x configuration continues to work. Omitted new keys preserve the previous behavior. |
+| Overrides | Documented runtime `ELIDA_*` overrides retain their parsing and precedence. Environment overrides apply after YAML. The `-listen` flag takes priority for the proxy address. See [settings precedence](configuration.md#settings-hierarchy-layered-configuration) for what persists across restarts. |
+| Session identity and control | Preserve the lookup order, client namespace and block semantics [below](#session-identity-and-control). Treat returned IDs as opaque. |
+| Routing and failover | Preserve the opt-ins, retry conditions, model and policy checks, pin behavior and streaming boundary [below](#routing-and-failover). |
+| [Control API](api.md) | The listed operations retain their method, path, authorization requirements, status meanings and documented request and response fields. Field names, JSON types, units and meanings remain compatible. |
+| [Session records](session-records.md) | Preserve documented history and export fields, including session identity, timestamps, state, byte and token counts, policy evidence and failover attribution. Optional fields may be absent under the documented capture, retention, redaction or availability rules. |
+| Policy | Documented built-in rule names, framework categories and preset actions remain compatible. Pattern corrections are described below. |
+| [Telemetry](integrations.md) | Preserve documented stable metric and attribute names, units, types and dimensions. An experimental feature's measurements follow that feature's status. |
+| [Helm values](https://github.com/zamorofthat/elida/blob/staging/deploy/helm/elida/README.md) | Stable chart values keep their paths, types, meanings and defaults for existing installations. A prior 1.x values file remains valid. Passing experimental ELIDA configuration through Helm does not promote it. |
+| Upgrades | Later 1.x releases accept earlier 1.x stable configuration and retained data. Back up the configuration and databases before upgrading. See [recovery](#upgrades-and-recovery). |
+
+### Session identity and control
+
+HTTP uses the configured session header first, then a valid
+`X-Claude-Code-Session-Id`, then the configured body paths in order and the
+optional OpenAI `user` field. With generation enabled, an unidentified
+request falls back to the client address and backend. A named proxy key
+instead scopes the ID to that client and supplies a per-backend default
+when needed. A client-provided ID alone never proves who sent a request.
+WebSocket handshakes use the configured header and client/backend fallback.
+See [session ID behavior](configuration.md#session-id-behavior).
+
+A kill blocks that session and allows an eligible resume. Termination
+prevents resuming that session. Neither action bans an entire client.
+ELIDA preserves the configured `duration`, `until_hour_change` and `permanent`
+modes and the per-kill override. Cleanup can retain a killed ID beyond
+the block interval. With the memory store, even permanent blocks are lost
+when the process exits. See [kill block modes](api.md#kill-block-modes).
+
+[Redis sessions](configuration.md#redis-session-state) can outlive an ELIDA
+restart. Writes retain the effective block through its deadline. Permanent
+blocks have no key expiry. Redis data loss, eviction and missed pub/sub
+notifications during a disconnect remain outside this guarantee.
+
+### Routing and failover
+
+A successful fallback normally pins the session. A later failure can move
+the pin, an incompatible request can bypass it, and `unpin` restores normal
+routing. A stream can retry only before the client receives the response.
+Enforcement and redaction still apply when a request changes destinations.
+
+Cross-format retries require both failover switches and an allowed destination.
+The [translation rules](configuration.md#failing-over-to-another-api) cover
+supported Anthropic Messages and OpenAI Chat Completions features. A backend
+speaking a similar wire format still needs qualification for each advertised
+pair. The contract does not guarantee provider availability, identical model
+outputs or translation of unsupported features.
+
+### Control API operations
+
+Paths below are relative to `/control`. Braces denote a path parameter.
+Clients must ignore additional response fields. A new route, undocumented
+method alias or dashboard request does not automatically join this list.
+
+| Methods | Paths |
+|---|---|
+| GET | `/health`, `/ready`, `/stats` |
+| GET | `/sessions`, `/sessions/{id}`, `/sessions/{id}/turns`, `/sessions/{id}/risk-curve`, `/sessions/events` |
+| POST | `/sessions/{id}/kill`, `/sessions/{id}/terminate`, `/sessions/{id}/resume`, `/sessions/{id}/unpin` |
+| DELETE | `/sessions/{id}` (kill) |
+| GET | `/history`, `/history/stats`, `/history/timeseries`, `/history/{id}`, `/history/{id}/integrity` |
+| GET | `/events`, `/events/stats`, `/events/{id}`, `/events/{id}/{eventID}/proof` |
+| GET | `/policy`, `/flagged`, `/flagged/stats`, `/flagged/{id}` |
+| GET, PUT, DELETE | `/settings`, `/settings/local` |
+| GET | `/settings/defaults`, `/settings/diff` |
+| GET | `/voice`, `/voice/{id}`, `/voice/{id}/{voiceID}`, `/voice-history`, `/voice-history/stats`, `/voice-history/{id}`, `/tts`, `/tts/stats` |
+| POST | `/voice/{id}/{voiceID}/bye`, `/voice/{id}/{voiceID}/hold`, `/voice/{id}/{voiceID}/resume` |
+
+Health and readiness are public probes. Use authenticated stats for details.
+The [live event feed](api.md#live-session-events) requires control authentication,
+uses bounded replay and can signal a gap. Read stored events separately.
+Do not treat the feed as a durable record.
+
+### Upgrades and recovery
+
+A successful kill or terminate response confirms enforcement. Check
+`history` in `/control/stats` for persistence failures. SQLite retries failed
+session endings in memory by default. With `storage.recovery.enabled`, a
+committed queue entry survives process restart. Strict mode can reject new
+sessions with HTTP 503 while leaving kill and terminate available. Neither
+store can guarantee retention if both writes fail.
+
+Drain recovery before an upgrade. Stop writes and back up configuration,
+history, the paired recovery database and SQLite sidecar files together.
+For rollback, restore that snapshot with the old binary and preserve newer
+writes separately. See [installation](install.md) and
+[recovering session history](deployment.md#recovering-session-history).
 
 ## What may change in a minor release
 
-These are not breaking changes:
+Minor releases may include the following changes.
 
 - A new config key, environment variable, control API endpoint, response
   field, record field, metric or Helm value.
@@ -49,19 +131,27 @@ These are not breaking changes:
   or terminates is added to a preset only in a major release, or as a security
   exception (below).
 - Log wording, and the wording of error messages returned to clients. Status
-  codes are covered; message text is not.
+  codes retain their meaning. Match a status or documented error code instead of the prose.
 
 ## Experimental
 
-| Surface | What that means |
-|---------|-----------------|
-| Semantic injection detection | Config keys under `decision.*`, the thresholds, the model artifact and its scores. See [semantic-detection.md](semantic-detection.md). |
-| Temporal correlation rules | Shadow and policy correlation shapes. |
-| Instruction integrity and provenance | Any rule or setting that reads instruction channels. |
-| Panel and M3-lite scoring | `/control/panel` and the scoring behind it. |
+| Feature | Excluded configuration, API and data |
+|---|---|
+| [Semantic detection](semantic-detection.md) | `decision.*`, `ELIDA_DECISION_*`, `/control/decision`, model artifacts, thresholds, semantic decisions, shadow exports and the deprecated health compatibility switch |
+| Temporal correlation | `correlation.*`, its engine settings and rules, matches, evidence and counters |
+| Instruction integrity and provenance | `policy.instruction_integrity.*`, `/control/instructions` and its subpaths, instruction evidence and channel-specific rules |
+| [Behavioral scoring](panel.md) | `fingerprint.*`, `panel.*`, `/control/panel`, `/control/fingerprint/baselines`, `/control/sessions/{id}/behavior`, shadow scores and `panel_opinions` |
+| [KV routing and isolation](proposals/kv-cache-aware-routing.md) | `kv_routing.*`, `cache_isolation.*`, backend `kv_group`, `metrics_url` and `cache_salt_verified`, routing hints, isolation domains and experimental benchmark data |
+| [Task outcomes](api.md#task-outcomes-experimental-opt-in), experiments and review | `control.outcome_reporters`, `elida eval`, `/control/outcomes`, `/control/comparisons`, `/control/experiments`, `/control/recommendations` and `/control/recommendations/review`, their evidence, summaries and recommendations |
 
-An experimental feature is off unless the config turns it on, so a stable
-install is not changed by one.
+An experimental field does not change the status of its containing record.
+For example, a history reader may depend on `tokens_in` and `tokens_cached`
+without depending on a routing hint or classifier score. Named proxy keys
+and their session namespaces remain independent of outcome reporting.
+
+Check the effective settings of the deployment. The packaged YAML enables
+fingerprinting in shadow mode. KV routing, cache isolation and outcome
+reporting require separate configuration.
 
 ## Not covered
 
@@ -74,8 +164,7 @@ install is not changed by one.
 
 ## Deprecation
 
-A stable surface is removed or changed incompatibly only in a major version,
-and only after it has been deprecated:
+For a planned incompatible change to a stable interface, follow these steps.
 
 1. The deprecation is announced in the changelog of a minor release, with what
    to use instead.
@@ -86,9 +175,8 @@ and only after it has been deprecated:
 
 ## Security exceptions
 
-A security fix may change a stable surface in a minor or patch release when
-keeping the old behavior would leave installs exposed. This is the only
-exception, and it is kept narrow:
+A security fix may change a stable interface in a minor or patch release
+only when preserving its behavior would leave installations exposed.
 
 - The change is the smallest one that closes the problem.
 - The changelog entry is marked **Security**, says what changed and gives the
@@ -97,25 +185,23 @@ exception, and it is kept narrow:
 - Where ELIDA can detect a config that depends on the old behavior, it says so
   at startup instead of silently behaving differently.
 
-Examples of what this covers: refusing to start on a config that exposes the
-control API without authentication, redacting a field that was returned in
-full, or making a built-in rule block where it used to flag because the flag
-alone let a credential through.
+For example, ELIDA may need to refuse an unauthenticated network listener,
+redact a previously visible field or block a credential leak that an earlier
+rule only flagged.
 
 ## What the defaults do
 
-Compatibility covers what a config means, so it matters what the shipped
-defaults are. These are covered as stable:
+The starting profile matters. These are the proposed stable defaults.
 
 - With no config file, policy enforcement, failover, storage and semantic
   detection are all off. ELIDA proxies and tracks sessions.
-- The config that `elida init` writes for a home install watches only: the
-  policy engine is on in `audit` mode with the `coding-agent` preset, so
-  matches are flagged and recorded and nothing is blocked.
+- The home configuration from `elida init` enables the `coding-agent`
+  preset in `audit` mode.
+  Policy matches are recorded without blocking the request.
 - The config shipped in the release archives, the Linux packages and the
-  container image (`configs/elida.yaml`) enforces: `enforce` mode with the
+  container image (`configs/elida.yaml`) uses `enforce` mode with the
   `standard` preset. In that preset most request-side rules, prompt injection
-  included, **flag**: the request is recorded and still forwarded. Rules that
+  included, **flag**. The request is recorded and still forwarded. Rules that
   **block** or **terminate** cover credentials, dangerous tool calls and the
   rate and volume limits. The [policy rules reference](policy-rules-reference.md)
   lists the action of each rule.
@@ -123,17 +209,18 @@ defaults are. These are covered as stable:
   that speak different API formats is a second opt-in,
   `failover.cross_format.enabled`, and applies only to the backends named in
   `failover.cross_format.allow`.
-- The control API listens on loopback.
+- The binary defaults to loopback for the control API. The container
+  overrides the address to `:9090`. Use control authentication and publish
+  the port on host loopback as shown in [Docker setup](docker.md).
 
 ## What is not promised
 
 - A classification, score or rule match is a probabilistic or pattern-based
-  signal, not a guarantee. Shadow and audit modes record evidence and protect
-  nothing.
+  signal. Audit mode records matches without enforcing policy actions.
+  Shadow outputs do not enforce a decision.
 - Content captured by an ELIDA release can only be read back by the same or a
-  later release. The on-disk SQLite schema is migrated forward, not backward:
-  to go back to an earlier release, restore the database backup taken before
-  the upgrade. See [install.md](install.md).
+  compatible later release. SQLite migrations go forward. To roll back,
+  restore the backup taken before the upgrade. See [install.md](install.md).
 - Session identity derived from a request body or header is client-controlled.
   See the security note in [configuration.md](configuration.md).
 - Cross-format failover translates what both formats can express. What a

@@ -71,7 +71,7 @@ session:
     # Mode options:
     #   "duration"          - Block for a specific duration after kill
     #   "until_hour_change" - Block until the hour changes (session ID regenerates)
-    #   "permanent"         - Block permanently until server restart
+    #   "permanent"         - Until restart in memory, no key expiry in Redis
     mode: "duration"
     # Duration to block (only used if mode is "duration")
     duration: 30m

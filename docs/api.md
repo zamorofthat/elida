@@ -1,6 +1,8 @@
 # Control API
 
-ELIDA exposes a control API on `:9090` for monitoring, session management, and the dashboard UI.
+The control API defaults to `127.0.0.1:9090`. Home installations use
+`127.0.0.1:9421`. See the [proposed 1.x operation list](stability.md#control-api-operations)
+before building a client. Experimental fields can appear inside stable responses.
 
 ## Dashboard
 
@@ -95,10 +97,13 @@ curl http://localhost:9090/control/history/{session-id}
 ### Session Lifecycle
 
 ```bash
-# Kill a session — blocks all subsequent requests from that client
+# Kill a session and block subsequent requests for that session ID
 curl -X POST http://localhost:9090/control/sessions/{session-id}/kill
 
-# Resume a killed session
+# Terminate a session so it cannot be resumed
+curl -X POST http://localhost:9090/control/sessions/{session-id}/terminate
+
+# Resume a killed session that has not been terminated
 curl -X POST http://localhost:9090/control/sessions/{session-id}/resume
 
 # Send a session that failed over back through normal routing
@@ -203,15 +208,15 @@ curl http://localhost:9090/control/events/stats
 
 ## Kill Block Modes
 
-When you kill a session, ELIDA blocks subsequent requests from that client. The block behavior depends on configuration:
+A kill blocks the targeted session ID. The same client can have other active sessions. An eligible resume lifts the block early.
 
 | Mode | Behavior | Use Case |
 |------|----------|----------|
 | `duration` | Blocks for a specific time (e.g., 30m) | Standard rate limiting / cooldown |
 | `until_hour_change` | Blocks until the clock hour changes | Aligns with session ID regeneration |
-| `permanent` | Blocks until server restart | Compromised sessions |
+| `permanent` | Blocks until process restart in memory. No key expiry in Redis. | Compromised sessions |
 
-Killed sessions return `403 Forbidden` until the block expires.
+Requests to a blocked session return `403 Forbidden`.
 
 ### Choosing the block for one kill
 
@@ -224,7 +229,7 @@ curl -X POST http://localhost:9090/control/sessions/client-abc123/kill \
   -H 'Content-Type: application/json' -d '{"block": "30m"}'
 # {"status":"killed","session_id":"client-abc123","block":"30m"}
 
-# Block it until ELIDA restarts
+# Apply a permanent block for this session
 curl -X POST http://localhost:9090/control/sessions/client-abc123/kill \
   -d '{"block": "permanent"}'
 ```
@@ -239,14 +244,18 @@ The dashboard's Kill button opens this choice next to the button, with
 Default, 5 minutes, 30 minutes, 1 hour, 24 hours, a custom number of minutes
 and Permanent.
 
-The block lasts as long as the mode says, however long that is. ELIDA keeps
-the killed session in memory for the duration of the block, and removes it
-(the next request then starts a new session) only after the block ends. A
-killed session is otherwise removed five minutes after it ended, like any
-other ended session. In `permanent` mode the killed sessions stay in memory
-until the process restarts, one entry per kill, and the block does not survive
-a restart with the in-memory store. An explicit `X-Session-ID` that was killed
-is blocked for the same time.
+With the memory store, ELIDA retains a killed session for at least the block
+interval unless resumed. Cleanup also observes the normal retention period.
+An explicit ID is refused while its killed record remains. Generated client
+sessions can be replaced after the block expires. Permanent blocks consume
+one entry per kill and disappear on process restart with the memory store.
+Redis keeps a timed block through its deadline. A permanent kill can
+survive an ELIDA restart, and resuming restores normal expiry. See
+[Redis session state](configuration.md#redis-session-state).
+
+A successful kill or terminate confirms enforcement. Use the
+[history recovery procedure](deployment.md#recovering-session-history)
+to check storage health before a restart.
 
 ```bash
 # Kill a runaway Claude Code session
@@ -445,7 +454,7 @@ POST a single JSON object to `/control/experiments` with the reporter bearer key
 
 - Supply the real lowercase SHA-256 digest of the workload and the exact start times from the two outcome reads. IDs use the execution ID format. Revisions use the outcome label format and must differ.
 - For `outcomes`, both executions must be distinct, ended and evaluated by this reporter on the same task and evaluator version. Each revision must match that run's `config_version`. ELIDA snapshots the two verdicts as `baseline_outcome` and `candidate_outcome`. The reporter is responsible for checking workload equivalence.
-- Use `accepted`, `rejected`, `held` or `inconclusive`. For `kv_replay`, use the [offline evidence importer](../benchmarks/kv-cache/README.md#import-matched-experiments) instead of `runs`. Diagnostics cannot be marked accepted.
+- Use `accepted`, `rejected`, `held` or `inconclusive`. For `kv_replay`, use the [offline evidence importer](https://github.com/zamorofthat/elida/blob/staging/benchmarks/kv-cache/README.md#import-matched-experiments) instead of `runs`. Diagnostics cannot be marked accepted.
 - The five short annotations are required. Use at most 240 characters each, matching `[A-Za-z0-9][A-Za-z0-9 ._+,%()/=-]{0,239}`. Review them for sensitive information before submission. This character limit cannot detect a secret. Keep prompts, logs, traces, credentials and personal data out of these fields.
 - Send at most 32 KiB of JSON. Unknown fields are rejected. Creation returns 201. A matching retry returns 200 and the original `recorded_at` even if the execution IDs have since been reused. A conflicting submission or unavailable or mismatched pair returns 409. Other input and authorization errors follow the outcome endpoint.
 - Each experiment and its snapshots expire together under `storage.retention_days` measured from `recorded_at`. They can outlive the source sessions. The private evidence archive has its own retention rules.
@@ -462,7 +471,7 @@ GET returns `{"experiments":[...]}` in reverse insertion order, including reject
 
 ## Paired comparisons
 
-`POST /control/comparisons` previews a report with the same protected reporter credential and client/evaluator scope as outcomes. Use the [local runner and example plan](../benchmarks/agent-outcomes/README.md) to collect the evidence or supply a plan and explicit references from an existing evaluator. The endpoint reads one SQLite snapshot. It never invokes models or writes a decision.
+`POST /control/comparisons` previews a report with the same protected reporter credential and client/evaluator scope as outcomes. Use the [local runner and example plan](https://github.com/zamorofthat/elida/blob/staging/benchmarks/agent-outcomes/README.md) to collect the evidence or supply a plan and explicit references from an existing evaluator. The endpoint reads one SQLite snapshot. It never invokes models or writes a decision.
 
 ### Collect evidence
 
@@ -541,7 +550,7 @@ Configure both reviewer fields or omit both. The key must be distinct from all p
 
 ### Submit a proposal
 
-Use the [offline optimizer workflow](../benchmarks/agent-outcomes/README.md#offline-recommendations) or provide the same structured record from another optimizer. The optimizer name is a label supplied by the reporter. Never execute instructions from an experiment or a proposal.
+Use the [offline optimizer workflow](https://github.com/zamorofthat/elida/blob/staging/benchmarks/agent-outcomes/README.md#offline-recommendations) or provide the same structured record from another optimizer. The optimizer name is a label supplied by the reporter. Never execute instructions from an experiment or a proposal.
 
 ```json
 {
