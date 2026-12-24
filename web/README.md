@@ -1,16 +1,27 @@
-# React + Vite
+# ELIDA dashboard
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+The dashboard uses Preact and Vite. Run the following commands in `web/`
+with Bun and Node.js installed.
 
-Currently, two official plugins are available:
+```sh
+bun install --frozen-lockfile
+bun run test
+./node_modules/.bin/playwright install --only-shell chromium webkit
+bun run test:layout
+LAYOUT_BROWSER=webkit bun run test:layout
+```
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+The first suite runs component and utility tests in Vitest. The layout
+suite builds the production bundle in memory and opens it in headless
+Chromium or WebKit. Playwright supplies local API responses and a fixed clock, so
+these tests require no ELIDA server, API key, or live sessions. On Linux
+runners that need Chromium system libraries, add `--with-deps` to the
+browser installation command.
 
-## React Compiler
+The layout checks cover desktop, tablet and phone sizes from 320 to 1440
+CSS pixels, including touch input and rotation. They exercise all tabs,
+check chart labels and open and dismiss session controls.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+For local development use `bun run dev`. Run `make web-build` from the
+repository root to refresh the files embedded in the Go binary, then
+rebuild and restart ELIDA to serve them.

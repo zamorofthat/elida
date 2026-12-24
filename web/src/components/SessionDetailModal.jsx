@@ -1,5 +1,6 @@
 import { createContext } from 'preact'
 import { useState, useEffect, useRef, useContext } from 'preact/hooks'
+import { TimeAxis, useChartWidth } from './TimeAxis'
 import { apiFetch } from '../apiFetch'
 import { FailoverRecord } from './FailoverRecord'
 import { formatBytes, formatDuration, formatDurationStr, truncateId, userAgentInfo } from '../utils'
@@ -128,9 +129,10 @@ function BehaviorRadar({ features }) {
 // ---------------------------------------------------------------------------
 
 function RiskScoreChart({ points }) {
+  const [chartRef, W] = useChartWidth(600)
   if (!points || points.length < 2) return null
 
-  const W = 600, H = 120, PAD = { top: 8, right: 8, bottom: 20, left: 35 }
+  const H = 120, PAD = { top: 8, right: 32, bottom: 20, left: 35 }
   const plotW = W - PAD.left - PAD.right
   const plotH = H - PAD.top - PAD.bottom
 
@@ -151,19 +153,10 @@ function RiskScoreChart({ points }) {
     { score: 10, label: 'warn', color: '#eab308' },
     { score: 30, label: 'throttle', color: '#f59e0b' },
     { score: 50, label: 'block', color: '#ef4444' },
-  ].filter(t => t.score <= maxScore * 1.2)
-
-  // Time labels
-  const labelInterval = Math.max(1, Math.floor(points.length / 5))
-  const xLabels = points
-    .filter((_, i) => i % labelInterval === 0 || i === points.length - 1)
-    .map(p => ({
-      x: xScale(points.indexOf(p)),
-      label: new Date(p.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    }))
+  ].filter(t => t.score <= maxScore)
 
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} class="risk-chart">
+    <svg ref={chartRef} viewBox={`0 0 ${W} ${H}`} class="risk-chart">
       <defs>
         <linearGradient id="riskGrad" x1="0" x2="0" y1="0" y2="1">
           <stop offset="0%" stop-color="#ef4444" stop-opacity="0.3" />
@@ -199,13 +192,7 @@ function RiskScoreChart({ points }) {
         />
       )}
 
-      {/* X labels */}
-      {xLabels.map((xl, i) => (
-        <text key={i} x={xl.x} y={H - 4} text-anchor="middle"
-          fill="var(--text-dim)" font-size="8" font-family="'SF Mono', monospace">
-          {xl.label}
-        </text>
-      ))}
+      <TimeAxis points={points} xScale={xScale} y={H - 5} />
     </svg>
   )
 }
@@ -568,7 +555,7 @@ export function SessionDetailModal({ session, onClose, onKill }) {
             >
               Copy ID
             </button>
-            <button class="btn btn-icon btn-secondary" onClick={onClose}>
+            <button class="btn btn-icon btn-secondary" aria-label="Close session details" onClick={onClose}>
               <IconX />
             </button>
           </div>

@@ -1,8 +1,14 @@
 import { defineConfig } from 'vite'
-import preact from '@preact/preset-vite'
+import prefresh from '@prefresh/vite'
 
-export default defineConfig({
-  plugins: [preact()],
+// The dashboard only needs JSX and fast refresh. The full Preact preset
+// also installs a prerenderer and its HTML parser even when disabled.
+export default defineConfig(({ command, mode }) => ({
+  plugins: [prefresh()],
+  oxc: {
+    jsx: { runtime: 'automatic', importSource: 'preact' },
+    jsxInject: command === 'serve' && mode !== 'test' ? "import 'preact/debug'" : undefined,
+  },
   build: {
     outDir: '../internal/dashboard/static',
     emptyOutDir: true
@@ -10,4 +16,4 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
   },
-})
+}))
