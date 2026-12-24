@@ -7,15 +7,17 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:layout": "node --test e2e/layout.mjs"
   },
   "dependencies": {
     "preact": "^10.28.4"
   },
   "devDependencies": {
-    "@preact/preset-vite": "^2.10.3",
+    "@prefresh/vite": "^2.4.12",
     "@testing-library/preact": "^3.2.4",
     "jsdom": "^30.0.0",
+    "playwright": "1.61.1",
     "vite": "^8.0.0",
     "vitest": "^4.1.12"
   },

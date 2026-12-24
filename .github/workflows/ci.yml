@@ -59,6 +59,13 @@ jobs:
           cd web
           bun run test
 
+      - name: Check dashboard layouts in Chromium and WebKit
+        working-directory: web
+        run: |
+          ./node_modules/.bin/playwright install --with-deps --only-shell chromium webkit
+          bun run test:layout
+          LAYOUT_BROWSER=webkit bun run test:layout
+
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:

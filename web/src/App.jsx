@@ -161,13 +161,13 @@ function SessionTable({ sessions, showActions, onKill, onViewDetails, searchTerm
               class={onViewDetails ? 'clickable' : ''}
               onClick={() => onViewDetails && onViewDetails(s)}
             >
-              <td class="mono">{truncateId(s.id)}</td>
-              <td><StateBadge state={s.state} /></td>
-              <td class="mono muted">{formatBackends(s)}</td>
-              <td class="mono muted">{s.client_addr}</td>
-              <td>{s.request_count}</td>
-              <td class="mono">{formatBytes(s.bytes_in)} / {formatBytes(s.bytes_out)}</td>
-              <td class="mono duration">{s.duration_ms ? formatDuration(s.duration_ms) : formatDurationStr(s.duration)}</td>
+              <td data-label="Session ID" class="mono">{truncateId(s.id)}</td>
+              <td data-label="State"><StateBadge state={s.state} /></td>
+              <td data-label="Backends" class="mono muted">{formatBackends(s)}</td>
+              <td data-label="Client" class="mono muted">{s.client_addr}</td>
+              <td data-label="Requests">{s.request_count}</td>
+              <td data-label="Bytes In/Out" class="mono">{formatBytes(s.bytes_in)} / {formatBytes(s.bytes_out)}</td>
+              <td data-label="Duration" class="mono duration">{s.duration_ms ? formatDuration(s.duration_ms) : formatDurationStr(s.duration)}</td>
               {showActions && (
                 <td>
                   <button
@@ -240,7 +240,7 @@ function SessionDetails({ session, onClose }) {
       <div class="modal" onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
           <h2>Session Details</h2>
-          <button class="btn btn-icon btn-secondary" onClick={onClose}>
+          <button class="btn btn-icon btn-secondary" aria-label="Close session details" onClick={onClose}>
             <IconX />
           </button>
         </div>
@@ -409,13 +409,13 @@ function VoiceTable({ voiceSessions, onViewDetails, searchTerm }) {
         <tbody>
           {filtered.map((v) => (
             <tr key={v.id} class="clickable" onClick={() => onViewDetails(v)}>
-              <td class="mono">{truncateId(v.id)}</td>
-              <td class="mono muted">{truncateId(v.parent_session_id)}</td>
-              <td><StateBadge state={v.state} /></td>
-              <td><ProtocolBadge protocol={v.protocol || 'unknown'} /></td>
-              <td>{v.turn_count || 0}</td>
-              <td class="mono duration">{formatDuration(v.duration_ms || v.audio_duration_ms)}</td>
-              <td class="mono muted">{v.model || '-'}</td>
+              <td data-label="Voice ID" class="mono">{truncateId(v.id)}</td>
+              <td data-label="Parent Session" class="mono muted">{truncateId(v.parent_session_id)}</td>
+              <td data-label="State"><StateBadge state={v.state} /></td>
+              <td data-label="Protocol"><ProtocolBadge protocol={v.protocol || 'unknown'} /></td>
+              <td data-label="Turns">{v.turn_count || 0}</td>
+              <td data-label="Duration" class="mono duration">{formatDuration(v.duration_ms || v.audio_duration_ms)}</td>
+              <td data-label="Model" class="mono muted">{v.model || '-'}</td>
               <td>
                 <button
                   class="btn btn-secondary btn-sm"
@@ -463,7 +463,7 @@ function VoiceDetails({ voiceSession, onClose }) {
       <div class="modal" onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
           <h2>Voice Session Details</h2>
-          <button class="btn btn-icon btn-secondary" onClick={onClose}>
+          <button class="btn btn-icon btn-secondary" aria-label="Close voice session details" onClick={onClose}>
             <IconX />
           </button>
         </div>
