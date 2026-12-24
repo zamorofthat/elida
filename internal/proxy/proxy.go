@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -374,6 +375,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Unsupported isolated endpoint", http.StatusForbidden)
 			return
 		}
+	}
+	// Reject before either transport can persist an ID that JSON cannot
+	// round-trip. Never silently fall back to a different identity.
+	if !utf8.ValidString(r.Header.Get(p.config.Session.Header)) {
+		http.Error(w, "Invalid session ID", http.StatusBadRequest)
+		return
 	}
 	// Check for WebSocket upgrade BEFORE reading body
 	// Body cannot be read during WebSocket handshake. After the auth check

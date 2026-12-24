@@ -643,10 +643,11 @@ type KillBlockConfig struct {
 
 // RedisConfig holds Redis connection configuration
 type RedisConfig struct {
-	Addr      string `yaml:"addr"`
-	Password  string `yaml:"password"`
-	DB        int    `yaml:"db"`
-	KeyPrefix string `yaml:"key_prefix"`
+	Addr             string        `yaml:"addr"`
+	Password         string        `yaml:"password"`
+	DB               int           `yaml:"db"`
+	KeyPrefix        string        `yaml:"key_prefix"`
+	MigrationTimeout time.Duration `yaml:"migration_timeout,omitempty"`
 }
 
 // ControlConfig holds control API configuration
@@ -1726,6 +1727,12 @@ func (c *Config) Validate() *ValidationResult {
 				Hint:    `dot-separated keys with no empty segment, e.g. "params.message.contextId"`,
 			})
 		}
+	}
+	if c.Session.Redis.MigrationTimeout < 0 {
+		errors = append(errors, ValidationError{
+			Field:   "session.redis.migration_timeout",
+			Message: "must be a positive duration or zero for the default",
+		})
 	}
 	if c.Session.Timeout <= 0 {
 		errors = append(errors, ValidationError{

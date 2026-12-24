@@ -215,3 +215,28 @@ func TestOutcomeNamespaceReserved(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectInvalidSessionHeader(t *testing.T) {
+	var hits int64
+	p, m, closeBackend := keyedFixture(t, &hits, func(cfg *config.Config) { cfg.Session.Header = "X-Task-ID" })
+	defer closeBackend()
+	p.SetWebSocketHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	for _, ws := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m1"}`))
+		if ws {
+			req = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+		}
+		req.Header.Set("X-Elida-API-Key", "key-a")
+		req.Header.Set("X-Task-ID", "bad\xff")
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("websocket=%v: got %d, want 400", ws, w.Code)
+		}
+	}
+	if len(m.ListAll()) != 0 || atomic.LoadInt64(&hits) != 0 {
+		t.Error("invalid ID created a session or reached the backend")
+	}
+}

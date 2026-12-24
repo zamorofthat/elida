@@ -62,6 +62,7 @@ session:
     addr: "localhost:6379"
     password: ""
     db: 0
+    migration_timeout: 5m  # first Redis upgrade, including any wait for another replica
 
   # Derive session identity from the body when neither header supplies it.
   derive_from:
@@ -256,19 +257,31 @@ Bring up the new replicas together. An older writer can reintroduce the old
 expiry. Check outstanding blocks before reopening traffic, including after
 a restore. ELIDA cannot recover records already expired or evicted by Redis.
 
-At startup each replica scans the database for that literal prefix, including
-sessions missing from the old index. It reads at most 64 documents per batch.
-Permanent kills lose their expiry. Timed kills retain at least the time left
-on the original block. A kill missing its mode or end time has no Redis
-expiry and remains subject to manager cleanup. The repair preserves session
-contents and never shortens an existing lifetime. It also adds repaired IDs
-to the index. No session traffic is required to trigger the repair.
+On first startup, one replica scans Redis for sessions under the literal
+key prefix, including records missing from the old index. It reads at most
+64 documents per batch and reindexes killed sessions. Permanent kills lose
+their expiry. Timed kills retain at least the remaining block time. Manager
+cleanup handles kills with no recorded mode or end time. The repair preserves
+the session contents. New session headers must be valid UTF-8.
 
-Allow `SCAN`, `PTTL`, `PERSIST` and `PEXPIRE` in addition to the normal
-transaction, session and pub/sub commands. Budget for a scan on every startup.
-An unreadable record, failed repair or exhausted one-minute scan budget stops
-startup. Check permissions and session data, then retry. Completed batches
-are safe to repeat.
+Other replicas wait for the repair. A renewable 30-second lease allows a
+peer to take over after a crash. Only a completed scan writes a persistent
+marker scoped to the Redis database, session prefix and migration version.
+Subsequent starts check this marker and skip the scan.
+
+Allow `SCAN`, `PTTL`, `PERSIST` and `PEXPIRE` alongside the normal
+transaction, session and pub/sub commands. `SCAN` visits the entire database.
+For large or shared databases, increase `session.redis.migration_timeout`
+(default `5m`, also used for zero) and allow enough time for startup probes.
+The budget includes time waiting for another replica. An unreadable record,
+failed repair or timeout stops startup. Fix the cause and restart. Retrying
+from the beginning is safe.
+
+Restore into an empty namespace. Never overlay legacy keys onto an upgraded
+namespace that still has a completion marker. If older writers ran after the
+upgrade, stop all replicas and remove only the migration marker before
+restarting. Its binary key is the session prefix followed by one NUL byte
+and `kill-ttl:v1`. Check outstanding blocks before allowing traffic.
 
 ## Secrets in Config: `${ENV}` Expansion and Auto Provider Keys
 

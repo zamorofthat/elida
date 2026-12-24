@@ -266,10 +266,11 @@ func (a *app) initSessionStore() {
 	case "redis":
 		var err error
 		a.redisStore, err = session.NewRedisStore(session.RedisConfig{
-			Addr:      a.cfg.Session.Redis.Addr,
-			Password:  a.cfg.Session.Redis.Password,
-			DB:        a.cfg.Session.Redis.DB,
-			KeyPrefix: a.cfg.Session.Redis.KeyPrefix,
+			Addr:             a.cfg.Session.Redis.Addr,
+			Password:         a.cfg.Session.Redis.Password,
+			DB:               a.cfg.Session.Redis.DB,
+			KeyPrefix:        a.cfg.Session.Redis.KeyPrefix,
+			MigrationTimeout: a.cfg.Session.Redis.MigrationTimeout,
 		}, a.cfg.Session.Timeout)
 		if err != nil {
 			slog.Error("failed to connect to Redis", "error", err)

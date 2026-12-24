@@ -9,16 +9,18 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/redis/go-redis/v9"
 )
 
 // RedisConfig holds Redis connection configuration
 type RedisConfig struct {
-	Addr      string `yaml:"addr"`
-	Password  string `yaml:"password"`
-	DB        int    `yaml:"db"`
-	KeyPrefix string `yaml:"key_prefix"`
+	Addr             string        `yaml:"addr"`
+	Password         string        `yaml:"password"`
+	DB               int           `yaml:"db"`
+	KeyPrefix        string        `yaml:"key_prefix"`
+	MigrationTimeout time.Duration `yaml:"migration_timeout"`
 }
 
 // Local requests and Redis notifications can observe the same kill.
@@ -57,6 +59,9 @@ type RedisStore struct {
 
 // NewRedisStore creates a new Redis-backed session store
 func NewRedisStore(cfg RedisConfig, sessionTTL time.Duration) (*RedisStore, error) {
+	if cfg.MigrationTimeout < 0 {
+		return nil, fmt.Errorf("invalid negative Redis migration timeout")
+	}
 	client := redis.NewClient(&redis.Options{
 		Addr:     cfg.Addr,
 		Password: cfg.Password,
@@ -85,8 +90,9 @@ func NewRedisStore(cfg RedisConfig, sessionTTL time.Duration) (*RedisStore, erro
 		killTopic: "elida:kill",
 	}
 
-	repairCtx, stopRepair := context.WithTimeout(context.Background(), time.Minute)
-	err := store.repairKillTTLs(repairCtx)
+	budget := cmp.Or(cfg.MigrationTimeout, 5*time.Minute)
+	repairCtx, stopRepair := context.WithTimeout(context.Background(), budget)
+	err := store.migrateKillTTLs(repairCtx)
 	stopRepair()
 	if err != nil {
 		_ = client.Close()
@@ -133,6 +139,12 @@ func (s *RedisStore) Get(id string) (*Session, bool) {
 	return sess, sess != nil
 }
 
+// Older writers used the raw header as the Redis key, but encoding/json
+// replaced each invalid UTF-8 byte in the stored ID with U+FFFD.
+func matchesStoredID(id, stored string) bool {
+	return id == stored || (!utf8.ValidString(id) && string([]rune(id)) == stored)
+}
+
 // GetContext distinguishes a missing session from a failed read for callers
 // that need to verify the absence of a live session.
 func (s *RedisStore) GetContext(ctx context.Context, id string) (*Session, error) {
@@ -147,6 +159,11 @@ func (s *RedisStore) GetContext(ctx context.Context, id string) (*Session, error
 	if err := json.Unmarshal(data, &sd); err != nil {
 		return nil, err
 	}
+	if !matchesStoredID(id, sd.ID) {
+		return nil, fmt.Errorf("stored Redis session ID does not match key")
+	}
+	// Manager cleanup must address the original key, even for legacy IDs.
+	sd.ID = id
 	return s.sessionFromData(&sd), nil
 }
 
@@ -185,6 +202,9 @@ func remainingBlockTTL(until, now time.Time) time.Duration {
 
 // WATCH guards the whole read/merge/write, including across ELIDA replicas.
 func (s *RedisStore) update(id string, fn func(*sessionData) *sessionData) error {
+	if !utf8.ValidString(id) || id == killMigrationID || id == "_index" {
+		return fmt.Errorf("invalid Redis session ID")
+	}
 	ctx := context.Background()
 	key := s.sessionKey(id)
 	for attempt := range 32 {

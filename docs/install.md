@@ -145,7 +145,7 @@ cp -Rp ~/.elida ~/.elida-backup
 elida update
 ```
 
-This backs up local settings (`config.yaml` and `settings.yaml`) and SQLite history (`data/elida.db`).
+The backup holds everything an install keeps: `config.yaml`, `settings.yaml` (changes saved from the dashboard), and `data/elida.db` with your history.
 
 **Go back** to the version you had, with the data you had:
 

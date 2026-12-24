@@ -1,7 +1,9 @@
 package integration
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -24,7 +26,7 @@ func TestRedisLegacyKillUpgrade(t *testing.T) {
 	prefix := base + "t*?[x]\\:"
 	cfg := session.RedisConfig{Addr: getRedisAddr(), KeyPrefix: prefix}
 	index := prefix + "_index"
-	defer c.Del(ctx, index)
+	defer c.Del(ctx, index, prefix+migrationSuffix)
 	end := time.Now().UTC().Add(-7 * time.Minute).Truncate(time.Millisecond).Add(time.Nanosecond)
 	const normal = 5*time.Minute + time.Second
 	records := []struct {
@@ -123,7 +125,7 @@ func TestRedisLegacyMigrationReadError(t *testing.T) {
 	if err := c.Set(t.Context(), key, `{"id":"broken","state":2,"kill_block_mode":"permanent"}`, time.Minute).Err(); err != nil {
 		t.Fatal(err)
 	}
-	defer c.Del(t.Context(), cfg.KeyPrefix+"_index")
+	defer c.Del(t.Context(), cfg.KeyPrefix+"_index", cfg.KeyPrefix+migrationSuffix)
 	store, err := session.NewRedisStore(cfg, time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -141,8 +143,9 @@ func TestRedisLegacyConcurrentStartup(t *testing.T) {
 	defer c.Close()
 	prefix := "elida:migration:" + uuid.NewString() + ":"
 	cfg := session.RedisConfig{Addr: getRedisAddr(), KeyPrefix: prefix}
-	// More than a SCAN page, including records without index entries.
+	// More than one repair batch, including records without index entries.
 	keys := []string{prefix + "_index"}
+	defer c.Del(ctx, prefix+migrationSuffix)
 	defer func() { c.Del(ctx, keys...) }()
 	pipe := c.Pipeline()
 	for range 140 {
@@ -182,5 +185,186 @@ func TestRedisLegacyConcurrentStartup(t *testing.T) {
 		if err != nil || (key == keys[1] && ttl <= 0) || (key != keys[1] && ttl != -1) {
 			t.Fatalf("unexpected expiry after concurrent startup and resume: %v, err=%v", ttl, err)
 		}
+	}
+}
+
+const migrationSuffix = "\x00kill-ttl:v1"
+
+func TestRedisLegacyMigrationOnce(t *testing.T) {
+	skipIfNoRedis(t)
+	ctx := t.Context()
+	c := redis.NewClient(&redis.Options{Addr: getRedisAddr()})
+	defer c.Close()
+	prefix := "elida:migration:" + uuid.NewString() + ":"
+	marker, key := prefix+migrationSuffix, prefix+"idle"
+	defer c.Del(ctx, marker, key, prefix+"_index")
+	cfg := session.RedisConfig{Addr: getRedisAddr(), KeyPrefix: prefix}
+	open := func() {
+		t.Helper()
+		store, err := session.NewRedisStore(cfg, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open()
+	if ttl, err := c.PTTL(ctx, marker).Result(); err != nil || ttl != -1 {
+		t.Errorf("missing persistent completion marker, TTL %v err=%v", ttl, err)
+	}
+	// A second start must leave even an unreadable record alone. Its
+	// contents are still checked on lookup, independent of migration.
+	if err := c.Set(ctx, key, "{", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	open()
+	// Restoring a pre-upgrade namespace also removes the marker.
+	if err := c.Del(ctx, marker).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Set(ctx, key, `{"id":"someone-else","state":2}`, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if store, err := session.NewRedisStore(cfg, time.Minute); err == nil {
+		store.Close()
+		t.Fatal("accepted an unrelated session ID")
+	}
+	if err := c.Set(ctx, key, `{"id":"idle","state":2}`, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	open()
+	if ttl, err := c.PTTL(ctx, key).Result(); err != nil || ttl != -1 {
+		t.Fatalf("restore missed kill: %v %v", ttl, err)
+	}
+}
+
+func TestRedisLegacyMigrationRetriesIndex(t *testing.T) {
+	skipIfNoRedis(t)
+	ctx := t.Context()
+	c := redis.NewClient(&redis.Options{Addr: getRedisAddr()})
+	defer c.Close()
+	prefix := "elida:migration:" + uuid.NewString() + ":"
+	index, marker := prefix+"_index", prefix+migrationSuffix
+	defer c.Del(ctx, index, marker, prefix+"implicit", prefix+"longer")
+	cfg := session.RedisConfig{Addr: getRedisAddr(), KeyPrefix: prefix}
+	if err := c.Set(ctx, prefix+"implicit", `{"id":"implicit","state":2}`, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	raw, marshalErr := json.Marshal(map[string]any{"id": "longer", "state": session.Killed, "end_time": time.Now(), "kill_block_mode": "duration", "kill_block_duration": time.Minute})
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	if err := c.Set(ctx, prefix+"longer", raw, time.Hour).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Set(ctx, index, "not a set", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if store, err := session.NewRedisStore(cfg, time.Minute); err == nil {
+		store.Close()
+		t.Fatal("accepted failed index update")
+	}
+	if n, err := c.Exists(ctx, marker).Result(); err != nil || n != 0 {
+		t.Fatal("failed repair left a marker", n, err)
+	}
+	if err := c.Del(ctx, index).Err(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := session.NewRedisStore(cfg, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if got := store.List(nil); len(got) != 2 {
+		t.Errorf("got %d kills after retry, want 2", len(got))
+	}
+	if ttl, err := c.PTTL(ctx, prefix+"longer").Result(); err != nil || ttl < 59*time.Minute {
+		t.Errorf("shortened TTL %v, err=%v", ttl, err)
+	}
+}
+
+func TestRedisLegacySessionIDEncoding(t *testing.T) {
+	skipIfNoRedis(t)
+	ctx := t.Context()
+	c := redis.NewClient(&redis.Options{Addr: getRedisAddr()})
+	defer c.Close()
+	prefix := "elida:migration:" + uuid.NewString() + ":"
+	legacy := "old\xff\xfe"
+	display := string([]rune(legacy))
+	defer c.Del(ctx, prefix+migrationSuffix, prefix+"_index", prefix+legacy, prefix+display, prefix+"new\xff")
+	raw, marshalErr := json.Marshal(map[string]any{"id": legacy, "state": session.Killed})
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	if err := c.Set(ctx, prefix+legacy, raw, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Set(ctx, prefix+display, `{"id":"old\ufffd\ufffd","state":0}`, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := session.NewRedisStore(session.RedisConfig{Addr: getRedisAddr(), KeyPrefix: prefix}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if got := store.List(nil); len(got) != 1 || got[0].ID != legacy || got[0].GetState() != session.Killed {
+		t.Fatal("legacy key lost its identity")
+	}
+	if ttl, err := c.PTTL(ctx, prefix+legacy).Result(); err != nil || ttl != -1 {
+		t.Error("missed legacy kill", ttl, err)
+	}
+	if ttl, err := c.PTTL(ctx, prefix+display).Result(); err != nil || ttl <= 0 {
+		t.Error("changed valid session", ttl, err)
+	}
+	if _, err := session.NewManager(store, time.Minute).Acquire("new\xff", "b", ""); err == nil {
+		t.Error("accepted invalid ID")
+	}
+	if n, err := c.Exists(ctx, prefix+"new\xff").Result(); err != nil || n != 0 {
+		t.Error("invalid ID written", n, err)
+	}
+}
+
+func TestRedisLegacyMigrationLease(t *testing.T) {
+	skipIfNoRedis(t)
+	ctx := t.Context()
+	c := redis.NewClient(&redis.Options{Addr: getRedisAddr()})
+	defer c.Close()
+	prefix := "elida:migration:" + uuid.NewString() + ":"
+	marker, owner := prefix+migrationSuffix, uuid.NewString()
+	defer c.Del(ctx, marker, prefix+"blocked", prefix+"_index")
+	if err := c.Set(ctx, marker, owner, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Set(ctx, prefix+"blocked", `{"id":"blocked","state":2}`, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := session.RedisConfig{Addr: getRedisAddr(), KeyPrefix: prefix, MigrationTimeout: 100 * time.Millisecond}
+	store, waitErr := session.NewRedisStore(cfg, time.Minute)
+	if store != nil {
+		store.Close()
+		t.Fatal("served before the other replica finished")
+	}
+	if !errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Fatalf("expected migration timeout, got %v", waitErr)
+	}
+	if got, err := c.Get(ctx, marker).Result(); err != nil || got != owner {
+		t.Fatal("waiter changed the lease", err)
+	}
+	if ttl, err := c.PTTL(ctx, prefix+"blocked").Result(); err != nil || ttl <= 0 {
+		t.Fatal("waiter ran migration", ttl, err)
+	}
+	// A crashed owner cannot leave peers waiting indefinitely.
+	if err := c.PExpire(ctx, marker, 100*time.Millisecond).Err(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.MigrationTimeout = 5 * time.Second
+	store, err := session.NewRedisStore(cfg, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if ttl, err := c.PTTL(ctx, prefix+"blocked").Result(); err != nil || ttl != -1 {
+		t.Fatal("lost block on takeover", ttl, err)
 	}
 }
