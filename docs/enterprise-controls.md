@@ -109,6 +109,23 @@ Authenticated `GET /v1/models` lists concrete model IDs after applying the routi
 - For local discovery, configure `backends` with explicit `models`. This also works for one named backend and for providers that require credentials to list models.
 - With the `backend` shorthand in the site example, ELIDA sends a separate GET to the configured backend's `/v1/models`. It sends no client credentials, headers or request body and follows no redirects. Only model IDs from the OpenAI-compatible list are used. If discovery fails, takes over three seconds or exceeds 1 MiB, ELIDA returns 502.
 
+## Validate with Dex and Open Policy Agent
+
+[The opt-in integration test](../cmd/elida/enterprise_interop_test.go) starts ELIDA, [Dex](https://dexidp.io/docs/getting-started/) and [OPA](https://www.openpolicyagent.org/docs/rest-api) on temporary loopback ports. Only the recording model endpoint is simulated. Use trusted native executables for Dex v2.46.1 and OPA v1.23.3. From the checkout that launched your HAR slot, replace the paths and slot number below.
+
+```sh
+ELIDA_TEST_DEX=/absolute/path/to/dex \
+ELIDA_TEST_OPA=/absolute/path/to/opa \
+GOFLAGS='-v -run=^TestEnterpriseDexOPA$' \
+har env run-stage 3 unit-tests
+
+grep -F -- '--- PASS: TestEnterpriseDexOPA ' .har/artifacts/unit-tests/agent-3.log
+```
+
+Check for the explicit pass line. The test skips when both paths are unset. Leave `GOFLAGS` unset for full HAR verification and supply the same executable paths to include this test.
+
+The fixture uses Dex's [password grant](https://dexidp.io/docs/configuration/oauth2/) solely to issue short-lived tokens for disposable accounts. It creates its own certificate and trusts it only in the test processes. It checks role boundaries, stream expiry, review and replay, session kill and resume, and OPA denial, outage and recovery. Validate your own issuer's claims and browser login flow separately.
+
 ## Data residency
 
 Residency depends on where you place each component and which exports you enable. A private proxy alone cannot guarantee regional processing. Treat identifiers and digests as sensitive metadata.
