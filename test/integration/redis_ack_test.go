@@ -28,7 +28,7 @@ func TestRedisControlErrors(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer store.Close()
-			defer client.Del(t.Context(), prefix+"s", prefix+"_index")
+			defer client.Del(t.Context(), prefix+"s", prefix+"_index", prefix+migrationSuffix)
 			m := session.NewManager(store, time.Minute)
 			s := m.GetOrCreate("s", "a", "")
 			if s == nil {

@@ -132,6 +132,11 @@ This downloads the latest release, checks it against the release's checksums, re
 
 An update can change how the session history is stored. The change only ever goes forward: a newer ELIDA reads what an older one wrote, and an older ELIDA must not be started on a database a newer one has opened. So going back means restoring a backup, not just installing the older command.
 
+If you use Redis, follow the [Redis upgrade steps](configuration.md#upgrading-redis-sessions)
+before updating. Copying `~/.elida` does not back up Redis. For rollback, restore
+the pre-upgrade Redis backup separately and verify outstanding blocks before
+allowing traffic.
+
 **Back up** before you update. Stop ELIDA first, so the database is complete on disk:
 
 ```bash

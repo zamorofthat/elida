@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"elida/internal/config"
@@ -85,8 +86,12 @@ func partitionableRedis(t *testing.T, onlyFirstConnection bool) (addr string, di
 func TestRedisStartupRequiresKillSubscription(t *testing.T) {
 	skipIfNoRedis(t)
 	addr, disconnect := partitionableRedis(t, true)
+	prefix := "elida:subscription:" + uuid.NewString() + ":"
+	client := redis.NewClient(&redis.Options{Addr: getRedisAddr()})
+	defer client.Close()
+	defer client.Del(t.Context(), prefix+migrationSuffix)
 	for _, phase := range []string{"subscribe to Redis kill notifications", "failed to connect to Redis"} {
-		store, err := session.NewRedisStore(session.RedisConfig{Addr: addr}, time.Minute)
+		store, err := session.NewRedisStore(session.RedisConfig{Addr: addr, KeyPrefix: prefix}, time.Minute)
 		if store != nil {
 			_ = store.Close()
 			t.Fatal("started with a broken Redis connection")

@@ -62,6 +62,7 @@ session:
     addr: "localhost:6379"
     password: ""
     db: 0
+    migration_timeout: 5m  # first Redis upgrade, including any wait for another replica
 
   # Derive session identity from the body when neither header supplies it.
   derive_from:
@@ -248,9 +249,39 @@ can admit requests for an active session.
 See [kill acknowledgements](api.md#kill-acknowledgements) before retrying a
 failed control operation.
 
-Upgrade replicas together. Existing keys keep their old expiry until
-rewritten. Review outstanding long and permanent blocks during upgrade.
-ELIDA cannot recover a session that Redis already evicted or expired.
+#### Upgrading Redis sessions
+
+Stop writes on all replicas, back up Redis separately and record outstanding
+blocks before upgrading. Use a dedicated, non-overlapping session key prefix.
+Bring up the new replicas together. An older writer can reintroduce the old
+expiry. Check outstanding blocks before reopening traffic, including after
+a restore. ELIDA cannot recover records already expired or evicted by Redis.
+
+On first startup, one replica scans Redis for sessions under the literal
+key prefix, including records missing from the old index. It reads at most
+64 documents per batch and reindexes killed sessions. Permanent kills lose
+their expiry. Timed kills retain at least the remaining block time. Manager
+cleanup handles kills with no recorded mode or end time. The repair preserves
+the session contents. New session headers must be valid UTF-8.
+
+Other replicas wait for the repair. A renewable 30-second lease allows a
+peer to take over after a crash. Only a completed scan writes a persistent
+marker scoped to the Redis database, session prefix and migration version.
+Subsequent starts check this marker and skip the scan.
+
+Allow `SCAN`, `PTTL`, `PERSIST` and `PEXPIRE` alongside the normal
+transaction, session and pub/sub commands. `SCAN` visits the entire database.
+For large or shared databases, increase `session.redis.migration_timeout`
+(default `5m`, also used for zero) and allow enough time for startup probes.
+The budget includes time waiting for another replica. An unreadable record,
+failed repair or timeout stops startup. Fix the cause and restart. Retrying
+from the beginning is safe.
+
+Restore into an empty namespace. Never overlay legacy keys onto an upgraded
+namespace that still has a completion marker. If older writers ran after the
+upgrade, stop all replicas and remove only the migration marker before
+restarting. Its binary key is the session prefix followed by one NUL byte
+and `kill-ttl:v1`. Check outstanding blocks before allowing traffic.
 
 ## Secrets in Config: `${ENV}` Expansion and Auto Provider Keys
 
