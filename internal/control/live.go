@@ -16,7 +16,7 @@ func (h *Handler) StopStreams() {
 }
 
 func (h *Handler) liveEvents(w http.ResponseWriter, r *http.Request) {
-	if h.live == nil || !h.checkAuth(r) {
+	if h.live == nil || principal(r).Subject == "" {
 		http.Error(w, "authenticated control access required", http.StatusForbidden)
 		return
 	}

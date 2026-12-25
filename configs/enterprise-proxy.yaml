@@ -1,0 +1,55 @@
+# Example for a customer site. Replace the origins and group names before use.
+listen: 127.0.0.1:8080
+backend: http://127.0.0.1:8000
+proxy:
+  auth:
+    enabled: true
+    keys:
+      - name: dev
+        key: "${DEV_PROXY_KEY}"
+session:
+  header: X-Session-ID
+  derive_from:
+    openai_user: false
+control:
+  enabled: true
+  listen: 127.0.0.1:9090
+  auth:
+    enabled: true
+    oidc:
+      enabled: true
+      issuer: https://login.example.org/tenant
+      client_id: elida-east
+      group_roles:
+        audit: viewer
+        operations: operator
+        reviews: approver
+        administrators: admin
+
+fleet:
+  manager_url: https://manager.example.org
+  id: east
+  token_env: EAST_FLEET_TOKEN
+  poll_interval: 15s
+  max_stale: 1m
+
+external_policy:
+  enabled: true
+  endpoint: https://policy.example.org/v1/data/elida/decision
+  token_env: EAST_POLICY_TOKEN
+  timeout: 2s
+
+approvals:
+  enabled: true
+  actions: [session.resume, settings.write]
+  ttl: 5m
+
+policy:
+  enabled: true
+  mode: enforce
+  capture_flagged: false
+storage:
+  enabled: false
+telemetry:
+  enabled: false
+  capture_content: none

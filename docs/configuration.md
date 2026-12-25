@@ -3,6 +3,8 @@
 ELIDA is configured via `configs/elida.yaml` or environment variables. See the
 [proposed 1.x contract](stability.md) for stable settings and experimental exclusions.
 
+The optional [enterprise controls](enterprise-controls.md) guide covers `control.auth.oidc`, `approvals`, `fleet` and `external_policy`. It includes separate manager and customer proxy configurations.
+
 ## Full YAML Reference
 
 ```yaml

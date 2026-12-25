@@ -60,6 +60,7 @@ type WebSocketHandler interface {
 
 // Proxy handles proxying requests to the backend
 type Proxy struct {
+	governance
 	cacheSecret []byte
 	kv          *kvRouter
 
@@ -162,6 +163,9 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 		opt(p)
 	}
 
+	if err := p.initGovernance(); err != nil {
+		return nil, err
+	}
 	// Default telemetry to noop if not provided
 	if p.telemetry == nil {
 		p.telemetry = telemetry.NoopProvider()
@@ -361,6 +365,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	governed := p.config.GovernsInference()
+	if governed && !p.governedEndpoint(w, r, authClient) {
+		return
+	}
+
 	if p.config.Isolation.Enabled {
 		i := p.config.Isolation
 		if (i.Mode != "shared" || i.SessionRisk > 0) && authClient == "" {
@@ -421,6 +430,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = io.NopCloser(bytes.NewReader(requestBody))
 	}
 
+	originalBody := requestBody
+	if governed && !validGovernedBody(requestBody) {
+		http.Error(w, "invalid governed inference body", http.StatusBadRequest)
+		return
+	}
 	if p.config.Isolation.Enabled {
 		var cleanErr error
 		if len(requestBody) >= maxRequestBodySize {
@@ -441,6 +455,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if p.agent != nil && !p.agent.Allow(clientModel) {
+		http.Error(w, "fleet policy unavailable or denied", http.StatusForbidden)
+		return
+	}
 	// Probes carry no conversation: a HEAD request (Claude Code's HEAD
 	// /api/hello before every run) or a model listing (OpenCode's GET
 	// /api/v1/models). There is nothing to scan or record, so they are
@@ -781,6 +799,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if guard != nil {
 			ctx = context.WithValue(ctx, termsKey{}, guard)
 		}
+	}
+	if governed && !p.govern(w, r, sess, authClient, clientModel, backend.Name, originalBody) {
+		return
 	}
 	var route *kvRoute
 	var lab kvLabTrace
