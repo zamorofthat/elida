@@ -55,6 +55,22 @@ func (cfg Config) Validate() error {
 	return nil
 }
 
+// ValidateAndResolveToken validates the configuration and returns the optional
+// bearer token for credential comparisons or client initialization.
+func (cfg Config) ValidateAndResolveToken() (string, error) {
+	if err := cfg.Validate(); err != nil {
+		return "", err
+	}
+	if !cfg.Enabled || cfg.TokenEnv == "" {
+		return "", nil
+	}
+	token := os.Getenv(cfg.TokenEnv)
+	if !tokenValue.MatchString(token) {
+		return "", errors.New("pdp: token_env refers to a missing or invalid bearer token")
+	}
+	return token, nil
+}
+
 // Client can be shared by concurrent request handlers.
 type Client struct {
 	endpoint string
@@ -68,15 +84,9 @@ func New(cfg Config) (*Client, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
-	if err := cfg.Validate(); err != nil {
+	token, err := cfg.ValidateAndResolveToken()
+	if err != nil {
 		return nil, err
-	}
-	var token string
-	if cfg.TokenEnv != "" {
-		token = os.Getenv(cfg.TokenEnv)
-		if !tokenValue.MatchString(token) {
-			return nil, errors.New("pdp: token_env refers to a missing or invalid bearer token")
-		}
 	}
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 2 * time.Second

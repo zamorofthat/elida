@@ -182,7 +182,7 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 				return nil, err
 			}
 		} else {
-			r, err = router.NewSingleBackendRouter(cfg.Backend)
+			r, err = router.NewSingleBackendRouter(cfg.Backend, cfg.Routing.BlockedModels...)
 			if err != nil {
 				return nil, err
 			}
@@ -791,17 +791,29 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx = context.WithValue(ctx, cacheDomainKey{}, domain)
 	}
 	isStreaming := p.isStreamingRequest(r, requestBody)
+	var guard *termsGuard
 	if termsMode != "disabled" && isChatRequest(r, clientFormat) {
-		guard, ok := p.admitTerms(w, r, sess, routedBackend, requestBody, authClient, termsMode, isStreaming)
+		var ok bool
+		guard, ok = p.prepareTerms(w, r, sess, routedBackend, requestBody, authClient, termsMode, isStreaming)
 		if !ok {
 			return
 		}
 		if guard != nil {
+			// KV needs the offer to filter replicas. Governed requests can
+			// only establish terms after policy and approval both succeed.
+			if !p.applyTerms(w, r, sess, guard, !governed) {
+				return
+			}
 			ctx = context.WithValue(ctx, termsKey{}, guard)
 		}
 	}
-	if governed && !p.govern(w, r, sess, authClient, clientModel, backend.Name, originalBody) {
-		return
+	var review bool
+	if governed {
+		var ok bool
+		review, ok = p.inferencePolicy(w, r, sess, authClient, clientModel)
+		if !ok {
+			return
+		}
 	}
 	var route *kvRoute
 	var lab kvLabTrace
@@ -814,12 +826,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "No eligible replica", http.StatusServiceUnavailable)
 				return
 			}
-			if route.backend != backend {
-				sess.MoveRequest(backend.Name, route.backend.Name)
-			}
 			backend = route.backend
 			defer route.release()
 		}
+	}
+	if governed {
+		if !p.admitInference(w, r, sess, authClient, clientModel, backend.Name, originalBody, review) {
+			return
+		}
+		if guard != nil && !p.applyTerms(w, r, sess, guard, true) {
+			return
+		}
+	}
+	if route != nil && backend != routedBackend {
+		sess.MoveRequest(routedBackend.Name, backend.Name)
 	}
 
 	// Record the calls the request carries, parsed once above. Tools the
@@ -880,7 +900,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		prepareBackendHeaders(backendReq.Header, backend)
 	}
 	if reason := p.termsDestination(ctx, sess, backend, backendReq); reason != "" {
-		if backend == routedBackend {
+		// A governed request must never change destinations after approval.
+		if governed || backend == routedBackend {
 			termsError(w, reason)
 			return
 		}
@@ -893,7 +914,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// A skipped pin does not explain a later transport failure.
-	if guard, _ := ctx.Value(termsKey{}).(*termsGuard); guard != nil {
+	if guard != nil {
 		guard.skipped = ""
 	}
 	// Log the request

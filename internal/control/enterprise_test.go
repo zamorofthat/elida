@@ -117,6 +117,53 @@ func TestApprovalForSessionResume(t *testing.T) {
 	}
 }
 
+func TestResumeApprovalOnlyAuthorizesOneKill(t *testing.T) {
+	for name, store := range map[string]session.Store{"memory": session.NewMemoryStore(), "copy": session.NewCopyStore()} {
+		t.Run(name, func(t *testing.T) {
+			m := session.NewManager(store, time.Minute)
+			stale := m.GetOrCreate("s", "backend", "")
+			cfg := approval.Config{Enabled: true, Actions: []string{"session.resume"}}
+			h := New(store, m, WithOIDC(fakeLogin{}), WithApprovals(cfg, approval.New(cfg)))
+			defer h.StopStreams()
+			resume := func(id string) *httptest.ResponseRecorder {
+				return opRequest(h, "operator", "POST", "sessions/s/resume", "", id)
+			}
+			grant := func() string {
+				t.Helper()
+				w := resume("")
+				var pending struct {
+					ID string `json:"approval_id"`
+				}
+				if w.Code != 403 || json.Unmarshal(w.Body.Bytes(), &pending) != nil || pending.ID == "" {
+					t.Fatalf("expected pending approval, got %d %s", w.Code, w.Body.String())
+				}
+				if w = opRequest(h, "approver", "POST", "approvals/"+pending.ID+"/approve", "", ""); w.Code != 200 {
+					t.Fatalf("review failed: %d %s", w.Code, w.Body.String())
+				}
+				return pending.ID
+			}
+			if !m.Kill("s") {
+				t.Fatal("first kill failed")
+			}
+			first, spare := grant(), grant()
+			if resume(first).Code != 200 || !m.Kill("s") {
+				t.Fatal("could not resume and kill the session again")
+			}
+			// An in-flight request from before the first kill can finish late.
+			m.Persist(stale)
+			if w := resume(spare); w.Code != 403 {
+				t.Fatalf("prior approval accepted after second kill: %d %s", w.Code, w.Body.String())
+			}
+			if s, ok := m.Get("s"); !ok || s.GetState() != session.Killed {
+				t.Fatal("second kill was lifted")
+			}
+			if w := resume(grant()); w.Code != 200 {
+				t.Fatalf("current approval refused: %d %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
 func TestFleetChangeNeedsHumanReview(t *testing.T) {
 	t.Setenv("AGENT_KEY", strings.Repeat("x", 40))
 	f, err := fleet.New(fleet.Config{StateFile: filepath.Join(t.TempDir(), "fleet.json"), Agents: []fleet.AgentConfig{{ID: "east", TokenEnv: "AGENT_KEY"}}})

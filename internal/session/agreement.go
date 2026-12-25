@@ -88,6 +88,17 @@ func (m *Manager) ObserveTerms(s *Session, offer, permitted Terms) {
 // CheckTerms binds at most one accepted offer to this session lifetime.
 // The current limits may narrow the original terms, never expand them.
 func (m *Manager) CheckTerms(s *Session, offer, permitted Terms, enforce bool) []LiveEvent {
+	return m.checkTerms(s, offer, permitted, enforce, true)
+}
+
+// PreflightTerms reports enforce-mode denials before asking for external or
+// human review. Success reserves nothing. CheckTerms must recheck under the
+// same lock when admission completes, since another turn may have won.
+func (m *Manager) PreflightTerms(s *Session, offer, permitted Terms) []LiveEvent {
+	return m.checkTerms(s, offer, permitted, true, false)
+}
+
+func (m *Manager) checkTerms(s *Session, offer, permitted Terms, enforce, commit bool) []LiveEvent {
 	lock := m.termsLock(s.ID)
 	lock.Lock()
 	defer lock.Unlock()
@@ -117,6 +128,9 @@ func (m *Manager) CheckTerms(s *Session, offer, permitted Terms, enforce bool) [
 	}
 	var events []LiveEvent
 	accepted := !enforce || len(findings) == 0
+	if !commit && accepted {
+		return nil
+	}
 	if !fresh || accepted {
 		s.mu.Lock()
 		s.Agreement = a

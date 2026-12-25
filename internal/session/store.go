@@ -50,6 +50,16 @@ func (s *MemoryStore) Put(session *Session) {
 	s.sessions[session.ID] = session
 }
 
+// Pin the stored pointer while checking and resuming the reviewed kill.
+// A session replaced during approval must never be written back over its successor.
+func (s *MemoryStore) resumeIfCurrent(sess *Session, resumes uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return s.sessions[sess.ID] == sess && sess.resumeCount == resumes && sess.resumeLocked()
+}
+
 // Delete removes a session
 func (s *MemoryStore) Delete(id string) {
 	s.mu.Lock()

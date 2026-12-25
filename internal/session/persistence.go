@@ -33,6 +33,7 @@ func saveCopy(store dataPutter, s *Session, request bool) {
 		}
 		if request {
 			out.State, out.EndTime, out.Terminated = cur.State, cur.EndTime, cur.Terminated
+			out.ResumeCount = cur.ResumeCount
 			out.KillBlockMode, out.KillBlockDuration = cur.KillBlockMode, cur.KillBlockDuration
 		}
 		// A stale request cannot undo a lifetime restriction.

@@ -157,11 +157,23 @@ func TestAgentPullAndRestart(t *testing.T) {
 	if got.Revision != 3 || !*got.Suspended || got.LastSeen != nil || got.AppliedRevision != 0 {
 		t.Fatalf("bad status after restart %+v", got)
 	}
-	if err := os.WriteFile(c.StateFile, []byte(`[{"id":"alpha","revision":3}]`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := New(c); err == nil {
-		t.Fatal("manager must reject damaged policy state")
+}
+
+func TestInvalidManagerState(t *testing.T) {
+	cfg := managerConfig(t)
+	for _, data := range []string{
+		`[{"id":"alpha","revision":3}]`,
+		`{"policies":[` + openAlpha + `]}`,
+		`{"retired_revision":null,"policies":[` + openAlpha + `]}`,
+		`{"retired_revision":1,"retired_revision":0,"policies":[` + openAlpha + `]}`,
+		`{"retired_revision":1,"policies":[` + openAlpha + `,` + openAlpha + `]}`,
+	} {
+		if err := os.WriteFile(cfg.StateFile, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New(cfg); err == nil {
+			t.Fatalf("manager accepted damaged state %s", data)
+		}
 	}
 }
 
@@ -245,17 +257,95 @@ func TestConcurrentUpdate(t *testing.T) {
 	}
 }
 
-func TestReenrollmentStartsSuspended(t *testing.T) {
+func TestReenrollmentWithRunningAgent(t *testing.T) {
 	cfg := managerConfig(t)
-	m := mustNew(t, cfg)
-	call(t, m.ServeAdmin, "PUT", adminPath, openAlpha, "", 200)
+	// Upgrade a legacy policy array with an already-authorized agent.
+	const legacy = `[{"id":"alpha","revision":7,"suspended":false,"allowed_models":["old"]}]`
+	if err := os.WriteFile(cfg.StateFile, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	original := mustNew(t, cfg)
+	var active atomic.Pointer[Fleet]
+	active.Store(original)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if m := active.Load(); m != nil {
+			m.ServeSync(w, r)
+		} else {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	a := mustNew(t, agentConfig(server.URL))
+	ctx := t.Context()
+	if !a.agent.poll(ctx) || a.agent.current.Revision != 7 || !a.Allow("old") {
+		t.Fatal("legacy policy was not preserved")
+	}
+
 	betaOnly := cfg
 	betaOnly.Agents = betaOnly.Agents[1:]
-	m = mustNew(t, betaOnly)
-	call(t, m.ServeSync, "POST", syncPath, helloAlpha, alphaToken, 401)
-	call(t, m.ServeAdmin, "PUT", adminPath, suspendAlpha, "", 404)
-	got := list(t, mustNew(t, cfg))[0]
-	if !*got.Suspended || got.Revision != 1 {
-		t.Fatal("reenrolled agent inherited old grants")
+	removed := mustNew(t, betaOnly)
+	active.Store(removed)
+	call(t, removed.ServeSync, "POST", syncPath, helloAlpha, alphaToken, 401)
+	call(t, removed.ServeAdmin, "PUT", adminPath, suspendAlpha, "", 404)
+	if a.agent.poll(ctx) || a.Allow("old") {
+		t.Fatal("unenrollment did not revoke access")
+	}
+	mustNew(t, betaOnly) // A second restart must not forget the removed revision.
+	if data, err := os.ReadFile(cfg.StateFile); err != nil || strings.Contains(string(data), "alpha") {
+		t.Fatal("removed agent persisted in state")
+	}
+
+	// Retiring beta's lower revision must not lower the saved maximum.
+	alphaOnly := cfg
+	alphaOnly.Agents = alphaOnly.Agents[:1]
+	mustNew(t, alphaOnly)
+	m := mustNew(t, cfg)
+	active.Store(m)
+	got := list(t, m)[0]
+	if !*got.Suspended || len(got.AllowedModels) != 0 || got.Revision <= 7 {
+		t.Fatalf("expected a fresh suspension above the previous revision, got %+v", got)
+	}
+	if !a.agent.poll(ctx) || a.Allow("old") || a.agent.current.Revision != got.Revision {
+		t.Fatal("running agent did not accept the new suspension")
+	}
+	call(t, m.ServeAdmin, "PUT", adminPath, openAlpha, "", 409)
+	p := got.policy
+	p.Suspended, p.AllowedModels = new(false), []string{"new"}
+	body, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(t, m.ServeAdmin, "PUT", adminPath, string(body), "", 200)
+	restarted := mustNew(t, cfg)
+	active.Store(restarted)
+	if !a.agent.poll(ctx) || !a.Allow("new") || a.Allow("old") {
+		t.Fatal("running agent did not apply the replacement grant")
+	}
+
+	active.Store(nil)
+	if a.agent.poll(ctx) || !a.Allow("new") {
+		t.Fatal("outage changed a fresh grant")
+	}
+	active.Store(original)
+	if a.agent.poll(ctx) || a.Allow("old") || a.Allow("new") {
+		t.Fatal("rollback after outage must close admission")
+	}
+	active.Store(restarted)
+	if !a.agent.poll(ctx) || !a.Allow("new") || a.Allow("old") {
+		t.Fatal("current policy did not restore admission")
+	}
+}
+
+func TestReenrollmentRevisionOverflow(t *testing.T) {
+	cfg := managerConfig(t)
+	const legacy = `[{"id":"alpha","revision":18446744073709551615,"suspended":false,"allowed_models":[]},{"id":"beta","revision":1,"suspended":true,"allowed_models":[]}]`
+	if err := os.WriteFile(cfg.StateFile, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	betaOnly := cfg
+	betaOnly.Agents = betaOnly.Agents[1:]
+	mustNew(t, betaOnly)
+	if _, err := New(cfg); err == nil {
+		t.Fatal("reenrollment must not wrap revisions")
 	}
 }

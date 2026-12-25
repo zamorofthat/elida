@@ -56,15 +56,25 @@ func (f *Fleet) Run(ctx context.Context) {
 // closed. A nonempty model list requires an exact match, including when
 // the request omits a model. An empty list leaves selection to local policy.
 func (f *Fleet) Allow(model string) bool {
+	p, ok := f.activePolicy()
+	return ok && (len(p.AllowedModels) == 0 || slices.Contains(p.AllowedModels, model))
+}
+
+// Active permits a discovery lookup. Each returned model still needs Allow.
+func (f *Fleet) Active() bool {
+	_, ok := f.activePolicy()
+	return ok
+}
+
+func (f *Fleet) activePolicy() (policy, bool) {
 	a := f.agent
 	if a == nil {
-		return true
+		return policy{}, true
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	p := a.current
-	return p.Suspended != nil && !*p.Suspended && time.Now().Before(a.expires) &&
-		(len(p.AllowedModels) == 0 || slices.Contains(p.AllowedModels, model))
+	p := a.current // immutable after publication
+	return p, p.Suspended != nil && !*p.Suspended && time.Now().Before(a.expires)
 }
 
 func (a *agent) invalidate() {
