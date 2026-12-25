@@ -100,6 +100,23 @@ Return HTTP 200 with `{"result":"allow"}`, `{"result":"deny"}` or `{"result":"re
 
 Fleet agents, external policy and mandatory inference review enable a restricted proxy profile. Configure only named proxy keys. Shared keys, trusted-network bypass, WebSocket and model failover are incompatible. Supported calls are JSON POST to `/v1/chat/completions`, `/v1/messages` or `/v1/responses` with an explicit model. Query strings, compressed bodies, ambiguous JSON and other passthrough routes are rejected. Authenticated `GET /v1/models` is answered locally. Use the control listener for probes.
 
+## Validate with Dex and Open Policy Agent
+
+[The opt-in integration test](../cmd/elida/enterprise_interop_test.go) starts ELIDA, [Dex](https://dexidp.io/docs/getting-started/) and [OPA](https://www.openpolicyagent.org/docs/rest-api) on temporary loopback ports. Only the recording model endpoint is simulated. Use trusted native executables for Dex v2.46.1 and OPA v1.23.3. From the checkout that launched your HAR slot, replace the paths and slot number below.
+
+```sh
+ELIDA_TEST_DEX=/absolute/path/to/dex \
+ELIDA_TEST_OPA=/absolute/path/to/opa \
+GOFLAGS='-v -run=^TestEnterpriseDexOPA$' \
+har env run-stage 3 unit-tests
+
+grep -F -- '--- PASS: TestEnterpriseDexOPA ' .har/artifacts/unit-tests/agent-3.log
+```
+
+Check for the explicit pass line. The test skips when both paths are unset. Leave `GOFLAGS` unset for full HAR verification and supply the same executable paths to include this test.
+
+The fixture uses Dex's [password grant](https://dexidp.io/docs/configuration/oauth2/) solely to issue short-lived tokens for disposable accounts. It creates its own certificate and trusts it only in the test processes. It checks role boundaries, stream expiry, review and replay, session kill and resume, and OPA denial, outage and recovery. Validate your own issuer's claims and browser login flow separately.
+
 ## Data residency
 
 Residency depends on where you place each component and which exports you enable. A private proxy alone cannot guarantee regional processing. Treat identifiers and digests as sensitive metadata.
