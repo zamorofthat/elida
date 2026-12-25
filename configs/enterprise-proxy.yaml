@@ -1,5 +1,7 @@
 # Example for a customer site. Replace the origins and group names before use.
 listen: 127.0.0.1:8080
+# This shorthand reads /v1/models without credentials. For a local catalog,
+# use a named backend with explicit models instead.
 backend: http://127.0.0.1:8000
 proxy:
   auth:

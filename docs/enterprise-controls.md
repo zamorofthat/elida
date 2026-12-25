@@ -66,14 +66,18 @@ curl -sS -X PUT -H "Authorization: Bearer $ADMIN_ID_TOKEN" \
   --data-binary @change.json "$manager/control/fleet"
 ```
 
-Retries recheck identity and policy. Keep the same path, query, payload and, for inference, request headers and session. A grant is consumed before execution, even if execution fails. A decision never replays the request automatically. The queue holds up to 1,024 entries per process. The default TTL is five minutes, configurable from one second to one hour. Expiry and restart invalidate grants. Use the **same process** for creation, review and retry, including when sessions use Redis. Separate credential holders operationally. ELIDA cannot tell whether one person holds two distinct credentials.
+Retries recheck identity and policy. Keep the same path, query, payload and, for inference, request headers and session. Inference approval applies only to the selected replica. If routing picks another replica, the retry returns 403 and leaves the grant unused. Request a new review for the new destination or retry the original destination before expiry. A denied or pending turn cannot establish a session agreement. A resume approval applies only to the reviewed kill, even if another operator resumes and kills the same session again.
+
+A grant is consumed before execution, even if execution fails. A decision never replays the request automatically. The queue holds up to 1,024 entries per process. The default TTL is five minutes, configurable from one second to one hour. Expiry and restart invalidate grants. Use the **same process** for creation, review and retry, including when sessions use Redis. Separate credential holders operationally. ELIDA cannot tell whether one person holds two distinct credentials.
 
 ## Fleet behavior
 
-- The configured roster enrolls agents. New agents start suspended at revision 1. A PUT replaces one policy and advances its revision. Concurrent edits using a stale revision return 409. To roll back, submit the previous settings with the current revision.
+- The configured roster enrolls agents. New and returning agents start suspended. The starting revision is 1 until an agent is removed. Later enrollments start above the highest revision retired by that manager. Always read the current revision before editing. A PUT replaces one policy and advances its revision. Concurrent edits using a stale revision return 409. To roll back, submit the previous settings with the current revision.
 - `allowed_models` uses exact case-sensitive names. An empty list removes the fleet model restriction. Use `suspended: true` to stop new admissions. Running streams continue. Local denials always apply.
 - Proxies pull immediately and every 15 seconds by default. GET shows the desired revision, the last applied revision reported by the proxy and the manager's last contact time. Allow another poll for acknowledgement.
 - Before the first valid sync, after explicit rejection, invalid policy, rollback or expiry, admission stops. Transport errors and 5xx responses preserve the last valid policy only until `max_stale`, default four poll intervals. One manager owns the state file. Use a single writer and retain protected backups.
+
+**Manager upgrades.** Back up the state file before upgrading. The manager automatically converts legacy policy arrays to an object containing `policies` and `retired_revision`. Older managers cannot read that format. Retain the backup for rollback and reconcile later changes before restoring traffic. The manager cannot recover revisions for agents removed before migration. If one of those proxies rejects its new enrollment, confirm the manager's suspended policy and restart that proxy to clear its old in-memory revision.
 
 ## Bring your own policy engine
 
@@ -98,7 +102,12 @@ decision := "require_approval" if {
 
 Return HTTP 200 with `{"result":"allow"}`, `{"result":"deny"}` or `{"result":"require_approval"}`. Boolean results and an optional `decision_id` are accepted. A denial returns 403. A missing reviewer queue blocks a required approval. Invalid or missing decisions, redirects, timeouts and service errors produce 503. The default timeout is two seconds. The service cannot override native or fleet denials or waive locally required review. The external decision applies to inference independently of the native policy audit setting.
 
-Fleet agents, external policy and mandatory inference review enable a restricted proxy profile. Configure only named proxy keys. Shared keys, trusted-network bypass, WebSocket and model failover are incompatible. Supported calls are JSON POST to `/v1/chat/completions`, `/v1/messages` or `/v1/responses` with an explicit model. Query strings, compressed bodies, ambiguous JSON and other passthrough routes are rejected. Authenticated `GET /v1/models` is answered locally. Use the control listener for probes.
+Fleet agents, external policy and mandatory inference review enable a restricted proxy profile. Configure only named proxy keys. Shared keys, trusted-network bypass, WebSocket and model failover are incompatible. Supported calls are JSON POST to `/v1/chat/completions`, `/v1/messages` or `/v1/responses` with an explicit model. Query strings, compressed bodies, ambiguous JSON and other passthrough routes are rejected. Use the control listener for probes.
+
+Authenticated `GET /v1/models` lists concrete model IDs after applying the routing blocklist and fleet policy. A closed fleet returns an empty list. Inference still requires its own policy decision.
+
+- For local discovery, configure `backends` with explicit `models`. This also works for one named backend and for providers that require credentials to list models.
+- With the `backend` shorthand in the site example, ELIDA sends a separate GET to the configured backend's `/v1/models`. It sends no client credentials, headers or request body and follows no redirects. Only model IDs from the OpenAI-compatible list are used. If discovery fails, takes over three seconds or exceeds 1 MiB, ELIDA returns 502.
 
 ## Data residency
 

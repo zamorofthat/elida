@@ -7,6 +7,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"elida/internal/approval"
 	"elida/internal/fleet"
 	"elida/internal/pdp"
+	"elida/internal/router"
 	"elida/internal/session"
 )
 
@@ -62,14 +64,7 @@ func (p *Proxy) governedEndpoint(w http.ResponseWriter, r *http.Request, client 
 		return false
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
-		models := p.router.AggregatedModels()
-		visible := models[:0]
-		for _, entry := range models {
-			if p.agent == nil || p.agent.Allow(entry.ID) {
-				visible = append(visible, entry)
-			}
-		}
-		writeModelList(w, visible)
+		p.governedModels(w, r)
 		return false
 	}
 	if r.Method != http.MethodPost || (r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/responses") {
@@ -91,6 +86,69 @@ func (p *Proxy) governedEndpoint(w http.ResponseWriter, r *http.Request, client 
 
 var governedModel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$`)
 
+func (p *Proxy) governedModels(w http.ResponseWriter, r *http.Request) {
+	if p.agent != nil && !p.agent.Active() {
+		writeModelList(w, nil)
+		return
+	}
+	models := p.router.AggregatedModels()
+	// Only the legacy backend: shorthand lacks a local catalog. Never
+	// probe a named or cache-isolated backend to expand its declared list.
+	if !p.config.HasMultiBackend() && !p.config.Isolation.Enabled && len(models) == 0 {
+		var err error
+		models, err = discoverModels(r, p.router.GetDefaultBackend())
+		if err != nil {
+			http.Error(w, "model discovery unavailable", http.StatusBadGateway)
+			return
+		}
+	}
+	visible := models[:0]
+	for _, entry := range models {
+		if governedModel.MatchString(entry.ID) && !p.router.IsModelBlocked(entry.ID) && (p.agent == nil || p.agent.Allow(entry.ID)) {
+			visible = append(visible, entry)
+		}
+	}
+	writeModelList(w, visible)
+}
+
+// Fetch only the validated GET /v1/models route. A fresh request carries
+// no client headers, body or credentials. RoundTrip never follows redirects.
+func discoverModels(r *http.Request, backend *router.Backend) ([]router.ModelInfo, error) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, router.ForwardURL(backend.URL, r.URL).String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := backend.Transport.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New("backend refused model discovery")
+	}
+	const limit = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err != nil || len(body) > limit || json.Unmarshal(body, &list) != nil || list.Data == nil {
+		return nil, errors.New("invalid model catalog")
+	}
+	seen := make(map[string]bool)
+	var models []router.ModelInfo
+	for _, m := range list.Data {
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			models = append(models, router.ModelInfo{ID: m.ID, OwnedBy: backend.Name})
+		}
+	}
+	return models, nil
+}
+
 // Check the original JSON before cache isolation can rewrite its outer object.
 // JSON v2 rejects duplicate names and invalid UTF-8. The router also accepts
 // case-insensitive aliases, which a provider may interpret differently.
@@ -108,14 +166,14 @@ func validGovernedBody(body []byte) bool {
 	return json.Unmarshal(fields["model"], &model) == nil && governedModel.MatchString(model)
 }
 
-func (p *Proxy) govern(w http.ResponseWriter, r *http.Request, s *session.Session, client, model, target string, body []byte) bool {
+func (p *Proxy) inferencePolicy(w http.ResponseWriter, r *http.Request, s *session.Session, client, model string) (review, ok bool) {
 	subject := "client:" + client
-	review := p.config.Approvals.Requires("inference")
+	review = p.config.Approvals.Requires("inference")
 	if p.external != nil {
 		decision, err := p.external.Decide(r.Context(), pdp.Input{Action: "inference", Subject: subject, SessionID: s.ID, Model: model, Method: r.Method, Path: r.URL.Path})
 		if err != nil {
 			http.Error(w, "external policy unavailable", http.StatusServiceUnavailable)
-			return false
+			return false, false
 		}
 		switch decision {
 		case pdp.Allow:
@@ -123,9 +181,14 @@ func (p *Proxy) govern(w http.ResponseWriter, r *http.Request, s *session.Sessio
 			review = true
 		default:
 			http.Error(w, "external policy denied", http.StatusForbidden)
-			return false
+			return false, false
 		}
 	}
+	return review, true
+}
+
+// Bind and consume a grant only after replica selection has finished.
+func (p *Proxy) admitInference(w http.ResponseWriter, r *http.Request, s *session.Session, client, model, target string, body []byte, review bool) bool {
 	// A slow decision must not extend a fleet grant or outlive a session kill.
 	if p.agent != nil && !p.agent.Allow(model) {
 		http.Error(w, "fleet policy unavailable or denied", http.StatusForbidden)
@@ -138,7 +201,7 @@ func (p *Proxy) govern(w http.ResponseWriter, r *http.Request, s *session.Sessio
 	default:
 	}
 	if review || r.Header.Get(approval.Header) != "" {
-		req := approval.Request{Action: "inference", Subject: subject, SessionID: s.ID, Model: model, Target: target}
+		req := approval.Request{Action: "inference", Subject: "client:" + client, SessionID: s.ID, Model: model, Target: target}
 		// Include backend-specific headers in the binding without storing them.
 		headers := r.Header.Clone()
 		headers.Del(approval.Header)

@@ -40,6 +40,25 @@ func TestValidateConfig(t *testing.T) {
 	}
 }
 
+func TestValidateAndResolveToken(t *testing.T) {
+	cfg := Config{Enabled: true, Endpoint: "https://pdp.example", TokenEnv: "ELIDA_TEST_PDP_TOKEN"}
+	t.Setenv(cfg.TokenEnv, "")
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("static validation should not require a token: %v", err)
+	}
+	if _, err := cfg.ValidateAndResolveToken(); err == nil {
+		t.Fatal("accepted missing token")
+	}
+	t.Setenv(cfg.TokenEnv, "policy-token")
+	if token, err := cfg.ValidateAndResolveToken(); err != nil || token != "policy-token" {
+		t.Fatalf("expected resolved token, got error %v", err)
+	}
+	cfg.Enabled = false
+	if token, err := cfg.ValidateAndResolveToken(); err != nil || token != "" {
+		t.Fatalf("disabled policy should ignore token, got error %v", err)
+	}
+}
+
 func TestRejectInvalidTokenConfiguration(t *testing.T) {
 	cfg := Config{Enabled: true, Endpoint: "https://pdp.example", TokenEnv: "secret=value"}
 	if err := cfg.Validate(); err == nil || strings.Contains(err.Error(), "secret") {

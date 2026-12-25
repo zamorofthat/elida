@@ -1,11 +1,6 @@
 package config
 
-import (
-	"errors"
-	"os"
-
-	"elida/internal/pdp"
-)
+import "errors"
 
 // GovernsInference selects the strict HTTP admission path. Control-only
 // deployments retain the existing proxy transports.
@@ -25,7 +20,8 @@ func (c *Config) ValidateEnterprise() error {
 	if err := c.Fleet.Validate(); err != nil {
 		return err
 	}
-	if _, err := pdp.New(c.ExternalPolicy); err != nil {
+	policyToken, err := c.ExternalPolicy.ValidateAndResolveToken()
+	if err != nil {
 		return err
 	}
 	if oidc.Enabled || c.Approvals.Enabled || c.Fleet.IsManager() {
@@ -73,15 +69,12 @@ func (c *Config) ValidateEnterprise() error {
 	}
 	// Never let a policy service, fleet agent or named client hold a credential
 	// accepted for another trust boundary on this instance.
-	keys := []string{auth.APIKey, c.Proxy.Auth.APIKey}
+	keys := []string{auth.APIKey, c.Proxy.Auth.APIKey, policyToken}
 	for _, k := range c.Proxy.Auth.Keys {
 		keys = append(keys, k.Key)
 	}
 	for _, reporter := range c.Control.OutcomeReporters {
 		keys = append(keys, reporter.Key, reporter.ReviewerKey)
-	}
-	if c.ExternalPolicy.Enabled && c.ExternalPolicy.TokenEnv != "" {
-		keys = append(keys, os.Getenv(c.ExternalPolicy.TokenEnv))
 	}
 	seen := map[string]bool{}
 	for _, key := range keys {

@@ -1065,10 +1065,11 @@ func (h *Handler) resumeSession(w http.ResponseWriter, r *http.Request, id strin
 	slog.Info("resume request received", "session_id", id)
 
 	pending := errors.New("approval required")
-	resumed, err := h.manager.ResumeWithCheck(id, func(start time.Time) error {
+	resumed, err := h.manager.ResumeWithCheck(id, func(start time.Time, resumes uint64) error {
 		if h.rules.Requires("session.resume") {
 			req := approval.Request{Action: "session.resume", Subject: principal(r).Subject, SessionID: id}
-			if !h.approvals.Require(w, r, req, nil, start.UTC().Format(time.RFC3339Nano)) {
+			kill := start.UTC().Format(time.RFC3339Nano) + "/" + strconv.FormatUint(resumes, 10)
+			if !h.approvals.Require(w, r, req, nil, kill) {
 				return pending
 			}
 		}

@@ -17,10 +17,18 @@ type status struct {
 	LastSeen        *time.Time `json:"last_seen"`
 }
 
+// A single high-water mark lets us discard removed IDs and grants without
+// ever reusing their revisions, even across multiple manager restarts.
+type snapshot struct {
+	RetiredRevision *uint64  `json:"retired_revision"`
+	Policies        []policy `json:"policies"`
+}
+
 type manager struct {
-	path   string
-	ids    []string
-	tokens map[string]string
+	path            string
+	ids             []string
+	tokens          map[string]string
+	retiredRevision uint64
 
 	mu     sync.Mutex
 	agents map[string]status
@@ -28,38 +36,52 @@ type manager struct {
 
 func loadManager(cfg Config, tokens map[string]string) (*manager, error) {
 	m := &manager{path: cfg.StateFile, tokens: tokens, agents: make(map[string]status)}
-	var stored []policy
+	var stored snapshot
 	file, err := os.Open(m.path)
 	if err == nil {
 		ok := decode(file, maxAgents*maxMessage, &stored)
+		if !ok {
+			// Legacy snapshots contain only the policy array.
+			_, err = file.Seek(0, 0)
+			stored.RetiredRevision = new(uint64)
+			ok = err == nil && decode(file, maxAgents*maxMessage, &stored.Policies)
+		}
 		_ = file.Close()
-		if !ok || len(stored) == 0 || len(stored) > maxAgents {
+		if !ok || stored.RetiredRevision == nil || len(stored.Policies) == 0 || len(stored.Policies) > maxAgents {
 			return nil, errors.New("invalid fleet state file")
 		}
+		m.retiredRevision = *stored.RetiredRevision
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	for _, p := range stored {
+	for _, p := range stored.Policies {
 		if !p.valid() || m.agents[p.ID].Revision != 0 {
 			return nil, errors.New("invalid policy or duplicate ID in fleet state file")
 		}
 		m.agents[p.ID] = status{policy: p}
 	}
+	for id, s := range m.agents {
+		if _, enrolled := tokens[id]; !enrolled {
+			m.retiredRevision = max(m.retiredRevision, s.Revision)
+			delete(m.agents, id)
+		}
+	}
 	for _, a := range cfg.Agents {
 		m.ids = append(m.ids, a.ID)
 		if _, ok := m.agents[a.ID]; !ok {
+			if m.retiredRevision == ^uint64(0) {
+				return nil, errors.New("fleet enrollment revision exhausted")
+			}
 			m.agents[a.ID] = status{policy: policy{
-				ID: a.ID, Revision: 1, Suspended: new(true), AllowedModels: []string{},
+				ID: a.ID, Revision: m.retiredRevision + 1, Suspended: new(true), AllowedModels: []string{},
 			}}
 		}
 	}
-	// Persist the current roster only. An unenrolled agent must not inherit
-	// its old grants if enrolled again later.
 	return m, m.save()
 }
 
-// save atomically replaces a private snapshot. Only the desired policies
-// survive restart. Tokens and agent check-ins are never serialized.
+// save atomically replaces the private snapshot. Tokens, agent check-ins
+// and policies for removed agents are never serialized.
 func (m *manager) save() error {
 	policies := make([]policy, 0, len(m.ids))
 	for _, id := range m.ids {
@@ -70,7 +92,7 @@ func (m *manager) save() error {
 		return err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
-	err = json.NewEncoder(tmp).Encode(policies)
+	err = json.NewEncoder(tmp).Encode(snapshot{RetiredRevision: &m.retiredRevision, Policies: policies})
 	if err == nil {
 		err = tmp.Sync()
 	}

@@ -41,6 +41,39 @@ func TestEnterpriseContract(t *testing.T) {
 	}
 }
 
+func TestExternalPolicyValidation(t *testing.T) {
+	c := defaults()
+	c.Proxy.Auth = ProxyAuthConfig{Enabled: true, Keys: []ProxyAuthKey{{Name: "dev", Key: "proxy-token"}}}
+	c.ExternalPolicy.Enabled = true
+	c.ExternalPolicy.Endpoint = "https://pdp.example"
+	c.ExternalPolicy.TokenEnv = "ELIDA_TEST_PDP_TOKEN"
+
+	// Exercise the same standalone validation as -validate, before proxy startup.
+	for _, tc := range []struct {
+		token   string
+		wantErr string
+	}{
+		{"", "missing or invalid bearer token"},
+		{"bad token", "missing or invalid bearer token"},
+		{"proxy-token", "governance credentials must be distinct"},
+		{"policy-token", ""},
+	} {
+		t.Setenv(c.ExternalPolicy.TokenEnv, tc.token)
+		err := c.Validate().Error()
+		if tc.wantErr == "" {
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("expected %q, got %v", tc.wantErr, err)
+		}
+	}
+	c.ExternalPolicy.Endpoint = "http://pdp.example"
+	if err := c.Validate().Error(); err == nil || !strings.Contains(err.Error(), "endpoint requires HTTPS") {
+		t.Fatalf("invalid policy endpoint: %v", err)
+	}
+}
+
 func TestFleetManagerRequiresIndependentControlAuth(t *testing.T) {
 	c := defaults()
 	t.Setenv("TEST_AGENT_KEY", strings.Repeat("a", 40))

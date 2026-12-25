@@ -142,7 +142,7 @@ var ErrModelBlocked = fmt.Errorf("model is blocked by policy")
 var ErrModelNotAllowed = fmt.Errorf("model not allowed (strict mode enabled)")
 
 // NewSingleBackendRouter creates a router with a single backend (backward compatibility)
-func NewSingleBackendRouter(backendURL string) (*Router, error) {
+func NewSingleBackendRouter(backendURL string, blockedModels ...string) (*Router, error) {
 	parsed, err := url.Parse(backendURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid backend URL: %w", err)
@@ -166,6 +166,7 @@ func NewSingleBackendRouter(backendURL string) (*Router, error) {
 		backends:       map[string]*Backend{"default": backend},
 		defaultBackend: backend,
 		methods:        []string{"default"},
+		blockedModels:  blockedModels,
 	}, nil
 }
 
@@ -194,7 +195,7 @@ func (r *Router) SelectWithModel(req *http.Request, body []byte) (*Backend, stri
 	model := extractModel(body)
 
 	// Check blocklist first (LLM05 - Supply Chain)
-	if model != "" && r.isModelBlocked(model) {
+	if model != "" && r.IsModelBlocked(model) {
 		slog.Warn("model blocked by policy",
 			"model", model,
 			"blocked_models", r.blockedModels,
@@ -241,8 +242,8 @@ func (r *Router) SelectWithModel(req *http.Request, body []byte) (*Backend, stri
 	return r.defaultBackend, model, nil
 }
 
-// isModelBlocked checks if a model matches any blocked pattern
-func (r *Router) isModelBlocked(model string) bool {
+// IsModelBlocked applies the same blocklist to routing and discovery.
+func (r *Router) IsModelBlocked(model string) bool {
 	for _, pattern := range r.blockedModels {
 		matched, err := filepath.Match(pattern, model)
 		if err != nil {
