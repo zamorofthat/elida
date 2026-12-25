@@ -155,16 +155,25 @@ func (s *RedisStore) GetContext(ctx context.Context, id string) (*Session, error
 	if err != nil {
 		return nil, err
 	}
-	var sd sessionData
+	sd, err := decodeRedisSession(id, data)
+	if err != nil {
+		return nil, err
+	}
+	return s.sessionFromData(sd), nil
+}
+
+// Reads and WATCH retries must use the original key, even when JSON
+// replaced invalid bytes in a legacy ID.
+func decodeRedisSession(id string, data []byte) (*sessionData, error) {
+	var sd *sessionData
 	if err := json.Unmarshal(data, &sd); err != nil {
 		return nil, err
 	}
-	if !matchesStoredID(id, sd.ID) {
+	if sd == nil || !matchesStoredID(id, sd.ID) {
 		return nil, fmt.Errorf("stored Redis session ID does not match key")
 	}
-	// Manager cleanup must address the original key, even for legacy IDs.
 	sd.ID = id
-	return s.sessionFromData(&sd), nil
+	return sd, nil
 }
 
 // Put stores a session
@@ -202,7 +211,7 @@ func remainingBlockTTL(until, now time.Time) time.Duration {
 
 // WATCH guards the whole read/merge/write, including across ELIDA replicas.
 func (s *RedisStore) update(id string, fn func(*sessionData) *sessionData) error {
-	if !utf8.ValidString(id) || id == killMigrationID || id == "_index" {
+	if id == killMigrationID || id == "_index" {
 		return fmt.Errorf("invalid Redis session ID")
 	}
 	ctx := context.Background()
@@ -212,7 +221,8 @@ func (s *RedisStore) update(id string, fn func(*sessionData) *sessionData) error
 			raw, err := tx.Get(ctx, key).Bytes()
 			var cur *sessionData
 			if err == nil {
-				if err = json.Unmarshal(raw, &cur); err != nil {
+				cur, err = decodeRedisSession(id, raw)
+				if err != nil {
 					return err
 				}
 			} else if err != redis.Nil {
@@ -222,7 +232,13 @@ func (s *RedisStore) update(id string, fn func(*sessionData) *sessionData) error
 			if next == nil {
 				return nil
 			}
-			if cur != nil && cur.StartTime.Equal(next.StartTime) {
+			// A legacy ID can finish its existing lifetime, but may never
+			// create a session or start a new lifetime under the same key.
+			sameLifetime := cur != nil && cur.StartTime.Equal(next.StartTime)
+			if next.ID != id || (!sameLifetime && !utf8.ValidString(id)) {
+				return fmt.Errorf("invalid Redis session ID")
+			}
+			if sameLifetime {
 				next.ResumeCount = cur.ResumeCount
 				if cur.State == Killed && next.State == Active {
 					next.ResumeCount++

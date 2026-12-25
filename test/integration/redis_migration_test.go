@@ -325,6 +325,88 @@ func TestRedisLegacySessionIDEncoding(t *testing.T) {
 	}
 }
 
+func TestRedisLegacyTimeoutPersists(t *testing.T) {
+	skipIfNoRedis(t)
+	ctx := t.Context()
+	c := redis.NewClient(&redis.Options{Addr: getRedisAddr()})
+	defer c.Close()
+	prefix := "elida:migration:" + uuid.NewString() + ":"
+	const id = "idle\xff"
+	key, sibling, index := prefix+id, prefix+string([]rune(id)), prefix+"_index"
+	defer c.Del(ctx, key, sibling, index, prefix+migrationSuffix)
+	start := time.Now().UTC().Add(-time.Hour)
+	raw, marshalErr := json.Marshal(map[string]any{"id": id, "state": session.Active, "start_time": start, "last_activity": start})
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	if err := c.Set(ctx, key, raw, 5*time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SAdd(ctx, index, id).Err(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := session.NewRedisStore(session.RedisConfig{Addr: getRedisAddr(), KeyPrefix: prefix}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Write back the timed-out copy just as the manager does. The next
+	// idle scan must not find another active copy of the same lifetime.
+	active := store.List(session.ActiveFilter)
+	if len(active) != 1 || active[0].ID != id {
+		t.Fatal("legacy session missing from active index")
+	}
+	s := active[0]
+	s.SetState(session.TimedOut)
+	store.Put(s)
+	if got := store.Count(session.ActiveFilter); got != 0 {
+		t.Errorf("next idle scan still sees %d active sessions", got)
+	}
+	saved, err := store.GetContext(ctx, id)
+	if err != nil || saved == nil || saved.GetState() != session.TimedOut || saved.EndTime == nil ||
+		!saved.EndTime.Equal(*s.EndTime) || !saved.StartTime.Equal(start) {
+		t.Errorf("timeout not persisted on the original key: %v", err)
+	}
+	m := session.NewManager(store, time.Minute)
+	exports := 0
+	m.SetSessionEndCallback(func(ended *session.Session) {
+		if ended.ID != id || ended.GetState() != session.TimedOut {
+			t.Error("exported the wrong session or state")
+		}
+		exports++
+	})
+	m.DrainActiveSessions()
+	m.DrainActiveSessions()
+	if exports != 1 {
+		t.Errorf("got %d end callbacks, want 1", exports)
+	}
+	if _, err := m.Acquire(id, "b", ""); err == nil {
+		t.Error("reused an invalid ID for a new lifetime")
+	}
+	if n, err := c.Exists(ctx, sibling).Result(); err != nil || n != 0 {
+		t.Error("wrote a key with the replacement character", n, err)
+	}
+
+	// A stale copy must not overwrite a different record or recreate a
+	// legacy key after it expires.
+	other := strings.Replace(string(raw), "idle", "other", 1)
+	if err := c.Set(ctx, key, other, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	store.Put(s)
+	if got, err := c.Get(ctx, key).Result(); err != nil || got != other {
+		t.Error("overwrote mismatched record", got, err)
+	}
+	if err := c.Del(ctx, key).Err(); err != nil {
+		t.Fatal(err)
+	}
+	store.Put(s)
+	if n, err := c.Exists(ctx, key).Result(); err != nil || n != 0 {
+		t.Error("recreated an expired legacy key", n, err)
+	}
+}
+
 func TestRedisLegacyMigrationLease(t *testing.T) {
 	skipIfNoRedis(t)
 	ctx := t.Context()
