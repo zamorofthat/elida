@@ -15,8 +15,12 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"elida/internal/approval"
 	"elida/internal/correlation"
+	"elida/internal/fleet"
 	"elida/internal/framework"
+	"elida/internal/identity"
+	"elida/internal/pdp"
 )
 
 // envRefPattern matches ${IDENTIFIER} references in config values.
@@ -59,8 +63,11 @@ func autoBackendKey(name, typ string) (string, string) {
 
 // Config holds all configuration for ELIDA
 type Config struct {
-	Isolation IsolationConfig `yaml:"cache_isolation"`
-	KV        KVConfig        `yaml:"kv_routing"`
+	Approvals      approval.Config `yaml:"approvals,omitempty"`
+	ExternalPolicy pdp.Config      `yaml:"external_policy,omitempty"`
+	Fleet          fleet.Config    `yaml:"fleet,omitempty"`
+	Isolation      IsolationConfig `yaml:"cache_isolation"`
+	KV             KVConfig        `yaml:"kv_routing"`
 
 	Listen          string                   `yaml:"listen"`
 	Backend         string                   `yaml:"backend"`  // Single backend (backward compat)
@@ -660,9 +667,10 @@ type ControlConfig struct {
 
 // ControlAuthConfig holds control API authentication settings
 type ControlAuthConfig struct {
-	Enabled       bool   `yaml:"enabled"`
-	APIKey        string `yaml:"api_key"`        // API key for Bearer token auth
-	AllowInsecure bool   `yaml:"allow_insecure"` // Allow non-loopback without auth
+	OIDC          identity.Config `yaml:"oidc,omitempty"`
+	Enabled       bool            `yaml:"enabled"`
+	APIKey        string          `yaml:"api_key"`        // API key for Bearer token auth
+	AllowInsecure bool            `yaml:"allow_insecure"` // Allow non-loopback without auth
 }
 
 // LoggingConfig holds logging configuration
@@ -1843,7 +1851,10 @@ func (c *Config) Validate() *ValidationResult {
 	}
 
 	// Control API auth
-	if c.Control.Auth.Enabled && c.Control.Auth.APIKey == "" {
+	if err := c.ValidateEnterprise(); err != nil {
+		errors = append(errors, ValidationError{Field: "enterprise", Message: err.Error()})
+	}
+	if c.Control.Auth.Enabled && c.Control.Auth.APIKey == "" && !c.Control.Auth.OIDC.Enabled {
 		errors = append(errors, ValidationError{
 			Field:   "control.auth.api_key",
 			Message: "API key required when auth is enabled",

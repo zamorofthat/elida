@@ -187,6 +187,7 @@ See the [proposed 1.x compatibility contract](docs/stability.md) for the public 
 | [Voice Sessions](docs/voice.md) | WebSocket and voice session support |
 | [Deployment](docs/deployment.md) | Deployment strategies |
 | [Enterprise Deployment](docs/enterprise-deployment.md) | Kubernetes, Helm, fleet management |
+| [Enterprise Controls](docs/enterprise-controls.md) | Experimental OIDC, RBAC, approvals, fleet sync, external policy and data residency |
 | [Security Controls](docs/security-controls.md) | OWASP/NIST mappings for auditors |
 | [Docker](docs/docker.md) | Docker-specific documentation |
 

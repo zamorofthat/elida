@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"elida/internal/approval"
 	"elida/internal/cli"
 	"elida/internal/config"
 	"elida/internal/control"
@@ -31,6 +32,8 @@ import (
 	"elida/internal/decision/runner"
 	"elida/internal/decision/scheduler"
 	"elida/internal/fingerprint"
+	"elida/internal/fleet"
+	"elida/internal/identity"
 	"elida/internal/instruction"
 	"elida/internal/instructionstore"
 	"elida/internal/panel"
@@ -49,8 +52,11 @@ var Version = "dev"
 // app holds all shared state for the ELIDA application.
 // This replaces forward-declared variables and makes dependencies explicit.
 type app struct {
-	cfg        *config.Config
-	configPath string
+	approvals    *approval.Queue
+	oidc         *identity.Verifier
+	fleetManager *fleet.Fleet
+	cfg          *config.Config
+	configPath   string
 
 	store      session.Store
 	redisStore *session.RedisStore
@@ -176,6 +182,12 @@ func main() {
 		"session_store", cfg.Session.Store,
 	)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := a.initEnterprise(ctx); err != nil {
+		slog.Error("enterprise initialization failed", "error", err)
+		os.Exit(1)
+	}
 	a.initSessionStore()
 	a.initSQLiteStorage()
 	a.initRedactor()
@@ -190,8 +202,6 @@ func main() {
 	a.logCorrelationSummary()
 
 	// Start session manager (handles timeouts, cleanup)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	go a.manager.Run(ctx)
 
 	// Enforce storage retention: one sweep now, then one per interval.
@@ -205,6 +215,9 @@ func main() {
 	}
 
 	a.initProxy()
+	if a.cfg.Fleet.IsAgent() {
+		go a.proxyHandler.RunFleet(ctx)
+	}
 	a.initWebSocket()
 	a.initSettings()
 	// settings.yaml's decision section, through the same mapping a settings
@@ -1248,9 +1261,37 @@ func (a *app) initInstructionIntegrity() {
 	)
 }
 
+// initEnterprise fails before either listener starts. The proxy and control
+// handlers must share the same process-local queue.
+func (a *app) initEnterprise(ctx context.Context) error {
+	if err := a.cfg.ValidateEnterprise(); err != nil {
+		return err
+	}
+	var err error
+	if c := a.cfg.Control.Auth.OIDC; c.Enabled {
+		a.oidc, err = identity.New(ctx, c)
+		if err != nil {
+			return err
+		}
+	}
+	if a.cfg.Fleet.IsManager() {
+		a.fleetManager, err = fleet.New(a.cfg.Fleet)
+		if err != nil {
+			return err
+		}
+	}
+	if a.approvals = approval.New(a.cfg.Approvals); a.approvals != nil {
+		go a.approvals.Run(ctx)
+	}
+	return nil
+}
+
 func (a *app) initProxy() {
 	var err error
 	var proxyOpts []proxy.ProxyOption
+	if a.approvals != nil {
+		proxyOpts = append(proxyOpts, proxy.WithApprovals(a.approvals))
+	}
 	if a.tp != nil {
 		proxyOpts = append(proxyOpts, proxy.WithTelemetry(a.tp))
 	}
@@ -1388,6 +1429,15 @@ func (a *app) initSettings() {
 
 func (a *app) initControlAPI() {
 	var controlOpts []control.Option
+	if a.oidc != nil {
+		controlOpts = append(controlOpts, control.WithOIDC(a.oidc))
+	}
+	if a.approvals != nil {
+		controlOpts = append(controlOpts, control.WithApprovals(a.cfg.Approvals, a.approvals))
+	}
+	if a.fleetManager != nil {
+		controlOpts = append(controlOpts, control.WithFleetManager(a.fleetManager))
+	}
 	if a.sqliteStore != nil {
 		controlOpts = append(controlOpts, control.WithHistory(a.sqliteStore))
 	}

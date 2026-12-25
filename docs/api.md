@@ -4,6 +4,8 @@ The control API defaults to `127.0.0.1:9090`. Home installations use
 `127.0.0.1:9421`. See the [proposed 1.x operation list](stability.md#control-api-operations)
 before building a client. Experimental fields can appear inside stable responses.
 
+[Experimental enterprise controls](enterprise-controls.md) add OIDC roles, approval requests and fleet management. The guide includes the required credentials and request examples for `/control/approvals`, `/control/fleet` and `/control/fleet/sync`.
+
 ## Dashboard
 
 Open `http://localhost:9090/` in your browser for the web dashboard.

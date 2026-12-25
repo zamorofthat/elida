@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"elida/internal/approval"
 	"elida/internal/config"
 	"elida/internal/correlation"
 	"elida/internal/dashboard"
@@ -175,6 +176,7 @@ type DecisionConfigurer interface {
 
 // Handler handles control API requests
 type Handler struct {
+	access
 	live          *session.LiveFeed
 	streamCtx     context.Context
 	stopStreams   context.CancelFunc
@@ -311,7 +313,7 @@ func New(store session.Store, manager *session.Manager, opts ...Option) *Handler
 	h.mux.HandleFunc("/control/health", h.handleHealth)
 	h.mux.HandleFunc("/control/ready", h.handleReady)
 	h.mux.HandleFunc("/control/stats", h.handleStats)
-	if h.authEnabled && h.apiKey != "" && manager != nil {
+	if h.authEnabled && (h.apiKey != "" || h.oidc != nil) && manager != nil {
 		h.live = manager.EnableLive()
 		if h.policyEngine != nil {
 			h.policyEngine.SetRiskObserver(h.live.RiskChanged)
@@ -356,9 +358,16 @@ func New(store session.Store, manager *session.Manager, opts ...Option) *Handler
 	h.mux.HandleFunc("/control/events/{id}", h.handleSessionEvents)
 
 	// Settings endpoints (layered config)
-	h.mux.HandleFunc("/control/settings", h.handleSettings)
+	h.mux.HandleFunc("/control/settings", h.guardWrites("settings.write", h.handleSettings))
+	if h.approvals != nil {
+		h.mux.HandleFunc("/control/approvals", h.handleApprovals)
+		h.mux.HandleFunc("/control/approvals/{id}/{decision}", h.handleApprovals)
+	}
+	if h.fleet != nil {
+		h.mux.HandleFunc("/control/fleet", h.guardWrites("fleet.write", h.fleet.ServeAdmin))
+	}
 	h.mux.HandleFunc("/control/settings/defaults", h.handleSettingsDefaults)
-	h.mux.HandleFunc("/control/settings/local", h.handleSettingsLocal)
+	h.mux.HandleFunc("/control/settings/local", h.guardWrites("settings.write", h.handleSettingsLocal))
 	h.mux.HandleFunc("/control/settings/diff", h.handleSettingsDiff)
 
 	// Instruction file integrity
@@ -612,13 +621,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, "+approval.Header)
 
 	if r.Method == "OPTIONS" {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
+	// Agent credentials work only on this sync endpoint.
+	if h.fleet != nil && r.URL.Path == "/control/fleet/sync" {
+		h.fleet.ServeSync(w, r)
+		return
+	}
 	// Reporter credentials authorize only these exact paths. All other
 	// control routes keep the existing administrator check below.
 	switch r.URL.Path {
@@ -636,14 +650,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// join them — an exempt route that reports state is an oracle for
 	// anyone who can reach the port.
 	if h.authEnabled && strings.HasPrefix(r.URL.Path, "/control/") && !probeRoute(r.URL.Path) {
-		if !h.checkAuth(r) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="ELIDA Control API"`)
-			writeJSON(w, http.StatusUnauthorized, map[string]string{
-				"error":   "unauthorized",
-				"message": "Valid API key required. Use 'Authorization: Bearer <api_key>' header.",
-			})
-			return
-		}
+		h.serveAuthorized(w, r)
+		return
 	}
 
 	h.mux.ServeHTTP(w, r)
@@ -651,6 +659,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // checkAuth verifies the request has a valid API key using constant-time comparison
 func (h *Handler) checkAuth(r *http.Request) bool {
+	if h.apiKey == "" {
+		return false
+	}
 	// Check Authorization header (Bearer token)
 	authHeader := r.Header.Get("Authorization")
 	if authHeader != "" {
@@ -1053,7 +1064,14 @@ func (h *Handler) unpinSession(w http.ResponseWriter, id string) {
 func (h *Handler) resumeSession(w http.ResponseWriter, r *http.Request, id string) {
 	slog.Info("resume request received", "session_id", id)
 
+	pending := errors.New("approval required")
 	resumed, err := h.manager.ResumeWithCheck(id, func(start time.Time) error {
+		if h.rules.Requires("session.resume") {
+			req := approval.Request{Action: "session.resume", Subject: principal(r).Subject, SessionID: id}
+			if !h.approvals.Require(w, r, req, nil, start.UTC().Format(time.RFC3339Nano)) {
+				return pending
+			}
+		}
 		client, _, named := strings.Cut(id, ":")
 		if named && h.historyStore != nil {
 			for _, reporter := range h.outcomeReporters {
@@ -1064,6 +1082,9 @@ func (h *Handler) resumeSession(w http.ResponseWriter, r *http.Request, id strin
 		}
 		return nil
 	})
+	if errors.Is(err, pending) {
+		return
+	}
 	if err != nil {
 		if errors.Is(err, session.ErrSessionStore) || errors.Is(err, session.ErrSessionChanged) {
 			writeSessionError(w, err)
