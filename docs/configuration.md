@@ -199,9 +199,11 @@ count, per-tool call counts and the tool-call projection (tool name, type,
 request ID and timestamp of the last 100 calls), failed backends, the
 WebSocket flag and frame-counter fields, and both shadow lists
 (`semantic_shadow`, `correlation_shadow`, at most 50 entries each, newest
-first). The frame-counter fields (`frame_count`, `text_frames`,
-`binary_frames`) are carried but are currently always zero: nothing in the
-proxy increments them. A value is typically a few KB. The worst case is
+first). The frame counters (`frame_count`, `text_frames`, `binary_frames`)
+count messages read by the proxy in both directions, including those
+subsequently blocked by policy.
+
+A value is typically a few KB. The worst case is
 roughly 70 KB: about 30 KB for 50 semantic shadow entries, 24 KB for 50
 correlation shadow entries and 15.5 KB for 100 tool-call records (measured
 with full-length decision IDs and 64-character model checksums).
@@ -222,10 +224,12 @@ deliveries that recorded nothing, so at most one write per recorded shadow
 decision), and every 5 minutes for requests still in flight.
 
 Redis uses `WATCH` and a transaction to update each session. Concurrent
-request saves merge changes to request counts, bytes, tokens and cache
-accounting. They preserve the stored lifecycle, including a concurrent
-kill or termination. Other fields, including the two shadow lists, can
-still lose concurrent changes. Run all replicas on the same version.
+request saves merge changes to request counts, bytes, tokens, WebSocket
+frame counts and cache accounting. They preserve the stored lifecycle,
+including a concurrent kill or termination. A WebSocket save preserves
+the routing pin and tool history recorded by HTTP requests sharing the
+same session. Concurrent HTTP saves can still overwrite other fields,
+including the two shadow lists. Run all replicas on the same version.
 
 Active session keys expire `session.timeout` plus five minutes after the
 last write. A kill stores its effective mode and duration, including any

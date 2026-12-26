@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,7 +43,7 @@ type Handler struct {
 	onVoiceSessionEnd   VoiceSessionCallback
 
 	// Track voice session managers per WebSocket session
-	voiceManagers   map[string]*VoiceSessionManager
+	voiceManagers   map[string][]*VoiceSessionManager
 	voiceManagersMu sync.RWMutex
 }
 
@@ -67,7 +69,7 @@ func NewHandler(cfg *config.WebSocketConfig, sessionHeader string, manager *sess
 		manager:       manager,
 		router:        router,
 		controlParser: NewSessionControlParserFor(customPatterns, cfg.VoiceSessions.Protocols),
-		voiceManagers: make(map[string]*VoiceSessionManager),
+		voiceManagers: make(map[string][]*VoiceSessionManager),
 	}
 }
 
@@ -113,22 +115,34 @@ func IsWebSocketRequest(r *http.Request) bool {
 	return hasUpgrade && isWebSocket
 }
 
-// GetVoiceManager returns the voice session manager for a WebSocket session
-func (h *Handler) GetVoiceManager(sessionID string) *VoiceSessionManager {
+// VoiceParentIDs lists each session once even when several sockets share it.
+func (h *Handler) VoiceParentIDs() []string {
 	h.voiceManagersMu.RLock()
 	defer h.voiceManagersMu.RUnlock()
-	return h.voiceManagers[sessionID]
+	return slices.Collect(maps.Keys(h.voiceManagers))
 }
 
-// ListVoiceManagers returns all active voice session managers
-func (h *Handler) ListVoiceManagers() map[string]*VoiceSessionManager {
+func (h *Handler) managersFor(id string) []*VoiceSessionManager {
 	h.voiceManagersMu.RLock()
 	defer h.voiceManagersMu.RUnlock()
-	result := make(map[string]*VoiceSessionManager, len(h.voiceManagers))
-	for k, v := range h.voiceManagers {
-		result[k] = v
+	return slices.Clone(h.voiceManagers[id])
+}
+
+// Each socket owns its calls. Disconnecting removes only its own manager.
+func (h *Handler) registerVoiceManager(id string, mgr *VoiceSessionManager) func() {
+	h.voiceManagersMu.Lock()
+	h.voiceManagers[id] = append(h.voiceManagers[id], mgr)
+	h.voiceManagersMu.Unlock()
+	return func() {
+		h.voiceManagersMu.Lock()
+		defer h.voiceManagersMu.Unlock()
+		remaining := slices.DeleteFunc(h.voiceManagers[id], func(m *VoiceSessionManager) bool { return m == mgr })
+		if len(remaining) == 0 {
+			delete(h.voiceManagers, id)
+		} else {
+			h.voiceManagers[id] = remaining
+		}
 	}
-	return result
 }
 
 // VoiceSessionInfo contains information about a voice session for API responses
@@ -156,29 +170,16 @@ type VoiceSessionInfo struct {
 
 // ListVoiceSessions returns all voice sessions for a WebSocket session
 func (h *Handler) ListVoiceSessions(sessionID string) []VoiceSessionInfo {
-	h.voiceManagersMu.RLock()
-	mgr := h.voiceManagers[sessionID]
-	h.voiceManagersMu.RUnlock()
-
-	if mgr == nil {
+	managers := h.managersFor(sessionID)
+	if len(managers) == 0 {
 		return nil
 	}
-
-	sessions := mgr.ListSessions()
-	history := mgr.ListHistory()
-
-	result := make([]VoiceSessionInfo, 0, len(sessions)+len(history))
-
-	// Add active sessions
-	for _, vs := range sessions {
-		result = append(result, voiceSessionToInfo(vs))
+	result := make([]VoiceSessionInfo, 0)
+	for _, mgr := range managers {
+		for _, vs := range mgr.allSessions() {
+			result = append(result, voiceSessionToInfo(vs))
+		}
 	}
-
-	// Add historical sessions
-	for _, vs := range history {
-		result = append(result, voiceSessionToInfo(vs))
-	}
-
 	return result
 }
 
@@ -217,65 +218,47 @@ func voiceSessionToInfo(vs *VoiceSession) VoiceSessionInfo {
 
 // GetVoiceSession returns a specific voice session
 func (h *Handler) GetVoiceSession(sessionID, voiceSessionID string) *VoiceSession {
-	h.voiceManagersMu.RLock()
-	mgr := h.voiceManagers[sessionID]
-	h.voiceManagersMu.RUnlock()
-
-	if mgr == nil {
-		return nil
-	}
-
-	if vs, ok := mgr.GetSession(voiceSessionID); ok {
-		return vs
-	}
-
-	// Check history
-	for _, vs := range mgr.ListHistory() {
-		if vs.ID == voiceSessionID {
+	for _, mgr := range h.managersFor(sessionID) {
+		if vs, ok := mgr.GetSession(voiceSessionID); ok {
 			return vs
 		}
+		for _, vs := range mgr.ListHistory() {
+			if vs.ID == voiceSessionID {
+				return vs
+			}
+		}
 	}
-
 	return nil
 }
 
 // EndVoiceSession ends a voice session (BYE)
 func (h *Handler) EndVoiceSession(sessionID, voiceSessionID, reason string) bool {
-	h.voiceManagersMu.RLock()
-	mgr := h.voiceManagers[sessionID]
-	h.voiceManagersMu.RUnlock()
-
-	if mgr == nil {
-		return false
+	for _, mgr := range h.managersFor(sessionID) {
+		if mgr.EndSession(voiceSessionID, reason) {
+			return true
+		}
 	}
-
-	return mgr.EndSession(voiceSessionID, reason)
+	return false
 }
 
 // HoldVoiceSession puts a voice session on hold
 func (h *Handler) HoldVoiceSession(sessionID, voiceSessionID string) bool {
-	h.voiceManagersMu.RLock()
-	mgr := h.voiceManagers[sessionID]
-	h.voiceManagersMu.RUnlock()
-
-	if mgr == nil {
-		return false
+	for _, mgr := range h.managersFor(sessionID) {
+		if mgr.HoldSession(voiceSessionID) {
+			return true
+		}
 	}
-
-	return mgr.HoldSession(voiceSessionID)
+	return false
 }
 
 // ResumeVoiceSession resumes a voice session from hold
 func (h *Handler) ResumeVoiceSession(sessionID, voiceSessionID string) bool {
-	h.voiceManagersMu.RLock()
-	mgr := h.voiceManagers[sessionID]
-	h.voiceManagersMu.RUnlock()
-
-	if mgr == nil {
-		return false
+	for _, mgr := range h.managersFor(sessionID) {
+		if mgr.ResumeSession(voiceSessionID) {
+			return true
+		}
 	}
-
-	return mgr.ResumeSession(voiceSessionID)
+	return false
 }
 
 // ServeHTTP handles the WebSocket upgrade and proxying
@@ -330,11 +313,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sess.SetWebSocket()
 	sess.Touch()
-	// LastActivity, IsWebSocket and the other state recorded on this live
-	// struct for the whole connection are written back when it ends (Redis
-	// returns copies). TrackRequest also lets the manager write them
-	// periodically meanwhile and keeps the idle-timeout check off the session.
-	// (The frame-counter fields exist on Session but nothing increments them.)
+	// Save connection activity and frame counts periodically and on close.
+	// Tracking also prevents idle timeout while the socket is open.
 	defer h.manager.TrackRequest(sess)()
 
 	// Check if session was killed
@@ -365,19 +345,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				slog.Info("voice session started",
 					"ws_session_id", sess.ID,
 					"voice_session_id", vs.ID,
-					"protocol", vs.Metadata["protocol"],
+					"protocol", vs.Snapshot().Metadata["protocol"],
 				)
 				if h.onVoiceSessionStart != nil {
 					h.onVoiceSessionStart(sess, vs)
 				}
 			},
 			func(vs *VoiceSession) {
+				snap := vs.Snapshot()
 				slog.Info("voice session ended",
 					"ws_session_id", sess.ID,
 					"voice_session_id", vs.ID,
 					"duration_ms", vs.Duration().Milliseconds(),
-					"audio_duration_ms", vs.AudioDurationMs,
-					"turns", vs.TurnCount,
+					"audio_duration_ms", snap.AudioDurationMs,
+					"turns", snap.TurnCount,
 				)
 				if h.onVoiceSessionEnd != nil {
 					h.onVoiceSessionEnd(sess, vs)
@@ -385,17 +366,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 		)
 
-		// Register voice manager
-		h.voiceManagersMu.Lock()
-		h.voiceManagers[sess.ID] = voiceMgr
-		h.voiceManagersMu.Unlock()
-
-		// Cleanup on exit
-		defer func() {
-			h.voiceManagersMu.Lock()
-			delete(h.voiceManagers, sess.ID)
-			h.voiceManagersMu.Unlock()
-		}()
+		defer h.registerVoiceManager(sess.ID, voiceMgr)()
 	}
 
 	slog.Info("websocket upgrade request",
@@ -503,13 +474,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		voiceStats = voiceMgr.Stats()
 	}
 
+	snapshot := sess.Snapshot()
 	slog.Info("websocket connection closed",
 		"session_id", sess.ID,
-		"frame_count", sess.FrameCount,
-		"text_frames", sess.TextFrames,
-		"binary_frames", sess.BinaryFrames,
-		"bytes_in", sess.BytesIn,
-		"bytes_out", sess.BytesOut,
+		"frame_count", snapshot.FrameCount,
+		"text_frames", snapshot.TextFrames,
+		"binary_frames", snapshot.BinaryFrames,
+		"bytes_in", snapshot.BytesIn,
+		"bytes_out", snapshot.BytesOut,
 		"voice_sessions_completed", voiceStats.CompletedSessions,
 		"total_audio_duration_ms", voiceStats.TotalAudioDurationMs,
 	)
@@ -703,13 +675,14 @@ func (h *Handler) processSessionControl(voiceMgr *VoiceSessionManager, data []by
 			vs.SetMetadata("protocol", msg.Protocol)
 			vs.SetMetadata("invite_event", msg.RawEvent)
 
-			// Extract common fields
+			vs.mu.Lock()
 			if model, ok := msg.Metadata["model"]; ok {
 				vs.Model = model
 			}
 			if voice, ok := msg.Metadata["voice"]; ok {
 				vs.Voice = voice
 			}
+			vs.mu.Unlock()
 		}
 
 	case ControlOK:

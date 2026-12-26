@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,11 +12,13 @@ import (
 	"github.com/coder/websocket"
 
 	"elida/internal/config"
+	"elida/internal/control"
 	ws "elida/internal/websocket"
 )
 
-func TestWebSocketNamedClientIsolation(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func websocketIdentityEcho(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			t.Error(err)
@@ -32,6 +35,10 @@ func TestWebSocketNamedClientIsolation(t *testing.T) {
 			}
 		}
 	}))
+}
+
+func TestWebSocketNamedClientIsolation(t *testing.T) {
+	backend := websocketIdentityEcho(t)
 	defer backend.Close()
 	p, m := newE2EProxy(t, backend.URL, func(c *config.Config) {
 		c.Proxy.Auth.Enabled = true
@@ -133,5 +140,112 @@ func TestWebSocketNamedClientRequiresIdentityWhenGenerationDisabled(t *testing.T
 	r := upgradeRequest("key-a")
 	if got := serve(p, r).Code; got != http.StatusForbidden || len(m.ListAll()) != 0 {
 		t.Fatalf("status=%d, sessions=%d", got, len(m.ListAll()))
+	}
+}
+
+func TestWebSocketNamedClientConcurrentVoiceControls(t *testing.T) {
+	backend := websocketIdentityEcho(t)
+	defer backend.Close()
+	p, m := newE2EProxy(t, backend.URL, func(c *config.Config) {
+		c.Proxy.Auth.Enabled = true
+		c.Proxy.Auth.Keys = []config.ProxyAuthKey{{Name: "team", Key: "key"}}
+	})
+	cfg := &config.WebSocketConfig{}
+	cfg.VoiceSessions.Enabled = true
+	cfg.VoiceSessions.AutoStartSession = true
+	handler := ws.NewHandler(cfg, "X-Session-ID", m, p.router)
+	p.SetWebSocketHandler(handler)
+	api := control.New(p.store, m)
+	api.SetWebSocketHandler(handler)
+	done := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.ServeHTTP(w, r)
+		done <- struct{}{}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	dial := func() *websocket.Conn {
+		t.Helper()
+		h := http.Header{}
+		h.Set("X-Elida-API-Key", "key")
+		c, resp, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/ws", &websocket.DialOptions{HTTPHeader: h})
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.CloseNow() })
+		if err := c.Write(ctx, websocket.MessageBinary, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := c.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	request := func(method, path string) []byte {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, httptest.NewRequest(method, "/control/voice"+path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+
+	first := dial()
+	sessions := m.ListAll()
+	if len(sessions) != 1 || !strings.HasPrefix(sessions[0].ID, "team:default-") {
+		t.Fatal("missing named default session")
+	}
+	id := sessions[0].ID
+	initial := handler.ListVoiceSessions(id)
+	if len(initial) != 1 {
+		t.Fatal("first voice missing")
+	}
+	second := dial()
+	var both struct {
+		Voices []ws.VoiceSessionInfo `json:"voice_sessions"`
+		Stats  ws.VoiceSessionStats  `json:"stats"`
+	}
+	if err := json.Unmarshal(request("GET", "/"+id), &both); err != nil || len(both.Voices) != 2 || both.Stats.ActiveSessions != 2 {
+		t.Fatalf("expected two controllable voices, got %d, stats %+v, err %v", len(both.Voices), both.Stats, err)
+	}
+	var all struct {
+		Total int            `json:"total"`
+		Stats map[string]int `json:"stats"`
+	}
+	if err := json.Unmarshal(request("GET", ""), &all); err != nil || all.Total != 2 || all.Stats["active"] != 2 {
+		t.Fatalf("global voice counts: %+v, err %v", all, err)
+	}
+	request("POST", "/"+id+"/"+initial[0].ID+"/hold")
+	closeSocket := func(conn *websocket.Conn) {
+		t.Helper()
+		_ = conn.CloseNow()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("socket handler did not finish")
+		}
+	}
+	closeSocket(first)
+	remaining := handler.ListVoiceSessions(id)
+	if len(remaining) != 1 || remaining[0].ID == initial[0].ID || remaining[0].State != "active" {
+		t.Fatal("closing the first connection affected the second voice")
+	}
+	path := "/" + id + "/" + remaining[0].ID
+	request("GET", path)
+	request("POST", path+"/hold")
+	request("POST", path+"/resume")
+	request("POST", path+"/bye")
+	request("GET", path)
+	if err := json.Unmarshal(request("GET", "/"+id), &both); err != nil || both.Stats.CompletedSessions != 1 || both.Stats.ActiveSessions != 0 {
+		t.Fatalf("completed call stats: %+v, err %v", both.Stats, err)
+	}
+	closeSocket(second)
+	if handler.ListVoiceSessions(id) != nil || len(handler.VoiceParentIDs()) != 0 {
+		t.Fatal("last disconnect left a voice manager registered")
 	}
 }

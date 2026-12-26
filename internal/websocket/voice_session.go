@@ -574,6 +574,18 @@ func (m *VoiceSessionManager) GetActiveSession() *VoiceSession {
 	return m.activeSession
 }
 
+// Snapshot both collections under one lock so a concurrent BYE cannot
+// count one call as both live and historical.
+func (m *VoiceSessionManager) allSessions() []*VoiceSession {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	result := make([]*VoiceSession, 0, len(m.sessions)+len(m.history))
+	for _, vs := range m.sessions {
+		result = append(result, vs)
+	}
+	return append(result, m.history...)
+}
+
 // ListSessions returns all active sessions
 func (m *VoiceSessionManager) ListSessions() []*VoiceSession {
 	m.mu.RLock()
