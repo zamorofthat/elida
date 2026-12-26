@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
@@ -123,50 +124,77 @@ func (r *AgentRuns) created(s *Session, client string) {
 	j.incarnation, j.sessionID = s.agentIncarnation, s.ID
 }
 
-// ConfirmAgentChat records a successful explicit named bootstrap turn.
-// Later turns cannot upgrade an implicit or failed first request.
-func (s *Session) ConfirmAgentChat() {
+// BeginAgentChat marks the first explicit chat response as in flight.
+// Call the returned function on every exit, including failed writes.
+func (s *Session) BeginAgentChat() func(bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.agentIncarnation != "" && s.RequestCount == 1 && s.State == Active && s.resumeCount == 0 {
-		s.agentChat = true
+	if s.agentIncarnation == "" || s.RequestCount != 1 || s.agentPending != nil || s.agentChat {
+		return nil
+	}
+	s.agentPending = make(chan struct{})
+	return func(delivered bool) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.agentChat = delivered && s.RequestCount == 1 && s.State == Active && s.resumeCount == 0
+		close(s.agentPending)
+		s.agentPending = nil
 	}
 }
 
-// Register consumes the ticket only when it can return a new root.
-// The only eligible resume generation is zero.
-func (r *AgentRuns) Register(runner, id, ticket, raw string) (AgentRoot, bool) {
+// Register consumes the ticket only when it can return a new root. A runner
+// can receive the last bytes before the proxy's final write returns. Wait
+// without holding any locks, then revalidate the ticket and session.
+func (r *AgentRuns) Register(ctx context.Context, runner, id, ticket, raw string) (AgentRoot, bool) {
 	if !SafeID(raw) {
 		return AgentRoot{}, false
 	}
+	root, pending := r.tryRegister(ctx, runner, id, ticket, raw)
+	if pending != nil {
+		select {
+		case <-pending:
+			root, _ = r.tryRegister(ctx, runner, id, ticket, raw)
+		case <-ctx.Done():
+			return AgentRoot{}, false
+		case <-time.After(5 * time.Second): // Stay below the runner server's write timeout.
+			return AgentRoot{}, false
+		}
+	}
+	return root, root.NodeID != ""
+}
+
+func (r *AgentRuns) tryRegister(ctx context.Context, runner, id, ticket, raw string) (AgentRoot, <-chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	j := r.jobs[id]
 	if j == nil || j.nodeID != "" || j.initiator.Runner != runner || j.ticket != sha256.Sum256([]byte(ticket)) || j.sessionID != NamedSessionID(j.initiator.Client, raw, "") {
-		return AgentRoot{}, false
+		return AgentRoot{}, nil
 	}
 	r.store.mu.RLock()
 	defer r.store.mu.RUnlock()
 	s := r.store.sessions[j.sessionID]
 	if s == nil {
-		return AgentRoot{}, false
+		return AgentRoot{}, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !r.now().Before(j.deadline) || s.RequestCount != 1 || s.agentAttached || !j.matches(s) {
-		return AgentRoot{}, false
+	if ctx.Err() != nil || !r.now().Before(j.deadline) || s.RequestCount != 1 || s.agentAttached || !j.matches(s) {
+		return AgentRoot{}, nil
+	}
+	if !s.agentChat {
+		return AgentRoot{}, s.agentPending
 	}
 	s.agentAttached = true
 	j.ticket = [32]byte{}
 	j.nodeID = rand.Text()
 	j.agreementHash = s.agentAgreementHashLocked()
-	return AgentRoot{JobID: id, NodeID: j.nodeID}, true
+	return AgentRoot{JobID: id, NodeID: j.nodeID}, nil
 }
 
 // Caller holds the session lock. A resume changes the generation even
 // when both the session pointer and start time are unchanged.
 func (j *agentJob) matches(s *Session) bool {
-	return s.agentChat && s.agentIncarnation == j.incarnation && s.State == Active && s.resumeCount == 0 && !s.IsWebSocket && s.Metadata["client"] == j.initiator.Client
+	return j.incarnation != "" && s.agentIncarnation == j.incarnation && s.State == Active && s.resumeCount == 0 && !s.IsWebSocket && s.Metadata["client"] == j.initiator.Client
 }
 
 // Caller holds the registry lock.

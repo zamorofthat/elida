@@ -14,15 +14,23 @@ type sseEvent struct {
 // sseReader cuts a byte stream into server-sent events, however the bytes
 // arrive. Lines may end in LF or CRLF.
 type sseReader struct {
-	pending []byte // an unfinished line
-	scanned int    // how much of pending is known to hold no line end
-	name    string
-	data    []byte
-	hasData bool
+	pending    []byte // an unfinished line
+	scanned    int    // how much of pending is known to hold no line end
+	name       string
+	data       []byte
+	hasData    bool
+	eventBytes int // completed lines since the last dispatch, for bounded reads
 }
 
 // feed adds p to the stream and returns the events it completes.
 func (r *sseReader) feed(p []byte) []sseEvent {
+	events, _ := r.feedBounded(p, 0)
+	return events
+}
+
+// feedBounded counts wire bytes through the blank line between events.
+// A zero limit leaves the translator's normal reads unrestricted.
+func (r *sseReader) feedBounded(p []byte, limit int) ([]sseEvent, bool) {
 	var events []sseEvent
 	r.pending = append(r.pending, p...)
 	for {
@@ -31,10 +39,19 @@ func (r *sseReader) feed(p []byte) []sseEvent {
 			// Remember how far the search got, so a long line that arrives
 			// in small pieces is not searched from its start each time.
 			r.scanned = len(r.pending)
-			return events
+			return events, limit == 0 || len(r.pending) <= limit-r.eventBytes
 		}
 		end += r.scanned
 		line := bytes.TrimSuffix(r.pending[:end], []byte("\r"))
+		if limit > 0 {
+			if end+1 > limit-r.eventBytes {
+				return nil, false
+			}
+			r.eventBytes += end + 1
+			if len(line) == 0 {
+				r.eventBytes = 0
+			}
+		}
 		if ev, ok := r.line(line); ok {
 			events = append(events, ev)
 		}

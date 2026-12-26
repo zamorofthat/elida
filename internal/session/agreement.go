@@ -217,14 +217,8 @@ func (s *Session) AgreementHash() string {
 	return s.Agreement.Hash
 }
 
-// AgentAgreementHash reports only a v1 agreement originally committed under
-// enforcement in this process. An empty result is observation-only.
-func (s *Session) AgentAgreementHash() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.agentAgreementHashLocked()
-}
-
+// A v1 agreement must have been committed under enforcement in this
+// process. An empty result is observation-only. Caller holds the session lock.
 func (s *Session) agentAgreementHashLocked() string {
 	if s.State != Active || s.resumeCount != 0 || s.Agreement == nil || s.Agreement.Version != 1 || s.Agreement.Hash != s.enforcedAgreement {
 		return ""

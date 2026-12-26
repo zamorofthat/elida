@@ -230,8 +230,8 @@ func main() {
 		slog.Error("startup failed", "error", err)
 		os.Exit(1)
 	}
-	if err := a.initAgentRuns(); err != nil {
-		slog.Error("agent registration initialization failed", "error", err)
+	if err := a.initListeners(); err != nil {
+		slog.Error("listener initialization failed", "error", err)
 		os.Exit(1)
 	}
 	a.initControlAPI()
@@ -1434,7 +1434,26 @@ func (a *app) initSettings() {
 	slog.Info("settings store initialized", "path", filepath.Join(configDir, "settings.yaml"))
 }
 
-func (a *app) initAgentRuns() error {
+// Validate TLS before binding the runner socket. A fatal startup error
+// after Listen would leave a stale socket that blocks the next launch.
+func (a *app) initListeners() error {
+	a.proxyServer = &http.Server{
+		Addr:         a.cfg.Listen,
+		Handler:      a.proxyHandler,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 0, // Disable for streaming
+		IdleTimeout:  120 * time.Second,
+	}
+
+	if a.cfg.TLS.Enabled {
+		tlsConfig, err := setupTLS(a.cfg.TLS)
+		if err != nil {
+			return fmt.Errorf("setting up TLS: %w", err)
+		}
+		a.proxyServer.TLSConfig = tlsConfig
+		slog.Info("TLS enabled for proxy server")
+	}
+
 	if a.cfg.AgentControls.Mode != "observe" {
 		return nil
 	}
@@ -1528,14 +1547,6 @@ func (a *app) initControlAPI() {
 }
 
 func (a *app) startServers() chan error {
-	a.proxyServer = &http.Server{
-		Addr:         a.cfg.Listen,
-		Handler:      a.proxyHandler,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 0, // Disable for streaming
-		IdleTimeout:  120 * time.Second,
-	}
-
 	if a.cfg.Control.Enabled {
 		a.controlServer = &http.Server{
 			Addr:         a.cfg.Control.Listen,
@@ -1547,16 +1558,6 @@ func (a *app) startServers() chan error {
 	}
 
 	errChan := make(chan error, 3)
-
-	if a.cfg.TLS.Enabled {
-		tlsConfig, err := setupTLS(a.cfg.TLS)
-		if err != nil {
-			slog.Error("failed to setup TLS", "error", err)
-			os.Exit(1)
-		}
-		a.proxyServer.TLSConfig = tlsConfig
-		slog.Info("TLS enabled for proxy server")
-	}
 
 	go func() {
 		if a.cfg.TLS.Enabled {

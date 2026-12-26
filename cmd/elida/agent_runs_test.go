@@ -42,10 +42,21 @@ func TestAgentRunEndToEnd(t *testing.T) {
 	}}
 	operator := enterpriseToken(t, a, "alice", "operator")
 	a.initSessionStore()
-	if err := a.initAgentRuns(); err != nil {
+	a.initProxy()
+	a.cfg.TLS = config.TLSConfig{Enabled: true, CertFile: filepath.Join(dir, "missing.pem"), KeyFile: filepath.Join(dir, "missing.key")}
+	if err := a.initListeners(); err == nil || !strings.Contains(err.Error(), "TLS") {
+		t.Fatal("invalid TLS configuration did not stop startup", err)
+	}
+	if _, err := os.Lstat(a.cfg.AgentControls.Socket); !os.IsNotExist(err) {
+		t.Fatal("failed startup left a runner socket", err)
+	}
+	a.cfg.TLS.AutoCert = true
+	if err := a.initListeners(); err != nil {
 		t.Fatal(err)
 	}
-	a.initProxy()
+	if a.proxyServer.TLSConfig == nil {
+		t.Fatal("proxy lost TLS on retry")
+	}
 	a.initControlAPI()
 	defer a.controlHandler.StopStreams()
 	go func() {

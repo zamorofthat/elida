@@ -353,10 +353,10 @@ func parseTTSRequest(provider string, body []byte) *TTSRequestInfo {
 
 // ServeHTTP handles incoming requests
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Strip untrusted agent control headers before upgrades and retry clones.
-	const agentHeader = "X-Elida-Agent-"
+	// An existing deployment may use a reserved header for local identity.
+	// Strip that one only from outbound copies.
 	for name := range r.Header {
-		if len(name) >= len(agentHeader) && strings.EqualFold(name[:len(agentHeader)], agentHeader) {
+		if isAgentHeader(name) && !strings.EqualFold(name, p.config.Session.Header) {
 			delete(r.Header, name)
 		}
 	}
@@ -425,6 +425,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			r = r.WithContext(session.WithClientIdentity(r.Context(), authClient, id, useKVGroup))
+		} else if isAgentHeader(p.config.Session.Header) {
+			r = r.WithContext(session.WithClientIdentity(r.Context(), "", r.Header.Get(p.config.Session.Header), false))
 		}
 		if p.reservedOutcomeID(r.Header.Get(p.config.Session.Header)) ||
 			(observeAgents && authClient == "" && agentSessionID(p.resolveSessionID(r, nil))) {
@@ -901,6 +903,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx = context.WithValue(ctx, kvObservationKey{}, obs)
 	}
+	if agentChat {
+		ctx = context.WithValue(ctx, agentChatKey{}, agentChatOptions{
+			format: clientFormat, maxEventBytes: p.config.AgentControls.MaxEventBytes,
+		})
+	}
 	// Create the backend request with context
 	var backendReq *http.Request
 	if apiFormat(backend.Type) == clientFormat {
@@ -961,9 +968,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	target := requestTarget{backend: backend, routed: routedBackend, model: clientModel, route: route}
 	statusCode, bytesOut := p.handleBackend(w, backendReq, r, sess, &target, isStreaming)
-	if agentChat && target.delivered && statusCode >= 200 && statusCode < 300 && r.Context().Err() == nil {
-		sess.ConfirmAgentChat()
-	}
 	backend = target.backend
 
 	target.finishKV(statusCode)
@@ -1163,10 +1167,18 @@ func agentSessionID(id string) bool {
 	return strings.HasPrefix(id, session.AgentJobPrefix) || strings.HasPrefix(raw, session.AgentJobPrefix)
 }
 
+func isAgentHeader(name string) bool {
+	const prefix = "X-Elida-Agent-"
+	return len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)
+}
+
 // Only remove ELIDA bearers. A client using the dedicated proxy header can
 // still supply a separate provider token. Failover can copy the original
 // headers again, so filter every outbound copy before injecting provider keys.
 func (p *Proxy) stripProxyCredentials(h http.Header) {
+	if p.config != nil && isAgentHeader(p.config.Session.Header) {
+		h.Del(p.config.Session.Header)
+	}
 	// A runner session header contains the job reference. Keep it inside
 	// ELIDA, including on failover and WebSocket copies.
 	if p.config != nil && p.config.AgentControls.Mode == "observe" {
@@ -1259,6 +1271,14 @@ func (p *Proxy) forwardWithoutSession(w http.ResponseWriter, r *http.Request, ba
 			slog.Warn("probe response copy failed", "path", r.URL.Path, "error", err)
 		}
 	}
+}
+
+type agentChatKey struct{}
+
+// Each attempt applies the same limit to the provider and client streams.
+type agentChatOptions struct {
+	format        string
+	maxEventBytes int
 }
 
 // Keep the serving backend local to this request. Concurrent requests in
@@ -1372,6 +1392,27 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 		return http.StatusBadGateway, 0
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	// Observe the client protocol after translation, across every response
+	// path. A clean transport EOF alone cannot complete an SSE bootstrap.
+	if opts, ok := req.Context().Value(agentChatKey{}).(agentChatOptions); ok && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if finish := sess.BeginAgentChat(); finish != nil {
+			translated, cross := resp.Body.(*translatedStream)
+			var events *translate.ChatStream
+			// A streaming request can also receive a single JSON reply.
+			// Missing content type must not bypass the terminal event check.
+			mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+			mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+			if mediaType == "text/event-stream" || streaming && mediaType != "application/json" {
+				events = &translate.ChatStream{ReadCloser: resp.Body, Anthropic: opts.format == formatAnthropic, MaxEventBytes: opts.maxEventBytes}
+				resp.Body = events
+			}
+			defer func() {
+				nativeOK := !cross || translated.nativeChat != nil && translated.nativeChat.Complete()
+				finish(target.delivered && clientReq.Context().Err() == nil && nativeOK && (events == nil || events.Complete()))
+			}()
+		}
+	}
 
 	// Only confirm an explicitly requested, isolated replica. Never trust
 	// an upstream header or attest to the primary after a fallback.

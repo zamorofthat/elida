@@ -94,7 +94,7 @@ func handle(w http.ResponseWriter, r *http.Request, runs *session.AgentRuns, run
 			http.Error(w, "invalid registration", http.StatusBadRequest)
 			return
 		}
-		root, ok = runs.Register(runner, req.JobID, req.Ticket, req.SessionID)
+		root, ok = runs.Register(r.Context(), runner, req.JobID, req.Ticket, req.SessionID)
 		status = http.StatusCreated
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/root"):
 		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/jobs/"), "/root")

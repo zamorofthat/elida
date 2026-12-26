@@ -13,8 +13,8 @@ func (c *Config) ValidateEnterprise() error {
 	return err
 }
 
-func (c *Config) validateEnterprise(runners map[string]string) error {
-	if err := c.validateAgentControls(runners); err != nil {
+func (c *Config) validateEnterprise(runnerTokens map[string]string) error {
+	if err := c.validateAgentControls(runnerTokens); err != nil {
 		return err
 	}
 	auth := c.Control.Auth
@@ -84,7 +84,7 @@ func (c *Config) validateEnterprise(runners map[string]string) error {
 	for _, reporter := range c.Control.OutcomeReporters {
 		keys = append(keys, reporter.Key, reporter.ReviewerKey)
 	}
-	for _, token := range runners {
+	for _, token := range runnerTokens {
 		keys = append(keys, token)
 	}
 	seen := map[string]bool{}

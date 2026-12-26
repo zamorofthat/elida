@@ -234,27 +234,28 @@ func TestTermsSchemaAndGlobalAudit(t *testing.T) {
 	}
 }
 
-func TestAgentAgreementProvenance(t *testing.T) {
+func TestAgentAgreementEffectiveMode(t *testing.T) {
 	p, _, _ := enforcingPair(t)
 	p.config.Policy.Mode = "audit"
+	p.config.Session.Agreement.Tools = []string{}
 	if w := serve(p, termsRequest(t, nil)); w.Code != 200 {
 		t.Fatal(w.Code)
 	}
 	s, err := p.manager.Lookup("alice:s1")
-	if err != nil || s == nil || s.AgreementHash() == "" || s.AgentAgreementHash() != "" {
-		t.Fatal("effective audit")
+	if err != nil || s == nil || s.AgreementHash() == "" {
+		t.Fatal("missing audited agreement")
 	}
+	if f := s.Snapshot().LastTermsFinding; f == nil || f.Action != "audit" {
+		t.Fatal("global audit mode did not override enforcement")
+	}
+	hash := s.AgreementHash()
 	p.config.Policy.Mode = "enforce"
-	if w := serve(p, termsRequest(t, nil)); w.Code != 200 || s.AgentAgreementHash() != "" {
-		t.Fatal("existing audited session upgraded")
+	if w := serve(p, termsRequest(t, nil)); w.Code != 403 || s.AgreementHash() != hash {
+		t.Fatal("expected denial without replacing audited terms")
 	}
 	r := termsRequest(t, nil)
 	r.Header.Set("X-Session-ID", "fresh")
-	if w := serve(p, r); w.Code != 200 {
-		t.Fatal(w.Code)
-	}
-	fresh, err := p.manager.Lookup("alice:fresh")
-	if err != nil || fresh == nil || fresh.AgentAgreementHash() == "" {
+	if w := serve(p, r); w.Code != 403 {
 		t.Fatal("fresh enforcement missing")
 	}
 }
@@ -329,7 +330,7 @@ func TestAgentRunBootstrap(t *testing.T) {
 			if _, ok := runs.Root("local", grant.JobID); ok {
 				t.Fatal("headers registered a node")
 			}
-			_, ok := runs.Register("local", grant.JobID, grant.Ticket, raw)
+			_, ok := runs.Register(t.Context(), "local", grant.JobID, grant.Ticket, raw)
 			if ok != (kind == "explicit") {
 				t.Fatalf("registration %v after HTTP %d, retries %d", ok, w.Code, len(sent()))
 			}

@@ -279,6 +279,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	client, id, kv := session.ClientIdentity(ctx)
 	if client != "" {
 		sessionID = session.NamedSessionID(client, id, backend.SessionScope(kv))
+	} else if id != "" {
+		// A configured private session header was stripped at the proxy.
+		sessionID = id
 	}
 	var sess *session.Session
 	var admissionErr error

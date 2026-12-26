@@ -354,3 +354,19 @@ func TestWebSocketNamedClientEndpointScope(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentRunCustomHeaderOnUpgrade(t *testing.T) {
+	const header = "X-Elida-Agent-Session"
+	p, _, _ := stickyPair(t)
+	p.config.Session.Header = header
+	p.SetWebSocketHandler(ws.NewHandler(&config.WebSocketConfig{}, header, p.manager, p.router))
+	p.manager.GetOrCreate("legacy", "backend", "")
+	if !p.manager.Kill("legacy") {
+		t.Fatal("failed to kill existing session")
+	}
+	r := upgradeRequest("")
+	r.Header.Set(header, "legacy")
+	if w := serve(p, r); w.Code != http.StatusForbidden || len(p.manager.ListAll()) != 1 {
+		t.Fatalf("upgrade bypassed killed session, HTTP %d", w.Code)
+	}
+}

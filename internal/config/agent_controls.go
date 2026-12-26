@@ -9,9 +9,10 @@ import (
 )
 
 type AgentControlsConfig struct {
-	Mode    string        `yaml:"mode"`
-	Socket  string        `yaml:"socket"`
-	Runners []AgentRunner `yaml:"runners"`
+	MaxEventBytes int           `yaml:"max_event_bytes,omitempty"`
+	Mode          string        `yaml:"mode"`
+	Socket        string        `yaml:"socket"`
+	Runners       []AgentRunner `yaml:"runners"`
 }
 
 type AgentRunner struct {
@@ -36,6 +37,9 @@ func (c *Config) ResolveRunnerTokens() (map[string]string, error) {
 
 func (c *Config) validateAgentControls(tokens map[string]string) error {
 	cfg := c.AgentControls
+	if cfg.MaxEventBytes < 0 {
+		return errors.New("agent_controls.max_event_bytes cannot be negative")
+	}
 	switch cfg.Mode {
 	case "", "off":
 		return nil
