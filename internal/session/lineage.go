@@ -13,7 +13,10 @@ import (
 // AgentJobPrefix marks runner-owned IDs for removal from provider headers.
 const AgentJobPrefix = "ar_"
 
-var ErrAgentCapacity = errors.New("agent run capacity reached")
+var (
+	ErrAgentCapacity = errors.New("agent run capacity reached")
+	errRegistration  = errors.New("agent registration denied")
+)
 
 // AgentInitiator is supplied by the authenticated control plane only.
 type AgentInitiator struct {
@@ -32,14 +35,60 @@ type AgentRoot struct {
 	NodeID string `json:"node_id"`
 }
 
+const (
+	maxDepth     = 4
+	maxChildren  = 16
+	maxTreeNodes = 64
+	maxLiveNodes = 4096
+)
+
+type NodeID string
+type ProfileID string
+
+// RunnerPrincipal comes only from the local runner authenticator.
+type RunnerPrincipal struct{ Runner string }
+
+type RegisterRequest struct {
+	JobID     string    `json:"job_id"`
+	SessionID string    `json:"session_id"`
+	Profile   ProfileID `json:"profile,omitempty"`
+	Ticket    string    `json:"ticket,omitempty"`
+	ParentID  NodeID    `json:"parent_id,omitempty"`
+}
+
+type NodePermission struct {
+	Tool           string `json:"tool"`
+	Target         string `json:"target"`
+	ReviewRequired bool   `json:"review_required"`
+}
+
+// NodeView is a detached snapshot. Counts describe child registrations,
+// never tool executions. Session identity and agreement evidence stay private.
+type NodeView struct {
+	JobID       string           `json:"job_id"`
+	NodeID      NodeID           `json:"node_id"`
+	RootID      NodeID           `json:"root_id"`
+	ParentID    NodeID           `json:"parent_id,omitempty"`
+	Profile     ProfileID        `json:"profile"`
+	Depth       int              `json:"depth"`
+	Lifecycle   string           `json:"lifecycle"`
+	Permissions []NodePermission `json:"permissions"`
+	Allowed     int              `json:"children_allowed"`
+	Denied      uint64           `json:"children_denied"`
+}
+
+type RunView struct {
+	JobID     string     `json:"job_id"`
+	ExpiresAt time.Time  `json:"expires_at"`
+	Nodes     []NodeView `json:"nodes"`
+}
+
 type agentJob struct {
 	initiator           AgentInitiator
 	ticket              [32]byte
 	deadline, expiresAt time.Time
-	incarnation         string
-	sessionID           string
-	nodeID              string
-	agreementHash       string
+	agentNode
+	nodes []*agentNode
 }
 
 // AgentRuns is process-local. No job, ticket or incarnation comes from history.
@@ -49,6 +98,8 @@ type AgentRuns struct {
 	store *MemoryStore
 	now   func() time.Time
 	jobs  map[string]*agentJob
+	slots int
+	epoch func() uint64
 }
 
 // EnableAgentRuns runs once before starting the listeners.
@@ -57,9 +108,13 @@ func (m *Manager) EnableAgentRuns() (*AgentRuns, error) {
 	if !ok || m.agentRuns != nil {
 		return nil, errors.New("agent registration requires a fresh memory manager")
 	}
-	m.agentRuns = &AgentRuns{store: store, now: time.Now, jobs: make(map[string]*agentJob)}
+	m.agentRuns = &AgentRuns{store: store, now: time.Now, epoch: func() uint64 { return 1 }, jobs: make(map[string]*agentJob)}
 	return m.agentRuns, nil
 }
+
+// TrackEnforcement binds new sessions to the policy engine's current
+// enforcement epoch. Install once before starting any listener.
+func (r *AgentRuns) TrackEnforcement(epoch func() uint64) { r.epoch = epoch }
 
 func (r *AgentRuns) Start(op AgentInitiator, expiry time.Time) (AgentTicket, error) {
 	r.mu.Lock()
@@ -70,7 +125,7 @@ func (r *AgentRuns) Start(op AgentInitiator, expiry time.Time) (AgentTicket, err
 	}
 	pending := 0
 	for id, j := range r.jobs {
-		if !now.Before(j.expiresAt) || j.nodeID == "" && !now.Before(j.deadline) {
+		if j.expired(now) {
 			delete(r.jobs, id)
 			continue
 		}
@@ -78,17 +133,7 @@ func (r *AgentRuns) Start(op AgentInitiator, expiry time.Time) (AgentTicket, err
 			pending++
 		}
 	}
-	// Check live sessions only at capacity so issuing a ticket normally
-	// doesn't take locks on unrelated clients' sessions.
-	if len(r.jobs) >= 4096 {
-		for id, j := range r.jobs {
-			if j.nodeID != "" && !r.live(j) {
-				delete(r.jobs, id)
-			}
-		}
-	}
-	// Reserve space for each ticket's eventual root.
-	if pending >= 256 || len(r.jobs) >= 4096 {
+	if pending >= 256 || !r.hasSpace(now) {
 		return AgentTicket{}, ErrAgentCapacity
 	}
 	if limit := now.Add(time.Hour); expiry.After(limit) {
@@ -99,12 +144,13 @@ func (r *AgentRuns) Start(op AgentInitiator, expiry time.Time) (AgentTicket, err
 		deadline = expiry
 	}
 	grant := AgentTicket{JobID: AgentJobPrefix + rand.Text(), Ticket: rand.Text(), Deadline: deadline, ExpiresAt: expiry}
+	r.slots++
 	r.jobs[grant.JobID] = &agentJob{initiator: op, ticket: sha256.Sum256([]byte(grant.Ticket)), deadline: deadline, expiresAt: expiry}
 	return grant, nil
 }
 
-// The runner chooses <job>.<fresh suffix>. Remember only the first named
-// incarnation, before publishing it to the store. This confers no authority.
+// Reserve the first named incarnation for the root. Only sessions created
+// after the root attaches can participate as children.
 func (r *AgentRuns) created(s *Session, client string) {
 	raw, ok := strings.CutPrefix(s.ID, client+":")
 	if !ok || client == "" || !strings.HasPrefix(raw, AgentJobPrefix) || !SafeID(raw) {
@@ -117,11 +163,22 @@ func (r *AgentRuns) created(s *Session, client string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	j := r.jobs[id]
-	if j == nil || j.initiator.Client != client || j.incarnation != "" || !r.now().Before(j.deadline) {
+	if j == nil || j.initiator.Client != client || j.expired(r.now()) || j.nodeID == "" && j.incarnation != "" {
 		return
 	}
 	s.agentIncarnation = rand.Text()
-	j.incarnation, j.sessionID = s.agentIncarnation, s.ID
+	s.agentEpoch = r.epoch()
+	// The runner must register the parent before the child's first turn.
+	s.agentPriorNodes = len(j.nodes)
+	if j.nodeID == "" {
+		j.incarnation, j.sessionID = s.agentIncarnation, s.ID
+	}
+}
+
+// A waiter must follow this delivery, even if the same explicit ID is reused.
+type agentDelivery struct {
+	done        chan struct{}
+	incarnation string
 }
 
 // BeginAgentChat marks the first explicit chat response as in flight.
@@ -132,82 +189,175 @@ func (s *Session) BeginAgentChat() func(bool) {
 	if s.agentIncarnation == "" || s.RequestCount != 1 || s.agentPending != nil || s.agentChat {
 		return nil
 	}
-	s.agentPending = make(chan struct{})
+	s.agentPending = &agentDelivery{done: make(chan struct{}), incarnation: s.agentIncarnation}
 	return func(delivered bool) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.agentChat = delivered && s.RequestCount == 1 && s.State == Active && s.resumeCount == 0
-		close(s.agentPending)
+		close(s.agentPending.done)
 		s.agentPending = nil
 	}
 }
 
-// Register consumes the ticket only when it can return a new root. A runner
-// can receive the last bytes before the proxy's final write returns. Wait
-// without holding any locks, then revalidate the ticket and session.
-func (r *AgentRuns) Register(ctx context.Context, runner, id, ticket, raw string) (AgentRoot, bool) {
-	if !SafeID(raw) {
-		return AgentRoot{}, false
+func (m *Manager) RegisterNode(ctx context.Context, principal RunnerPrincipal, request RegisterRequest) (NodeView, error) {
+	if m.agentRuns == nil {
+		return NodeView{}, errRegistration
 	}
-	root, pending := r.tryRegister(ctx, runner, id, ticket, raw)
-	if pending != nil {
-		select {
-		case <-pending:
-			root, _ = r.tryRegister(ctx, runner, id, ticket, raw)
-		case <-ctx.Done():
-			return AgentRoot{}, false
-		case <-time.After(5 * time.Second): // Stay below the runner server's write timeout.
-			return AgentRoot{}, false
-		}
-	}
-	return root, root.NodeID != ""
+	return m.agentRuns.RegisterNode(ctx, principal, request)
 }
 
-func (r *AgentRuns) tryRegister(ctx context.Context, runner, id, ticket, raw string) (AgentRoot, <-chan struct{}) {
+// Register preserves the root-only runner contract.
+func (r *AgentRuns) Register(ctx context.Context, runner, id, ticket, raw string) (AgentRoot, bool) {
+	v, err := r.RegisterNode(ctx, RunnerPrincipal{Runner: runner}, RegisterRequest{JobID: id, Ticket: ticket, SessionID: raw})
+	return AgentRoot{JobID: v.JobID, NodeID: string(v.NodeID)}, err == nil
+}
+
+// RegisterNode waits for an in-flight final write without holding locks.
+// Recheck all identities, limits and lifetimes when the write finishes.
+func (r *AgentRuns) RegisterNode(ctx context.Context, p RunnerPrincipal, q RegisterRequest) (NodeView, error) {
+	if !SafeID(q.SessionID) || !strings.HasPrefix(q.SessionID, q.JobID+".") || (q.Ticket == "") == (q.ParentID == "") {
+		return NodeView{}, errRegistration
+	}
+	v, pending, err := r.tryRegister(ctx, p, q, nil)
+	if pending == nil {
+		return v, err
+	}
+	select {
+	case <-pending.done:
+		v, _, err = r.tryRegister(ctx, p, q, pending)
+		return v, err
+	case <-ctx.Done():
+		return NodeView{}, ctx.Err()
+	case <-time.After(5 * time.Second):
+		return NodeView{}, errRegistration
+	}
+}
+
+// A job contains at most 64 nodes. Registration order is also the stable
+// order for inspection. A spent session ID cannot be rebound after deletion.
+func (j *agentJob) find(parentID NodeID, sid string) (parent, bound *agentNode) {
+	for _, n := range j.nodes {
+		if n.nodeID == parentID {
+			parent = n
+		}
+		if n.sessionID == sid {
+			bound = n
+		}
+	}
+	return parent, bound
+}
+
+func (r *AgentRuns) tryRegister(ctx context.Context, p RunnerPrincipal, q RegisterRequest, expected *agentDelivery) (view NodeView, pending *agentDelivery, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	j := r.jobs[id]
-	if j == nil || j.nodeID != "" || j.initiator.Runner != runner || j.ticket != sha256.Sum256([]byte(ticket)) || j.sessionID != NamedSessionID(j.initiator.Client, raw, "") {
-		return AgentRoot{}, nil
+	j := r.jobs[q.JobID]
+	if j == nil || j.initiator.Runner != p.Runner || j.expired(r.now()) {
+		return NodeView{}, nil, errRegistration
 	}
+	sid := NamedSessionID(j.initiator.Client, q.SessionID, "")
+	parent, bound := j.find(q.ParentID, sid)
+	if q.ParentID == "" {
+		if j.nodeID != "" || j.ticket != sha256.Sum256([]byte(q.Ticket)) || j.sessionID != sid ||
+			q.Profile != "" && string(q.Profile) != j.initiator.Profile {
+			return NodeView{}, nil, errRegistration
+		}
+		q.Profile = ProfileID(j.initiator.Profile)
+	} else {
+		if parent == nil {
+			return NodeView{}, nil, errRegistration
+		}
+		defer func() {
+			if err != nil && pending == nil {
+				parent.denied++
+			}
+		}()
+		if bound != nil {
+			if bound.parent != parent || bound.profile != q.Profile {
+				return NodeView{}, nil, errRegistration
+			}
+		} else {
+			if parent.depth >= maxDepth || parent.children >= maxChildren || len(j.nodes) >= maxTreeNodes {
+				return NodeView{}, nil, errRegistration
+			}
+			if !r.hasSpace(r.now()) {
+				return NodeView{}, nil, ErrAgentCapacity
+			}
+		}
+	}
+
+	return r.bindLocked(ctx, j, q, sid, parent, bound, expected)
+}
+
+// bindLocked pins the entire chain through attachment. The registry serializes
+// multi-session locking. An existing binding can only retry its exact
+// parent, so the candidate cannot also appear in this ancestor walk.
+func (r *AgentRuns) bindLocked(ctx context.Context, j *agentJob, q RegisterRequest, sid string, parent, bound *agentNode, expected *agentDelivery) (NodeView, *agentDelivery, error) {
 	r.store.mu.RLock()
 	defer r.store.mu.RUnlock()
-	s := r.store.sessions[j.sessionID]
+	s := r.store.sessions[sid]
 	if s == nil {
-		return AgentRoot{}, nil
+		return NodeView{}, nil, errRegistration
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ctx.Err() != nil || !r.now().Before(j.deadline) || s.RequestCount != 1 || s.agentAttached || !j.matches(s) {
-		return AgentRoot{}, nil
+	if expected != nil && expected.incarnation != s.agentIncarnation {
+		return NodeView{}, nil, errRegistration
+	}
+	if parent != nil && parent.index >= s.agentPriorNodes {
+		return NodeView{}, nil, errRegistration
+	}
+	epoch := r.epoch()
+	requested := profileScope(q.Profile)
+	for a := parent; a != nil; a = a.parent {
+		ancestor := r.store.sessions[a.sessionID]
+		if ancestor == nil {
+			return NodeView{}, nil, errRegistration
+		}
+		ancestor.mu.RLock()
+		defer ancestor.mu.RUnlock()
+		if !a.valid(ancestor, j.initiator.Client, epoch) || requested == 0 || requested&a.scope != requested {
+			return NodeView{}, nil, errRegistration
+		}
+	}
+	if ctx.Err() != nil || j.expired(r.now()) || epoch != r.epoch() || !matchesWorker(s, j.initiator.Client) {
+		return NodeView{}, nil, errRegistration
+	}
+	if bound != nil {
+		if !bound.valid(s, j.initiator.Client, epoch) {
+			return NodeView{}, nil, errRegistration
+		}
+		return bound.view(q.JobID, j.nodeID), nil, nil
+	}
+	if s.RequestCount != 1 || s.agentAttached || parent == nil && j.incarnation != s.agentIncarnation {
+		return NodeView{}, nil, errRegistration
 	}
 	if !s.agentChat {
-		return AgentRoot{}, s.agentPending
+		return NodeView{}, s.agentPending, errRegistration
+	}
+
+	n := agentNode{
+		nodeID: NodeID(rand.Text()), index: len(j.nodes), sessionID: sid, incarnation: s.agentIncarnation,
+		profile: q.Profile, parent: parent,
+	}
+	if hash := s.agentAgreementHashLocked(); hash != "" && epoch != 0 && s.agentEpoch == epoch {
+		n.epoch, n.agreementVersion, n.agreementHash = epoch, s.Agreement.Version, hash
+		n.scope = requested & agreementScope(s.Agreement)
+	}
+	if parent != nil {
+		if n.scope != requested {
+			return NodeView{}, nil, errRegistration
+		}
+		n.depth = parent.depth + 1
+		parent.children++
+		r.slots++
+		j.nodes = append(j.nodes, &n)
+	} else {
+		j.ticket = [32]byte{}
+		j.agentNode = n
+		j.nodes = []*agentNode{&j.agentNode}
 	}
 	s.agentAttached = true
-	j.ticket = [32]byte{}
-	j.nodeID = rand.Text()
-	j.agreementHash = s.agentAgreementHashLocked()
-	return AgentRoot{JobID: id, NodeID: j.nodeID}, nil
-}
-
-// Caller holds the session lock. A resume changes the generation even
-// when both the session pointer and start time are unchanged.
-func (j *agentJob) matches(s *Session) bool {
-	return j.incarnation != "" && s.agentIncarnation == j.incarnation && s.State == Active && s.resumeCount == 0 && !s.IsWebSocket && s.Metadata["client"] == j.initiator.Client
-}
-
-// Caller holds the registry lock.
-func (r *AgentRuns) live(j *agentJob) bool {
-	r.store.mu.RLock()
-	defer r.store.mu.RUnlock()
-	s := r.store.sessions[j.sessionID]
-	if s == nil {
-		return false
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return j.matches(s) && s.agentAttached
+	return n.view(q.JobID, j.nodeID), nil, nil
 }
 
 // Root recovers a lost registration reply. A reference is never a grant.
@@ -215,8 +365,8 @@ func (r *AgentRuns) Root(runner, id string) (AgentRoot, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	j := r.jobs[id]
-	if j == nil || j.initiator.Runner != runner || j.nodeID == "" || !r.now().Before(j.expiresAt) || !r.live(j) {
+	if j == nil || j.initiator.Runner != runner || j.nodeID == "" || j.expired(r.now()) || r.refresh(j) == 0 {
 		return AgentRoot{}, false
 	}
-	return AgentRoot{JobID: id, NodeID: j.nodeID}, true
+	return AgentRoot{JobID: id, NodeID: string(j.nodeID)}, true
 }

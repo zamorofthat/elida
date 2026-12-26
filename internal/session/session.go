@@ -46,8 +46,10 @@ type Session struct {
 	// Live only. Never copied into sessionData, snapshots or durable history.
 	enforcedAgreement        string
 	agentIncarnation         string
+	agentEpoch               uint64
+	agentPriorNodes          int
 	agentChat, agentAttached bool
-	agentPending             chan struct{}
+	agentPending             *agentDelivery
 
 	LastTermsFinding *TermsFinding `json:"last_terms_finding,omitempty"`
 	Agreement        *Agreement    `json:"agreement,omitempty"`

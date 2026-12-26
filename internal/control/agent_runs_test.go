@@ -67,3 +67,59 @@ func TestAgentRunIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentRunVisibility(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := session.NewManager(store, time.Hour)
+	runs, err := m.EnableAgentRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runners := []config.AgentRunner{{Name: "local", Client: "dev", Operators: []string{"person-operator", "someone"}, Profiles: []string{"supervisor"}}}
+	h := New(store, m, WithAuth("admin-key"), WithOIDC(jobLogin{}), WithAgentRuns(runs, "issuer", runners))
+	defer h.StopStreams()
+	start := opRequest(h, "operator", "POST", "agent-runs", `{"runner":"local","profile":"supervisor"}`, "")
+	var grant session.AgentTicket
+	if start.Code != 201 || json.Unmarshal(start.Body.Bytes(), &grant) != nil {
+		t.Fatal("start", start.Code)
+	}
+	path := "agent-runs/" + grant.JobID
+	raw := grant.JobID + ".sensitive"
+	s, err := m.AcquireWithClient(session.NamedSessionID("dev", raw, ""), "test", "", "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.TouchAndRecord(1, "test")
+	s.BeginAgentChat()(true)
+	root, ok := runs.Register(t.Context(), "local", grant.JobID, grant.Ticket, raw)
+	if !ok {
+		t.Fatal("root")
+	}
+	for _, token := range []string{"unassigned", "viewer", "approver", "admin-key", "expired", ""} {
+		w := opRequest(h, token, "GET", path, "", "")
+		missing := opRequest(h, token, "GET", "agent-runs/missing", "", "")
+		if w.Code < 400 || w.Code != missing.Code || w.Body.String() != missing.Body.String() {
+			t.Errorf("job existence leaked to %q, %d/%d", token, w.Code, missing.Code)
+		}
+	}
+	for _, token := range []string{"operator", "admin"} {
+		w := opRequest(h, token, "GET", path, "", "")
+		body := w.Body.String()
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(body, root.NodeID) || !strings.Contains(body, "supervisor") {
+			t.Errorf("no tree for %s: %d", token, w.Code)
+		}
+		for _, sensitive := range []string{grant.Ticket, raw, "session_id", "agreement", "arguments", "person-operator", "sensitive"} {
+			if strings.Contains(body, sensitive) {
+				t.Fatal("private details in tree")
+			}
+		}
+		if opRequest(h, token, "POST", path, "", "").Code != 403 {
+			t.Fatal("accepted write")
+		}
+	}
+	otherIssuer := New(store, m, WithOIDC(jobLogin{}), WithAgentRuns(runs, "other", runners))
+	defer otherIssuer.StopStreams()
+	if w := opRequest(otherIssuer, "operator", "GET", path, "", ""); w.Code != 404 {
+		t.Fatal("issuer mismatch", w.Code)
+	}
+}

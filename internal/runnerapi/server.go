@@ -1,4 +1,4 @@
-// Package runnerapi serves root registration only on a private Unix socket.
+// Package runnerapi serves agent registration only on a private Unix socket.
 package runnerapi
 
 import (
@@ -75,6 +75,27 @@ func (s *Server) Serve() error {
 
 func (s *Server) Shutdown(ctx context.Context) error { return s.server.Shutdown(ctx) }
 
+// Decode the flat wire object with presence information. A null or empty
+// field cannot disguise a second credential or override a job's profile.
+func registration(w http.ResponseWriter, r *http.Request) (session.RegisterRequest, bool) {
+	var fields map[string]string
+	if json.UnmarshalRead(http.MaxBytesReader(w, r.Body, 4096), &fields) != nil {
+		return session.RegisterRequest{}, false
+	}
+	for k, v := range fields {
+		if v == "" {
+			return session.RegisterRequest{}, false
+		}
+		switch k {
+		case "job_id", "session_id", "ticket", "parent_id", "profile":
+		default:
+			return session.RegisterRequest{}, false
+		}
+	}
+	q := session.RegisterRequest{JobID: fields["job_id"], SessionID: fields["session_id"], Ticket: fields["ticket"], ParentID: session.NodeID(fields["parent_id"]), Profile: session.ProfileID(fields["profile"])}
+	return q, q.JobID != "" && q.SessionID != "" && (q.Ticket == "") != (q.ParentID == "") && (q.ParentID == "" || q.Profile != "")
+}
+
 func handle(w http.ResponseWriter, r *http.Request, runs *session.AgentRuns, runner string) {
 	if r.URL.RawQuery != "" {
 		http.Error(w, "unexpected query", http.StatusBadRequest)
@@ -85,16 +106,18 @@ func handle(w http.ResponseWriter, r *http.Request, runs *session.AgentRuns, run
 	status := http.StatusOK
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes":
-		var req struct {
-			JobID     string `json:"job_id"`
-			Ticket    string `json:"ticket"`
-			SessionID string `json:"session_id"`
-		}
-		if json.UnmarshalRead(http.MaxBytesReader(w, r.Body, 4096), &req, json.RejectUnknownMembers(true)) != nil || req.JobID == "" || req.Ticket == "" || req.SessionID == "" {
+		req, valid := registration(w, r)
+		if !valid {
 			http.Error(w, "invalid registration", http.StatusBadRequest)
 			return
 		}
-		root, ok = runs.Register(r.Context(), runner, req.JobID, req.Ticket, req.SessionID)
+		node, err := runs.RegisterNode(r.Context(), session.RunnerPrincipal{Runner: runner}, req)
+		if errors.Is(err, session.ErrAgentCapacity) {
+			http.Error(w, "registration capacity reached", http.StatusTooManyRequests)
+			return
+		}
+		ok = err == nil
+		root = session.AgentRoot{JobID: node.JobID, NodeID: string(node.NodeID)}
 		status = http.StatusCreated
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/root"):
 		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/jobs/"), "/root")

@@ -591,8 +591,9 @@ type Engine struct {
 	compiledToolRules []CompiledToolRule // Tool call rules with compiled patterns
 	flaggedSessions   map[string]*FlaggedSession
 	captureContent    bool
-	maxCaptureSize    int                 // Max bytes to capture per request
-	auditMode         bool                // If true, log but don't enforce (dry-run)
+	maxCaptureSize    int  // Max bytes to capture per request
+	auditMode         bool // If true, log but don't enforce (dry-run)
+	auditTransitions  uint64
 	observeRules      map[string]bool     // rule name -> observe-only (excluded from risk scoring)
 	ruleFrameworks    map[string][]string // rule name -> framework tags
 
@@ -987,6 +988,9 @@ func (e *Engine) ReloadConfig(cfg Config) {
 		}
 	}
 
+	if !e.auditMode && cfg.Mode == "audit" {
+		e.auditTransitions++
+	}
 	e.auditMode = cfg.Mode == "audit"
 	e.observeRules = observeRulesFrom(cfg.Rules)
 	e.ruleFrameworks = ruleFrameworksFrom(cfg.Rules)
@@ -1654,6 +1658,17 @@ func (e *Engine) ResponseScanRequirements() (blocking, buffer bool) {
 		}
 	}
 	return false, false
+}
+
+// EnforcementEpoch is zero during audit. Crossing into audit invalidates
+// earlier bindings even when no requests run before enforcement resumes.
+func (e *Engine) EnforcementEpoch() uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.auditMode {
+		return 0
+	}
+	return e.auditTransitions + 1
 }
 
 // IsAuditMode returns true if the engine is in audit (dry-run) mode

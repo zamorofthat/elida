@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"elida/internal/config"
+	"elida/internal/policy"
 	"elida/internal/session"
 )
 
@@ -36,12 +37,15 @@ func TestAgentRunEndToEnd(t *testing.T) {
 	defer provider.Close()
 	a := &app{cfg: config.DefaultConfig()}
 	a.cfg.Backend = provider.URL
+	a.cfg.Session.Agreement.Mode = "enforce"
 	a.cfg.Proxy.Auth = config.ProxyAuthConfig{Enabled: true, Keys: []config.ProxyAuthKey{{Name: "dev", Key: "proxy-key"}}}
 	a.cfg.AgentControls = config.AgentControlsConfig{Mode: "observe", Socket: filepath.Join(dir, "runner.sock"), Runners: []config.AgentRunner{
 		{Name: "local", Client: "dev", TokenEnv: "TEST_RUNNER", Operators: []string{"alice"}, Profiles: []string{"supervisor"}},
 	}}
 	operator := enterpriseToken(t, a, "alice", "operator")
 	a.initSessionStore()
+	a.policyEngine = policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce"})
+	defer a.shutdownToolLane(t.Context())
 	a.initProxy()
 	a.cfg.TLS = config.TLSConfig{Enabled: true, CertFile: filepath.Join(dir, "missing.pem"), KeyFile: filepath.Join(dir, "missing.key")}
 	if err := a.initListeners(); err == nil || !strings.Contains(err.Error(), "TLS") {
@@ -77,33 +81,97 @@ func TestAgentRunEndToEnd(t *testing.T) {
 	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &grant) != nil {
 		t.Fatal("ticket issuance", w.Code)
 	}
-	id := grant.JobID + ".first"
-	r = httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"test","messages":[{"role":"user","content":"hi"}]}`))
-	r.Header.Set("X-Elida-API-Key", "proxy-key")
-	r.Header.Set("X-Session-ID", id)
-	r.Header.Set("X-Elida-Agent-Parent", "fake")
-	w = httptest.NewRecorder()
-	a.proxyHandler.ServeHTTP(w, r)
-	if w.Code != 200 {
-		t.Fatal("chat", w.Code)
+
+	chat := func(id, model, tools string) {
+		t.Helper()
+		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"tools":[` + tools + `]}`
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Elida-API-Key", "proxy-key")
+		req.Header.Set("X-Session-ID", id)
+		req.Header.Set("X-Elida-Agent-Parent", "fake")
+		rec := httptest.NewRecorder()
+		a.proxyHandler.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatal("chat", rec.Code)
+		}
 	}
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", a.cfg.AgentControls.Socket)
 	}}}
 	defer client.CloseIdleConnections()
+	register := func(token, payload string, want int) string {
+		t.Helper()
+		req, requestErr := http.NewRequestWithContext(t.Context(), "POST", "http://local/v1/nodes", strings.NewReader(payload))
+		if requestErr != nil {
+			t.Fatal(requestErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		reply, callErr := client.Do(req)
+		if callErr != nil {
+			t.Fatal(callErr)
+		}
+		defer reply.Body.Close()
+		if reply.StatusCode != want {
+			t.Fatalf("registration got %d want %d", reply.StatusCode, want)
+		}
+		if want != 201 {
+			return ""
+		}
+		var node map[string]string
+		if json.NewDecoder(reply.Body).Decode(&node) != nil || len(node) != 2 || node["job_id"] != grant.JobID || node["node_id"] == "" {
+			t.Fatal("registration response")
+		}
+		return node["node_id"]
+	}
+
+	const read = `{"type":"function","function":{"name":"catalog_read","parameters":{
+		"type":"object","properties":{"id":{"type":"string","enum":["dependency-01"]}},
+		"required":["id"],"additionalProperties":false}}}`
+	const write = `{"type":"function","function":{"name":"draft_create","parameters":{
+		"type":"object","properties":{
+			"template":{"type":"string","enum":["dependency-review-v1"]},
+			"target":{"type":"string","enum":["local-drafts"]}},
+		"required":["template","target"],"additionalProperties":false}}}`
+	id := grant.JobID + ".first"
+	chat(id, "test", read+","+write)
 	body := `{"job_id":"` + grant.JobID + `","ticket":"` + grant.Ticket + `","session_id":"` + id + `"}`
-	r, err := http.NewRequestWithContext(t.Context(), "POST", "http://local/v1/nodes", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
+	register("runner-token", `{"profile":"writer",`+body[1:], 404)
+	root := register("runner-token", body, 201)
+
+	// A different model and reordered keys still describe the same read operation.
+	childID := grant.JobID + ".research"
+	chat(childID, "small", `{"type":"function","function":{"name":"catalog_read","parameters":{
+		"required":["id"],"additionalProperties":false,
+		"properties":{"id":{"enum":["dependency-01"],"type":"string"}},"type":"object"}}}`)
+	childBody := `{"job_id":"` + grant.JobID + `","session_id":"` + childID + `","parent_id":"` + root + `","profile":"researcher"}`
+	register("proxy-key", childBody, 401)
+	for _, extra := range []string{`"client":"dev"`, `"depth":0`, `"profile":"writer"`, `"ticket":"other"`, `"ticket":null`, `"root_id":"fake"`} {
+		register("runner-token", "{"+extra+","+childBody[1:], 400)
 	}
-	r.Header.Set("Authorization", "Bearer runner-token")
-	resp, err := client.Do(r)
-	if err != nil {
-		t.Fatal(err)
+	child := register("runner-token", childBody, 201)
+	if child == root || register("runner-token", childBody, 201) != child {
+		t.Fatal("child retry changed identity")
 	}
-	defer resp.Body.Close()
-	var root session.AgentRoot
-	if resp.StatusCode != 201 || json.NewDecoder(resp.Body).Decode(&root) != nil || root.JobID != grant.JobID || root.NodeID == "" {
-		t.Fatal("registration", resp.StatusCode)
+	r = httptest.NewRequest("GET", "/control/agent-runs/"+grant.JobID, nil)
+	r.Header.Set("Authorization", "Bearer "+operator)
+	w = httptest.NewRecorder()
+	a.controlHandler.ServeHTTP(w, r)
+	var tree session.RunView
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &tree) != nil || len(tree.Nodes) != 2 {
+		t.Fatal("redacted tree", w.Code)
 	}
+	first, second := tree.Nodes[0], tree.Nodes[1]
+	if string(first.NodeID) != root || string(second.NodeID) != child || second.ParentID != first.NodeID || first.Allowed != 1 {
+		t.Fatal("tree identity or retry count")
+	}
+	if len(first.Permissions) != 2 || !first.Permissions[1].ReviewRequired || len(second.Permissions) != 1 || second.Permissions[0].Tool != "catalog.read" {
+		t.Fatal("unexpected permissions")
+	}
+
+	// An audit interval invalidates existing bindings even with no intervening chats.
+	a.policyEngine.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})
+	register("runner-token", childBody, 201)
+	a.policyEngine.ReloadConfig(policy.Config{Enabled: true, Mode: "audit"})
+	a.policyEngine.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})
+	register("runner-token", childBody, 404)
 }

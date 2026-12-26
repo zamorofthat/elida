@@ -1465,6 +1465,9 @@ func (a *app) initListeners() error {
 	if err != nil {
 		return err
 	}
+	if a.policyEngine != nil {
+		a.agentRuns.TrackEnforcement(a.policyEngine.EnforcementEpoch)
+	}
 	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, a.agentRuns, tokens)
 	return err
 }
