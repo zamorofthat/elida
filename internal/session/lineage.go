@@ -153,7 +153,7 @@ func (r *AgentRuns) Register(runner, id, ticket, raw string) (AgentRoot, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !r.now().Before(j.deadline) || s.agentAttached || !j.matches(s) {
+	if !r.now().Before(j.deadline) || s.RequestCount != 1 || s.agentAttached || !j.matches(s) {
 		return AgentRoot{}, false
 	}
 	s.agentAttached = true

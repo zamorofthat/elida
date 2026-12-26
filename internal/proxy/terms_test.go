@@ -272,8 +272,9 @@ func TestAgentRunHeaders(t *testing.T) {
 		r.Body = io.NopCloser(strings.NewReader(`{"model":"gemma","messages":[{"role":"user","content":"hello"}]}`))
 		r.ContentLength = -1
 		p.config.AgentControls.Mode = "observe"
+		p.config.Proxy.Auth = config.ProxyAuthConfig{Enabled: true, Keys: []config.ProxyAuthKey{{Name: "alice", Key: "alice-key"}}}
 		r.Header.Set("X-Session-ID", session.AgentJobPrefix+"job.worker")
-		r.Header.Set(session.ClaudeCodeSessionHeader, session.AgentJobPrefix+"job.worker")
+		r.Header.Set(session.ClaudeCodeSessionHeader, "alice:"+session.AgentJobPrefix+"job.worker")
 		r.Header.Set("X-Elida-Agent-Parent", "fake")
 		r.Header.Set("x-elida-agent-ticket", "secret")
 		w := serve(p, r)

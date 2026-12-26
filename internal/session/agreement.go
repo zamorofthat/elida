@@ -135,7 +135,7 @@ func (m *Manager) checkTerms(s *Session, offer, permitted Terms, enforce, commit
 		s.mu.Lock()
 		// A preflight, copied store record or later mode switch cannot
 		// establish provenance for an earlier offer.
-		if fresh && commit && enforce && cur == s && s.State == Active && s.resumeCount == 0 {
+		if fresh && commit && enforce && cur == s && s.State == Active && s.resumeCount == 0 && s.RequestCount <= 1 {
 			s.enforcedAgreement = a.Hash
 		} else if !enforce {
 			s.enforcedAgreement = ""
