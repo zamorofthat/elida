@@ -400,7 +400,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Reserved session ID", http.StatusForbidden)
 			return
 		}
-		p.wsHandler.ServeHTTP(w, r)
+		upgrade := r.Clone(r.Context())
+		p.stripProxyCredentials(upgrade.Header)
+		p.wsHandler.ServeHTTP(w, upgrade)
 		return
 	}
 
@@ -897,7 +899,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if backend != routedBackend && termsMode == "enforce" && isChatRequest(r, clientFormat) && apiFormat(backend.Type) == clientFormat {
 		backendReq.Header.Del("Authorization")
 		backendReq.Header.Del("X-Api-Key")
-		prepareBackendHeaders(backendReq.Header, backend)
+		p.prepareBackendHeaders(backendReq.Header, backend)
 	}
 	if reason := p.termsDestination(ctx, sess, backend, backendReq); reason != "" {
 		// A governed request must never change destinations after approval.
@@ -1121,7 +1123,7 @@ func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *rout
 			req.Header.Add(key, value)
 		}
 	}
-	prepareBackendHeaders(req.Header, backend)
+	p.prepareBackendHeaders(req.Header, backend)
 
 	// Set host header
 	req.Host = backend.URL.Host
@@ -1129,12 +1131,37 @@ func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *rout
 	return req
 }
 
+// Only remove ELIDA bearers. A client using the dedicated proxy header can
+// still supply a separate provider token. Failover can copy the original
+// headers again, so filter every outbound copy before injecting provider keys.
+func (p *Proxy) stripProxyCredentials(h http.Header) {
+	h.Del("X-Elida-API-Key")
+	values := h.Values("Authorization")
+	if len(values) == 0 || p.config == nil || !p.config.Proxy.Auth.Enabled {
+		return
+	}
+	auth := p.config.Proxy.Auth
+	h.Del("Authorization")
+	for _, value := range values {
+		scheme, token, _ := strings.Cut(value, " ")
+		matched := false
+		if strings.EqualFold(scheme, "Bearer") {
+			matched = auth.APIKey != "" && secureCompare(token, auth.APIKey)
+			for _, k := range auth.Keys {
+				matched = secureCompare(token, k.Key) || matched
+			}
+		}
+		if !matched {
+			h.Add("Authorization", value)
+		}
+	}
+}
+
 // prepareBackendHeaders makes a header set copied from the client fit to send
 // to backend: it strips headers that belong to ELIDA or that it cannot
 // handle, and injects the backend's own API key when one is configured.
-func prepareBackendHeaders(h http.Header, backend *router.Backend) {
-	// Strip ELIDA proxy auth header - don't leak to backend
-	h.Del("X-Elida-API-Key")
+func (p *Proxy) prepareBackendHeaders(h http.Header, backend *router.Backend) {
+	p.stripProxyCredentials(h)
 	// Strip Accept-Encoding to get uncompressed responses
 	// (we don't decompress, so compressed data would be garbled)
 	h.Del("Accept-Encoding")
@@ -2431,7 +2458,7 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 		newReq = newReq.WithContext(withoutCrossFormat(newReq.Context()))
 		newReq.URL = router.ForwardURL(fallbackBackend.URL, originalReq.URL)
 		newReq.Host = fallbackBackend.URL.Host
-		prepareBackendHeaders(newReq.Header, fallbackBackend)
+		p.prepareBackendHeaders(newReq.Header, fallbackBackend)
 	}
 
 	if p.termsDestination(ctx, sess, fallbackBackend, newReq) != "" {
@@ -2615,7 +2642,6 @@ func (p *Proxy) validateProxyAuth(r *http.Request) bool {
 	}
 
 	// Check Authorization: Bearer <token> (if not already used for backend auth)
-	// Note: Anthropic uses x-api-key, not Bearer, so this is safe
 	authHeader := r.Header.Get("Authorization")
 	if strings.HasPrefix(authHeader, "Bearer ") {
 		token := strings.TrimPrefix(authHeader, "Bearer ")
