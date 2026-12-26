@@ -661,9 +661,10 @@ a bearer token, is that client:
 - Its session IDs are namespaced by the client's name: `team-a:<id>`, whatever
   `<id>` the caller chose or ELIDA derived. Two clients can never share a
   session, and killing one client's session does not touch another's.
-- With no session ID of its own, a keyed client gets one session per backend in
-  its namespace (`team-a:default-<backend>`) instead of the per-address
-  fallback shared by everything behind one address.
+- With no supplied or derived session ID, a keyed client normally gets one
+  session per backend (`team-a:default-<backend>`). With KV routing enabled,
+  `POST /v1/chat/completions` uses `team-a:default-kv-group:<group>` across
+  the replicas of a configured KV group.
 - The name is recorded on the session as the `client` metadata entry, which the
   control API returns with the session.
 
@@ -683,13 +684,17 @@ every request and so start its own history again each time; risk is still kept
 per session. Per-client keys stop callers colliding and make each one
 attributable. They do not stop a caller resetting itself. Callers that
 authenticate with the shared key or sit on a trusted network keep the original
-weakness. Named WebSocket clients now use the same session IDs as HTTP.
-The configured session header takes precedence over a safe
-`X-Claude-Code-Session-Id`. Without either, a named upgrade uses
-`<client>:default-<backend>`. When KV routing is enabled for a replica group,
-upgrades share the chat session `<client>:default-kv-group:<group>` across
-its replicas. Disabling session generation makes an ID mandatory (HTTP 403
-when missing). ELIDA stores the client name with the initial session record.
+weakness.
+
+**Named WebSocket clients.** The configured session header takes precedence
+over a safe `X-Claude-Code-Session-Id`. Handshakes have no body to derive an
+ID from. Without either header, upgrades on `/v1/chat/completions` and its
+`/ws` alias use the chat POST default. All other upgrades, including
+`/v1/responses` and `/v1/realtime`, keep the selected backend's HTTP default
+even in a KV group. For example, a block on `team-a:default-a` stops a
+Responses upgrade on backend `a` and leaves backend `b` available.
+Disabling session generation makes an ID mandatory (HTTP 403 when missing).
+ELIDA stores the client name with the initial session record.
 
 Before upgrading, drain existing WebSocket sessions and review blocks on
 their old, unscoped IDs. They cannot be assigned automatically to a named
@@ -1114,7 +1119,7 @@ For HTTP requests ELIDA looks for a session ID in this order.
 1. The configured `session.header`, which defaults to `X-Session-ID`.
 2. `X-Claude-Code-Session-Id` when the value contains 1–64 ASCII letters, digits, dots, underscores, colons or hyphens.
 3. The enabled `session.derive_from` body sources, in the order below.
-4. With `session.generate_if_missing` enabled, a per-client and backend default for a named proxy key or the client-IP and backend fallback otherwise.
+4. With `session.generate_if_missing` enabled, a default based on the named client or client IP and the backend. For `POST /v1/chat/completions` with KV routing enabled, the backend's KV group takes its place when configured.
 
 A named proxy key scopes the resolved ID to its client. Use the returned session ID for control operations. With no named key, clients that supply the same ID can share a session. The example uses the default header without a named key.
 

@@ -272,6 +272,19 @@ func TestWebSocketNamedClientKVGroupKill(t *testing.T) {
 	if n := len(p.manager.ListAll()); n != 1 {
 		t.Fatalf("created %d sessions for the same named client and KV group", n)
 	}
+
+	// Only upgrades on these GET/alias paths share the chat POST block.
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil),
+		httptest.NewRequest(http.MethodPost, "/ws", nil),
+	} {
+		req.Header.Set("X-Elida-API-Key", "key")
+		req.Header.Set("X-Backend", "a")
+		w := serve(p, req)
+		if got := w.Header().Get("X-Session-ID"); w.Code != http.StatusOK || got != "team:default-a" {
+			t.Errorf("%s %s: status %d, session %q", req.Method, req.URL.Path, w.Code, got)
+		}
+	}
 }
 
 func TestWebSocketNamedClientEarlyKillAttribution(t *testing.T) {
@@ -302,5 +315,42 @@ func TestWebSocketNamedClientEarlyKillAttribution(t *testing.T) {
 	peer.SetSessionEndCallback(func(s *session.Session) { reported = s.Snapshot().Metadata["client"] })
 	if !peer.Kill("team:job") || reported != "team" {
 		t.Fatalf("early kill attributed to %q", reported)
+	}
+}
+
+func TestWebSocketNamedClientEndpointScope(t *testing.T) {
+	for _, tc := range []struct {
+		path, wantID string
+		kv           bool
+	}{
+		{"/v1/responses", "team:default-a", true},
+		{"/v1/realtime", "team:default-a", true},
+		{"/v1/chat/completions", "team:default-kv-group:replicas", true},
+		{"/v1/chat/completions", "team:default-a", false},
+	} {
+		t.Run(strings.TrimPrefix(tc.path, "/")+"/"+tc.wantID, func(t *testing.T) {
+			p, _, _ := kvFixture(t, func(c *config.Config) {
+				c.KV.Enabled = tc.kv
+				c.Proxy.Auth.Enabled = true
+				c.Proxy.Auth.Keys = []config.ProxyAuthKey{{Name: "team", Key: "key"}}
+			})
+			defer p.StopKV()
+			p.SetWebSocketHandler(ws.NewHandler(&config.WebSocketConfig{}, "X-Session-ID", p.manager, p.router))
+
+			req := kvRequest("")
+			req.URL.Path = tc.path
+			req.Header.Set("X-Elida-API-Key", "key")
+			req.Header.Set("X-Backend", "a")
+			if w := serve(p, req); w.Code != http.StatusOK || !p.manager.Kill(tc.wantID) {
+				t.Fatalf("HTTP status %d, expected session %q", w.Code, tc.wantID)
+			}
+
+			upgrade := upgradeRequest("key")
+			upgrade.URL.Path = tc.path
+			upgrade.Header.Set("X-Backend", "a")
+			if w := serve(p, upgrade); w.Code != http.StatusForbidden || len(p.manager.ListAll()) != 1 {
+				t.Fatalf("upgrade ignored HTTP block on %q: status %d, sessions %d", tc.wantID, w.Code, len(p.manager.ListAll()))
+			}
+		})
 	}
 }
