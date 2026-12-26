@@ -18,6 +18,7 @@ type streamUsage struct {
 	cached   int64
 	found    bool
 	reported bool
+	done     bool
 }
 
 // usageCounts is the usage object of every supported API. Anthropic reports
@@ -98,6 +99,11 @@ func (c *streamUsage) Write(chunk []byte) {
 }
 
 func (c *streamUsage) addLine(line []byte) {
+	// Match only a complete SSE data line, never text inside a JSON delta.
+	if data, ok := bytes.CutPrefix(line, []byte("data:")); ok && bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
+		c.done = true
+		return
+	}
 	// Most events carry no usage; skip them without parsing.
 	if !bytes.Contains(line, usageKey) && !bytes.Contains(line, evalCountKey) {
 		return

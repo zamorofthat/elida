@@ -935,13 +935,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Get("X-Backend") != "" && p.config.Backends[backend.Name].KVGroup != "" {
 		defer p.kv.trackExplicit(backend.Name)()
 	}
-	target := requestTarget{backend: backend, routed: routedBackend, model: clientModel}
+	target := requestTarget{backend: backend, routed: routedBackend, model: clientModel, route: route}
 	statusCode, bytesOut := p.handleBackend(w, backendReq, r, sess, &target, isStreaming)
 	backend = target.backend
 
-	if route != nil {
-		route.finish(backend, statusCode)
-	}
+	target.finishKV(statusCode)
 	if obs != nil {
 		if backend != routedBackend {
 			obs.turn.Reason = "failover"
@@ -1197,6 +1195,13 @@ func (p *Proxy) forwardWithoutSession(w http.ResponseWriter, r *http.Request, ba
 type requestTarget struct {
 	backend, routed *router.Backend
 	model           string
+	route           *kvRoute
+}
+
+func (t *requestTarget) finishKV(status int) {
+	if t.route != nil {
+		t.route.finish(t.backend, status)
+	}
 }
 
 func (t requestTarget) servingModel() string {
@@ -1306,7 +1311,7 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 		if obs, _ := req.Context().Value(kvObservationKey{}).(*kvObservation); obs != nil && resp.StatusCode == 200 {
 			resp.Body = &timedStream{resp.Body, obs}
 		}
-		return p.writeStream(w, resp, sess, backend, kill)
+		return p.writeStream(w, resp, sess, target, kill)
 	}
 	return p.writeStandard(w, resp, sess, backend, kill)
 }
@@ -1403,7 +1408,7 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 	return resp.StatusCode, int64(len(responseBody))
 }
 
-func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, kill <-chan struct{}) (int, int64) {
+func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *session.Session, target *requestTarget, kill <-chan struct{}) (int, int64) {
 	// Determine streaming format from content type
 	contentType := resp.Header.Get("Content-Type")
 	isSSE := strings.Contains(contentType, "text/event-stream")
@@ -1416,7 +1421,7 @@ func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *se
 
 	if !hasBlockingRules {
 		// No blocking rules - stream directly with async scan for flag-only rules
-		return p.handleStreamingDirect(w, resp, sess, backend, isSSE, kill)
+		return p.handleStreamingDirect(w, resp, sess, target, isSSE, kill)
 	}
 
 	// Determine streaming scan mode from config
@@ -1432,13 +1437,13 @@ func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *se
 	case "buffered":
 		// Full buffer mode - accumulate entire response before sending
 		// Higher latency but guaranteed pattern detection
-		return p.handleStreamingWithBuffer(w, resp, sess, backend, isSSE, kill)
+		return p.handleStreamingWithBuffer(w, resp, sess, target, isSSE, kill)
 	case "chunked":
 		fallthrough
 	default:
 		// Chunked mode - scan as chunks arrive with overlap buffer
 		// Lower latency, real-time termination on detection
-		return p.handleStreamingChunked(w, resp, sess, backend, isSSE, kill)
+		return p.handleStreamingChunked(w, resp, sess, target, isSSE, kill)
 	}
 }
 
@@ -1451,7 +1456,8 @@ func (p *Proxy) streamBufferLimit() int {
 
 // handleStreamingWithBuffer accumulates the full response before sending
 // Used when block/terminate response rules are configured (adds latency)
-func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool, kill <-chan struct{}) (int, int64) {
+func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Response, sess *session.Session, target *requestTarget, isSSE bool, kill <-chan struct{}) (int, int64) {
+	backend := target.backend
 	limit := p.streamBufferLimit()
 	timeout := p.config.Policy.Streaming.BufferTimeout
 	if timeout <= 0 {
@@ -1529,7 +1535,8 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 		}
 	}
 
-	// Response passed policy check - now send to client
+	// The complete reply passed policy. Publish before any bytes can reach the client.
+	target.finishKV(resp.StatusCode)
 	sess.AddBytes(0, int64(len(responseBody)))
 
 	// Capture response for capture-all mode
@@ -1565,7 +1572,8 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 
 // handleStreamingChunked scans chunks as they arrive with overlap for cross-boundary patterns
 // Low latency: chunks are forwarded immediately, stream terminated on detection
-func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool, kill <-chan struct{}) (int, int64) {
+func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Response, sess *session.Session, target *requestTarget, isSSE bool, kill <-chan struct{}) (int, int64) {
+	backend := target.backend
 	// Copy response headers
 	for key, values := range resp.Header {
 		for _, value := range values {
@@ -1660,7 +1668,9 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 				chunks = append(chunks, "") // sentinel to prevent repeated warnings
 			}
 
-			// Forward chunk to client
+			if isSSE && usage.done {
+				target.finishKV(resp.StatusCode)
+			}
 			_, writeErr := w.Write(chunk)
 			if writeErr != nil {
 				slog.Error("failed to write chunk",
@@ -1735,7 +1745,8 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 
 // handleStreamingDirect streams directly to client with async scanning
 // Used when only flag actions are configured (no latency impact)
-func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool, kill <-chan struct{}) (int, int64) {
+func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response, sess *session.Session, target *requestTarget, isSSE bool, kill <-chan struct{}) (int, int64) {
+	backend := target.backend
 	// Copy response headers
 	for key, values := range resp.Header {
 		for _, value := range values {
@@ -1801,7 +1812,9 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 				chunks = append(chunks, "") // sentinel to prevent repeated warnings
 			}
 
-			// Write to client
+			if isSSE && usage.done {
+				target.finishKV(resp.StatusCode)
+			}
 			_, writeErr := w.Write(chunk)
 			if writeErr != nil {
 				slog.Error("failed to write chunk",

@@ -195,7 +195,7 @@ func TestKillAndResumeDuringResponseRead(t *testing.T) {
 			if mode == "standard" {
 				p.writeStandard(w, resp, sess, backend, kill)
 			} else {
-				p.writeStream(w, resp, sess, backend, kill)
+				p.writeStream(w, resp, sess, &requestTarget{backend: backend}, kill)
 			}
 			if kill == sess.KillChan() || !sess.IsActive() {
 				t.Fatal("new session did not resume during read")
