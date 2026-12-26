@@ -61,3 +61,21 @@ func (a *agentRegistration) start(w http.ResponseWriter, r *http.Request) {
 	}
 	http.Error(w, "registration denied", http.StatusForbidden)
 }
+
+func (a *agentRegistration) inspect(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	p := principal(r)
+	subject, oidc := strings.CutPrefix(p.Subject, "oidc:")
+	// Static control keys also have role admin. Only explicit OIDC roles
+	// may inspect this site, even through the administrator fast path.
+	if !oidc || subject == "" || p.Role != "operator" && p.Role != "admin" || r.Method != http.MethodGet {
+		http.Error(w, "OIDC operator or administrator required", http.StatusForbidden)
+		return
+	}
+	tree, ok := a.runs.Inspect(r.PathValue("id"), a.issuer, subject, p.Role == "admin")
+	if !ok || r.URL.RawQuery != "" || r.Context().Err() != nil {
+		http.NotFound(w, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, tree)
+}

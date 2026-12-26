@@ -71,6 +71,9 @@ func (h *Handler) authenticate(r *http.Request) (identity.Principal, error) {
 // Match the same route pattern as ServeMux. New endpoints grant no privileges
 // to restricted roles until explicitly listed here.
 func permitted(role, method, pattern, path string) bool {
+	if pattern == "/control/agent-runs/{id}" {
+		return method == http.MethodGet && (role == "operator" || role == "admin")
+	}
 	if pattern == "/control/agent-runs" {
 		return role == "operator" && method == http.MethodPost
 	}

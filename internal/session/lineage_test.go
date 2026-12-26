@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -251,6 +252,319 @@ func TestLineagePendingDelivery(t *testing.T) {
 				}
 				if runs.jobs[g.JobID].agreementHash != "" {
 					t.Fatal("audited agreement granted authority")
+				}
+			})
+		})
+	}
+}
+
+const readSchema = `{"additionalProperties":false,"properties":{"id":{"enum":["dependency-01"],"type":"string"}},"required":["id"],"type":"object"}`
+const writeSchema = `{"additionalProperties":false,"properties":{"target":{"enum":["local-drafts"],"type":"string"},"template":{"enum":["dependency-review-v1"],"type":"string"}},"required":["template","target"],"type":"object"}`
+
+func workerTerms() Terms {
+	return Terms{Model: "small", Tools: map[string]string{"catalog_read": digest([]byte(readSchema)), "draft_create": digest([]byte(writeSchema))}}
+}
+
+func workerChat(t *testing.T, m *Manager, raw, client string, terms Terms, mode string) *Session {
+	t.Helper()
+	s, err := m.AcquireWithClient(NamedSessionID(client, raw, ""), terms.Model, "", client)
+	if err != nil || s == nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	s.TouchAndRecord(1, terms.Model)
+	switch mode {
+	case "missing":
+	case "preflight":
+		m.PreflightTerms(s, terms, terms)
+	case "audit":
+		m.ObserveTerms(s, terms, terms)
+		m.CheckTerms(s, terms, terms, true)
+	default:
+		m.CheckTerms(s, terms, terms, true)
+	}
+	if mode == "version" {
+		s.Agreement.Version++
+	}
+	if finish := s.BeginAgentChat(); finish != nil {
+		finish(mode != "interrupted")
+	}
+	return s
+}
+
+func supervisor(t *testing.T, m *Manager, terms Terms) NodeView {
+	t.Helper()
+	r := m.agentRuns
+	g, err := r.Start(AgentInitiator{Issuer: "issuer", Subject: "operator", Runner: "local", Client: "dev", Profile: "supervisor"}, r.now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	terms.Model = "large"
+	raw := g.JobID + ".root"
+	workerChat(t, m, raw, "dev", terms, "enforce")
+	return attachWorker(t, m, RegisterRequest{JobID: g.JobID, SessionID: raw, Ticket: g.Ticket, Profile: "supervisor"})
+}
+
+func childRequest(t *testing.T, m *Manager, parent NodeView, suffix string, profile ProfileID) RegisterRequest {
+	t.Helper()
+	raw := parent.JobID + "." + suffix
+	workerChat(t, m, raw, "dev", workerTerms(), "enforce")
+	return RegisterRequest{JobID: parent.JobID, SessionID: raw, Profile: profile, ParentID: parent.NodeID}
+}
+
+func attachWorker(t *testing.T, m *Manager, req RegisterRequest) NodeView {
+	t.Helper()
+	node, err := m.RegisterNode(t.Context(), RunnerPrincipal{Runner: "local"}, req)
+	if err != nil || node.NodeID == "" {
+		t.Fatalf("register %s: %v", req.Profile, err)
+	}
+	return node
+}
+
+func denyWorker(t *testing.T, m *Manager, req RegisterRequest) {
+	t.Helper()
+	if _, err := m.RegisterNode(t.Context(), RunnerPrincipal{Runner: "local"}, req); err == nil {
+		t.Fatalf("accepted invalid registration for %s", req.Profile)
+	}
+}
+
+func TestLineageScope(t *testing.T) {
+	m, r, now := newTestRuns(t)
+	root := supervisor(t, m, workerTerms())
+	other := supervisor(t, m, workerTerms())
+	*now = now.Add(2 * time.Minute) // Child bootstrap outlives the root ticket.
+	raw := root.JobID + ".worker"
+	foreign := workerChat(t, m, raw, "other", workerTerms(), "enforce")
+	req := RegisterRequest{JobID: root.JobID, SessionID: raw, ParentID: root.NodeID, Profile: "researcher"}
+	denyWorker(t, m, req)
+	s := workerChat(t, m, raw, "dev", workerTerms(), "enforce")
+	if _, err := m.RegisterNode(t.Context(), RunnerPrincipal{Runner: "other"}, req); err == nil {
+		t.Fatal("wrong runner")
+	}
+	for _, parent := range []NodeID{"", "missing", other.NodeID} {
+		bad := req
+		bad.ParentID = parent
+		denyWorker(t, m, bad)
+	}
+	bad := req
+	bad.JobID = other.JobID
+	bad.ParentID = other.NodeID
+	denyWorker(t, m, bad)
+	child := attachWorker(t, m, req)
+	if foreign.agentAttached || !s.agentAttached || child.RootID != root.NodeID || child.ParentID != root.NodeID || child.Depth != 1 || child.Profile != "researcher" || len(child.Permissions) != 1 || child.Permissions[0].Tool != "catalog.read" {
+		t.Fatal("wrong binding")
+	}
+	child.Permissions[0].Tool = "draft.create"
+	s.TouchAndRecord(1, "small")
+	if retry := attachWorker(t, m, req); retry.NodeID != child.NodeID || retry.Permissions[0].Tool != "catalog.read" {
+		t.Fatal("mutable or non-idempotent attachment")
+	}
+	leaf := attachWorker(t, m, childRequest(t, m, child, "leaf", "reader"))
+	bad = req
+	bad.ParentID = leaf.NodeID
+	denyWorker(t, m, bad)
+	bad = req
+	bad.Profile = "reader"
+	denyWorker(t, m, bad)
+	denyWorker(t, m, childRequest(t, m, child, "writer", "writer"))
+	denyWorker(t, m, childRequest(t, m, child, "unknown", "admin"))
+	if !m.Kill(s.ID) || !m.Resume(s.ID) {
+		t.Fatal("resume")
+	}
+	denyWorker(t, m, req)
+	denyWorker(t, m, childRequest(t, m, leaf, "grand", "reader"))
+	sibling := attachWorker(t, m, childRequest(t, m, root, "sibling", "writer"))
+	if len(sibling.Permissions) != 1 || !sibling.Permissions[0].ReviewRequired || sibling.Permissions[0].Target != "local-drafts" {
+		t.Fatal("writer scope")
+	}
+	view, ok := r.Inspect(root.JobID, "issuer", "operator", false)
+	if !ok || len(view.Nodes) != 4 || view.Nodes[0].Allowed != 2 || view.Nodes[1].Lifecycle != "closed" || view.Nodes[1].Denied == 0 || view.Nodes[2].Lifecycle != "closed" || view.Nodes[3].Lifecycle != "active" {
+		t.Fatal("branch isolation or counts", view)
+	}
+	m.store.Delete(s.ID)
+	workerChat(t, m, raw, "dev", workerTerms(), "enforce")
+	denyWorker(t, m, req)
+	*now = now.Add(time.Hour)
+	denyWorker(t, m, childRequest(t, m, root, "late", "reader"))
+	if _, ok := r.Inspect(root.JobID, "issuer", "operator", false); ok {
+		t.Fatal("expired view")
+	}
+}
+
+func raceWorkers(t *testing.T, m *Manager, first, second RegisterRequest) {
+	t.Helper()
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, req := range []RegisterRequest{first, second} {
+		go func() {
+			<-start
+			_, err := m.RegisterNode(t.Context(), RunnerPrincipal{Runner: "local"}, req)
+			results <- err
+		}()
+	}
+	close(start)
+	a, b := <-results, <-results
+	if (a == nil) == (b == nil) {
+		t.Fatalf("expected one winner: %v, %v", a, b)
+	}
+}
+
+func TestLineageConcurrentAttach(t *testing.T) {
+	m, _, _ := newTestRuns(t)
+	root := supervisor(t, m, workerTerms())
+	child := attachWorker(t, m, childRequest(t, m, root, "research", "researcher"))
+	a := childRequest(t, m, root, "choice", "reader")
+	b := a
+	b.ParentID = child.NodeID
+	raceWorkers(t, m, a, b)
+}
+
+func TestLineageAgreementIntersection(t *testing.T) {
+	for _, mode := range []string{"missing", "preflight", "audit", "version", "interrupted", "different schema", "wrong name", "audit ancestor", "changed hash", "epoch"} {
+		t.Run(mode, func(t *testing.T) {
+			m, r, _ := newTestRuns(t)
+			epoch := uint64(1)
+			r.epoch = func() uint64 { return epoch }
+			root := supervisor(t, m, workerTerms())
+			terms := workerTerms()
+			if mode == "different schema" {
+				terms.Tools["catalog_read"] = "different"
+			}
+			if mode == "wrong name" {
+				terms.Tools["catalog.read"] = terms.Tools["catalog_read"]
+				delete(terms.Tools, "catalog_read")
+			}
+			raw := root.JobID + ".child"
+			workerChat(t, m, raw, "dev", terms, mode)
+			s, _ := m.store.Get(NamedSessionID("dev", root.JobID+".root", ""))
+			switch mode {
+			case "audit ancestor":
+				m.ObserveTerms(s, s.Agreement.Terms, s.Agreement.Terms)
+			case "changed hash":
+				s.Agreement.Hash = "different"
+			case "epoch":
+				epoch++
+			}
+			denyWorker(t, m, RegisterRequest{JobID: root.JobID, SessionID: raw, ParentID: root.NodeID, Profile: "reader"})
+		})
+	}
+	m, _, _ := newTestRuns(t)
+	terms := workerTerms()
+	delete(terms.Tools, "draft_create")
+	root := supervisor(t, m, terms)
+	if len(root.Permissions) != 1 {
+		t.Fatal("root was not narrowed")
+	}
+	denyWorker(t, m, childRequest(t, m, root, "w", "writer"))
+	attachWorker(t, m, childRequest(t, m, root, "r", "reader"))
+	terms = workerTerms()
+	terms.Tools["catalog_read"] = "altered"
+	root = supervisor(t, m, terms)
+	denyWorker(t, m, childRequest(t, m, root, "reader", "reader"))
+}
+
+func TestLineageBounds(t *testing.T) {
+	m, _, _ := newTestRuns(t)
+	root := supervisor(t, m, workerTerms())
+	if root.Depth != 0 {
+		t.Fatal("root depth")
+	}
+	p := root
+	for i := 1; i <= 4; i++ {
+		p = attachWorker(t, m, childRequest(t, m, p, fmt.Sprint(i), "reader"))
+		if p.Depth != i {
+			t.Fatal("depth", p.Depth)
+		}
+	}
+	denyWorker(t, m, childRequest(t, m, p, "deep", "reader"))
+	for i := 2; i <= 15; i++ {
+		attachWorker(t, m, childRequest(t, m, root, fmt.Sprintf("direct%d", i), "reader"))
+	}
+	raceWorkers(t, m, childRequest(t, m, root, "a", "reader"), childRequest(t, m, root, "b", "reader"))
+	m.Kill(NamedSessionID("dev", root.JobID+".direct2", ""))
+	denyWorker(t, m, childRequest(t, m, root, "extra", "reader"))
+
+	// Fill one tree breadth first. Retiring a leaf cannot replenish historical limits.
+	tree := []NodeView{supervisor(t, m, workerTerms())}
+	for i := 1; i < 64; i++ {
+		tree = append(tree, attachWorker(t, m, childRequest(t, m, tree[(i-1)/16], fmt.Sprint(i), "reader")))
+	}
+	m.Kill(NamedSessionID("dev", tree[0].JobID+".63", ""))
+	denyWorker(t, m, childRequest(t, m, tree[4], "overflow", "reader"))
+	if view, ok := m.agentRuns.Inspect(tree[0].JobID, "issuer", "operator", false); !ok || len(view.Nodes) != 64 {
+		t.Fatal("wrong tree history")
+	}
+}
+
+func TestLineageBoundsGlobal(t *testing.T) {
+	m, r, now := newTestRuns(t)
+	first := supervisor(t, m, workerTerms())
+	*now = now.Add(time.Second)
+	root := supervisor(t, m, workerTerms())
+	for range 4093 {
+		supervisor(t, m, workerTerms())
+	}
+	a := childRequest(t, m, root, "a", "reader")
+	b := childRequest(t, m, root, "b", "reader")
+	raceWorkers(t, m, a, b)
+	op := AgentInitiator{Issuer: "issuer", Subject: "operator", Runner: "local", Client: "dev", Profile: "supervisor"}
+	if _, err := r.Start(op, now.Add(time.Hour)); !errors.Is(err, ErrAgentCapacity) {
+		t.Fatal("overcommitted root")
+	}
+	*now = now.Add(time.Hour - time.Second)
+	if _, ok := r.Root("local", first.JobID); ok {
+		t.Fatal("first root still live")
+	}
+	attachWorker(t, m, childRequest(t, m, root, "after", "reader"))
+	denyWorker(t, m, childRequest(t, m, root, "full", "reader"))
+	m.Kill(NamedSessionID("dev", root.JobID+".after", ""))
+	issueTestRun(t, r)
+	denyWorker(t, m, childRequest(t, m, root, "reserved", "reader"))
+}
+
+func TestLineageParentPrecedesChild(t *testing.T) {
+	m, _, _ := newTestRuns(t)
+	root := supervisor(t, m, workerTerms())
+	early := childRequest(t, m, root, "early", "reader")
+	parent := attachWorker(t, m, childRequest(t, m, root, "later", "researcher"))
+	early.ParentID = parent.NodeID
+	denyWorker(t, m, early)
+}
+
+func TestLineagePendingChild(t *testing.T) {
+	for _, change := range []string{"none", "kill", "replace", "expire"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, _, now := newTestRuns(t)
+				root := supervisor(t, m, workerTerms())
+				raw := root.JobID + ".child"
+				s, err := m.AcquireWithClient(NamedSessionID("dev", raw, ""), "small", "", "dev")
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.TouchAndRecord(1, "small")
+				m.CheckTerms(s, workerTerms(), workerTerms(), true)
+				finish := s.BeginAgentChat()
+				result := make(chan error, 1)
+				go func() {
+					_, attachErr := m.RegisterNode(t.Context(), RunnerPrincipal{Runner: "local"}, RegisterRequest{JobID: root.JobID, SessionID: raw, Profile: "reader", ParentID: root.NodeID})
+					result <- attachErr
+				}()
+				synctest.Wait()
+				if len(result) > 0 {
+					t.Fatal("did not wait for delivery")
+				}
+				switch change {
+				case "kill":
+					m.Kill(NamedSessionID("dev", root.JobID+".root", ""))
+				case "replace":
+					m.store.Delete(s.ID)
+					workerChat(t, m, raw, "dev", workerTerms(), "enforce")
+				case "expire":
+					*now = now.Add(time.Hour)
+				}
+				finish(true)
+				if got := <-result; (got == nil) != (change == "none") {
+					t.Fatalf("after %s: %v", change, got)
 				}
 			})
 		})
