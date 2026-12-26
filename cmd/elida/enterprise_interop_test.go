@@ -126,7 +126,12 @@ external_policy:
   endpoint: http://%s/v1/data/elida/decision
 `, proxyAddr, backend.URL, proxyKey, controlAddr, issuer, opaAddr))
 	control := "http://" + controlAddr + "/control/"
-	startInterop(t, dir, client, control+"ready", os.Args[0], []string{"ELIDA_INTEROP_CHILD=1", "TEST_POLICY_BEARER=" + policyKey}, "-test.run=^TestEnterpriseDexOPA$")
+	// The child starts in the fixture directory, so argv[0] may no longer resolve.
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	startInterop(t, dir, client, control+"ready", executable, []string{"ELIDA_INTEROP_CHILD=1", "TEST_POLICY_BEARER=" + policyKey}, "-test.run=^TestEnterpriseDexOPA$")
 
 	request := func(method, endpoint, token, body, id string, want int) []byte {
 		t.Helper()
@@ -153,19 +158,33 @@ external_policy:
 		}
 		return raw
 	}
-	token := func(name, clientID string) string { return dexToken(t, client, issuer, clientID, clientSecret, name) }
-	viewer, operator, admin, reviewer := token("audit", "elida"), token("ops", "elida"), token("admins", "elida"), token("reviews", "elida")
+	// Issue each role token just before use. Dex gives this fixture a
+	// ten-second lifetime so the stream expiry check can run quickly.
+	token := func(name string) string {
+		t.Helper()
+		return dexToken(t, client, issuer, "elida", clientSecret, name)
+	}
 	request("GET", control+"stats", "", "", "", 401)
-	request("GET", control+"stats", token("audit", "other"), "", "", 401)
-	request("GET", control+"stats", token("unmapped", "elida"), "", "", 403)
-	request("GET", control+"stats", token("conflict", "elida"), "", "", 403)
-	request("GET", control+"stats", viewer, "", "", 200)
-	request("GET", control+"sessions", viewer, "", "", 403)
-	request("GET", control+"sessions", operator, "", "", 200)
-	request("GET", control+"settings", operator, "", "", 403)
-	request("GET", control+"settings", admin, "", "", 200)
-	request("GET", control+"sessions", reviewer, "", "", 403)
+	wrongAudience := dexToken(t, client, issuer, "other", clientSecret, "audit")
+	request("GET", control+"stats", wrongAudience, "", "", 401)
+	request("GET", control+"stats", token("unmapped"), "", "", 403)
+	request("GET", control+"stats", token("conflict"), "", "", 403)
+	request("GET", control+"stats", token("audit"), "", "", 200)
+	request("GET", control+"sessions", token("audit"), "", "", 403)
+	request("GET", control+"sessions", token("ops"), "", "", 200)
+	request("GET", control+"settings", token("ops"), "", "", 403)
+	request("GET", control+"settings", token("admins"), "", "", 200)
+	request("GET", control+"sessions", token("reviews"), "", "", 403)
 	t.Log("Verified viewer, operator, admin and approver roles. Missing tokens, wrong audiences and unmapped or conflicting groups were rejected.")
+
+	// Cross a real token expiry before approval and resume. Those calls must
+	// work even when all tokens from the initial role checks have expired.
+	op := token("ops")
+	verifyStreamExpiry(t, client, control+"sessions/events", op)
+	request("GET", control+"stats", op, "", "", 401)
+	request("GET", control+"stats", token("ops"), "", "", 200)
+	t.Log("The live feed closed on expiry. ELIDA rejected the old token and accepted a fresh one.")
+
 	infer := func(model, id string, want int) []byte {
 		t.Helper()
 		payload := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"synthetic-only"}]}`, model)
@@ -185,28 +204,28 @@ external_policy:
 		return data.ID
 	}
 	id := pending(infer("review", "", 403))
-	queue := request("GET", control+"approvals", reviewer, "", "", 200)
+	queue := request("GET", control+"approvals", token("reviews"), "", "", 200)
 	if !bytes.Contains(queue, []byte(id)) || bytes.Contains(queue, []byte("synthetic-only")) || forwarded.Load() != 1 {
 		t.Fatal("incorrect review metadata or premature forwarding")
 	}
 	approve := control + "approvals/" + id + "/approve"
-	request("POST", approve, admin, "", "", 403)
-	request("POST", approve, reviewer, "", "", 200)
+	request("POST", approve, token("admins"), "", "", 403)
+	request("POST", approve, token("reviews"), "", "", 200)
 	infer("review", id, 200)
 	infer("review", id, 403)
 	rejected := pending(infer("review", "", 403))
-	request("POST", control+"approvals/"+rejected+"/deny", reviewer, "", "", 200)
+	request("POST", control+"approvals/"+rejected+"/deny", token("reviews"), "", "", 200)
 	infer("review", rejected, 403)
 	t.Log("OPA allow, deny, undefined and human review verified, including rejection and replay")
 
 	session := control + "sessions/dev:interop/"
-	request("POST", session+"kill", operator, "", "", 200)
+	request("POST", session+"kill", token("ops"), "", "", 200)
 	if !bytes.Contains(infer("public", "", 403), []byte("session_terminated")) {
 		t.Fatal("killed session was not rejected locally")
 	}
-	resume := pending(request("POST", session+"resume", operator, "", "", 403))
-	request("POST", control+"approvals/"+resume+"/approve", reviewer, "", "", 200)
-	request("POST", session+"resume", operator, "", resume, 200)
+	resume := pending(request("POST", session+"resume", token("ops"), "", "", 403))
+	request("POST", control+"approvals/"+resume+"/approve", token("reviews"), "", "", 200)
+	request("POST", session+"resume", token("ops"), "", resume, 200)
 	stopOPA()
 	infer("public", "", 503)
 	if got := forwarded.Load(); got != 2 {
@@ -219,14 +238,6 @@ external_policy:
 		t.Fatal("expected exactly one additional model call after OPA recovered")
 	}
 	t.Log("OPA recovered without restarting ELIDA. Exactly three requests reached the model.")
-
-	// Verify expiry over a real stream. Waiting for EOF avoids sleeps tied
-	// to token issue time and also catches a stream closed too early.
-	op := token("ops", "elida")
-	verifyStreamExpiry(t, client, control+"sessions/events", op)
-	request("GET", control+"stats", op, "", "", 401)
-	request("GET", control+"stats", token("ops", "elida"), "", "", 200)
-	t.Log("The live feed closed on expiry. ELIDA rejected the old token and accepted a fresh one.")
 }
 
 func verifyStreamExpiry(t *testing.T, client *http.Client, endpoint, token string) {
