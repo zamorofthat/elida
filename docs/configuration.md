@@ -648,7 +648,7 @@ proxy:
 ### Security Features
 
 - **Constant-time comparison** — Uses `crypto/subtle.ConstantTimeCompare` to prevent timing attacks
-- **Header stripping** — `X-Elida-API-Key` is stripped before forwarding to backend (not leaked)
+- **Header stripping** — ELIDA removes `X-Elida-API-Key` and, when proxy auth is enabled, bearer tokens matching a shared or named proxy key from HTTP requests, failover attempts and WebSocket upgrades. To send separate provider credentials, use `X-Elida-API-Key` for ELIDA and `Authorization` for the provider. A configured backend key still takes precedence on HTTP requests.
 - **Health bypass** — `/health`, `/healthz`, `/ready`, `/readyz` bypass auth for load balancer probes
 
 ### Per-client keys (`proxy.auth.keys`)
