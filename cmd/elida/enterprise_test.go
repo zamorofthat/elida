@@ -25,7 +25,7 @@ import (
 
 // Run the actual startup wiring with a local TLS issuer. No external identity
 // provider, customer data or credentials are used.
-func enterpriseReviewer(t *testing.T, a *app) string {
+func enterpriseToken(t *testing.T, a *app, subject, role string) string {
 	t.Helper()
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -40,7 +40,7 @@ func enterpriseReviewer(t *testing.T, a *app) string {
 	})
 	issuer := httptest.NewTLSServer(mux)
 	t.Cleanup(issuer.Close)
-	a.cfg.Control.Auth = config.ControlAuthConfig{Enabled: true, OIDC: identity.Config{Enabled: true, Issuer: issuer.URL, ClientID: "elida", SubjectRoles: map[string]string{"reviewer": "approver"}}}
+	a.cfg.Control.Auth = config.ControlAuthConfig{Enabled: true, OIDC: identity.Config{Enabled: true, Issuer: issuer.URL, ClientID: "elida", SubjectRoles: map[string]string{subject: role}}}
 	// This non-parallel test scopes trust in the test CA to discovery. The
 	// verifier retains that transport for JWKS refresh.
 	old := http.DefaultTransport
@@ -54,7 +54,7 @@ func enterpriseReviewer(t *testing.T, a *app) string {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	raw, err := json.Marshal(map[string]any{"iss": issuer.URL, "aud": "elida", "sub": "reviewer", "iat": now.Unix(), "exp": now.Add(time.Minute).Unix()})
+	raw, err := json.Marshal(map[string]any{"iss": issuer.URL, "aud": "elida", "sub": subject, "iat": now.Unix(), "exp": now.Add(time.Minute).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestEnterpriseFleetToHumanReview(t *testing.T) {
 	edge.cfg.Fleet = fleet.Config{ManagerURL: manager.URL, ID: "east", TokenEnv: "FLEET_EAST", PollInterval: time.Second}
 	edge.cfg.ExternalPolicy = pdp.Config{Enabled: true, Endpoint: policy.URL}
 	edge.cfg.Approvals.Enabled = true
-	reviewer := enterpriseReviewer(t, edge)
+	reviewer := enterpriseToken(t, edge, "reviewer", "approver")
 	edge.initSessionStore()
 	edge.initProxy()
 	edge.initControlAPI()

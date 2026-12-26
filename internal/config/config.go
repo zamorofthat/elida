@@ -63,11 +63,12 @@ func autoBackendKey(name, typ string) (string, string) {
 
 // Config holds all configuration for ELIDA
 type Config struct {
-	Approvals      approval.Config `yaml:"approvals,omitempty"`
-	ExternalPolicy pdp.Config      `yaml:"external_policy,omitempty"`
-	Fleet          fleet.Config    `yaml:"fleet,omitempty"`
-	Isolation      IsolationConfig `yaml:"cache_isolation"`
-	KV             KVConfig        `yaml:"kv_routing"`
+	AgentControls  AgentControlsConfig `yaml:"agent_controls,omitempty"`
+	Approvals      approval.Config     `yaml:"approvals,omitempty"`
+	ExternalPolicy pdp.Config          `yaml:"external_policy,omitempty"`
+	Fleet          fleet.Config        `yaml:"fleet,omitempty"`
+	Isolation      IsolationConfig     `yaml:"cache_isolation"`
+	KV             KVConfig            `yaml:"kv_routing"`
 
 	Listen          string                   `yaml:"listen"`
 	Backend         string                   `yaml:"backend"`  // Single backend (backward compat)

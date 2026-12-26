@@ -9,6 +9,14 @@ func (c *Config) GovernsInference() bool {
 }
 
 func (c *Config) ValidateEnterprise() error {
+	_, err := c.ResolveRunnerTokens()
+	return err
+}
+
+func (c *Config) validateEnterprise(runners map[string]string) error {
+	if err := c.validateAgentControls(runners); err != nil {
+		return err
+	}
 	auth := c.Control.Auth
 	oidc := auth.OIDC
 	if err := oidc.Validate(); err != nil {
@@ -75,6 +83,9 @@ func (c *Config) ValidateEnterprise() error {
 	}
 	for _, reporter := range c.Control.OutcomeReporters {
 		keys = append(keys, reporter.Key, reporter.ReviewerKey)
+	}
+	for _, token := range runners {
+		keys = append(keys, token)
 	}
 	seen := map[string]bool{}
 	for _, key := range keys {

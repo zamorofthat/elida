@@ -6,6 +6,8 @@ before building a client. Experimental fields can appear inside stable responses
 
 [Experimental enterprise controls](enterprise-controls.md) add OIDC roles, approval requests and fleet management. The guide includes the required credentials and request examples for `/control/approvals`, `/control/fleet` and `/control/fleet/sync`.
 
+[Agent run registration](agent-controls.md) adds an opt-in operator route and a private Unix socket for local runners.
+
 ## Dashboard
 
 Open `http://localhost:9090/` in your browser for the web dashboard.

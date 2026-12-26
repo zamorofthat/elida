@@ -353,6 +353,18 @@ func parseTTSRequest(provider string, body []byte) *TTSRequestInfo {
 
 // ServeHTTP handles incoming requests
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Strip untrusted agent control headers before upgrades and retry clones.
+	const agentHeader = "X-Elida-Agent-"
+	for name := range r.Header {
+		if len(name) >= len(agentHeader) && strings.EqualFold(name[:len(agentHeader)], agentHeader) {
+			delete(r.Header, name)
+		}
+	}
+	observeAgents := p.config.AgentControls.Mode == "observe"
+	if observeAgents && (r.URL.Path == "/v1/nodes" || strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/root")) {
+		http.NotFound(w, r)
+		return
+	}
 	// Proxy authentication check (skip health endpoints). A request that
 	// authenticates with a per-client key is that client (authClient); the
 	// shared key and a trusted network carry no client name.
@@ -414,7 +426,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			r = r.WithContext(session.WithClientIdentity(r.Context(), authClient, id, useKVGroup))
 		}
-		if p.reservedOutcomeID(r.Header.Get(p.config.Session.Header)) {
+		if p.reservedOutcomeID(r.Header.Get(p.config.Session.Header)) ||
+			(observeAgents && authClient == "" && agentSessionID(p.resolveSessionID(r, nil))) {
 			http.Error(w, "Reserved session ID", http.StatusForbidden)
 			return
 		}
@@ -495,7 +508,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// field / configured path; backend-independent so failover doesn't split
 	// a conversation) -> per-(client,backend) IP-hash fallback.
 	sessionID := p.resolveSessionID(r, requestBody)
-	if authClient == "" && p.reservedOutcomeID(sessionID) {
+	if authClient == "" && (p.reservedOutcomeID(sessionID) || observeAgents && agentSessionID(sessionID)) {
 		http.Error(w, "Named client required", http.StatusForbidden)
 		return
 	}
@@ -504,6 +517,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Session identity required", http.StatusForbidden)
 		return
 	}
+	agentChat := observeAgents && strings.HasPrefix(sessionID, session.AgentJobPrefix) &&
+		r.Method == http.MethodPost && r.Header.Get("Upgrade") == "" &&
+		(r.URL.Path == "/v1/messages" && apiFormat(backend.Type) == formatAnthropic ||
+			r.URL.Path == "/v1/chat/completions" && apiFormat(backend.Type) == formatOpenAI) &&
+		p.clearIdentity(r, authClient, sessionID)
 	termsMode := p.agreementMode()
 	if termsMode == "enforce" && (isChatRequest(r, formatAnthropic) || isChatRequest(r, "openai")) {
 		if !isChatRequest(r, apiFormat(backend.Type)) {
@@ -943,6 +961,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	target := requestTarget{backend: backend, routed: routedBackend, model: clientModel, route: route}
 	statusCode, bytesOut := p.handleBackend(w, backendReq, r, sess, &target, isStreaming)
+	if agentChat && target.delivered && statusCode >= 200 && statusCode < 300 && r.Context().Err() == nil {
+		sess.ConfirmAgentChat()
+	}
 	backend = target.backend
 
 	target.finishKV(statusCode)
@@ -1135,10 +1156,29 @@ func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *rout
 	return req
 }
 
+// A caller can present either the explicit ID or the client-scoped
+// response ID. Public probes must never acquire a runner session.
+func agentSessionID(id string) bool {
+	_, raw, _ := strings.Cut(id, ":")
+	return strings.HasPrefix(id, session.AgentJobPrefix) || strings.HasPrefix(raw, session.AgentJobPrefix)
+}
+
 // Only remove ELIDA bearers. A client using the dedicated proxy header can
 // still supply a separate provider token. Failover can copy the original
 // headers again, so filter every outbound copy before injecting provider keys.
 func (p *Proxy) stripProxyCredentials(h http.Header) {
+	// A runner session header contains the job reference. Keep it inside
+	// ELIDA, including on failover and WebSocket copies.
+	if p.config != nil && p.config.AgentControls.Mode == "observe" {
+		for _, key := range []string{p.config.Session.Header, session.ClaudeCodeSessionHeader} {
+			for _, id := range h.Values(key) {
+				if agentSessionID(id) {
+					h.Del(key)
+					break
+				}
+			}
+		}
+	}
 	h.Del("X-Elida-API-Key")
 	values := h.Values("Authorization")
 	if len(values) == 0 || p.config == nil || !p.config.Proxy.Auth.Enabled {
@@ -1227,6 +1267,8 @@ type requestTarget struct {
 	backend, routed *router.Backend
 	model           string
 	route           *kvRoute
+	// A stream can be blocked or interrupted after a 200 has been sent.
+	delivered bool
 }
 
 func (t *requestTarget) finishKV(status int) {
@@ -1344,10 +1386,11 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 		}
 		return p.writeStream(w, resp, sess, target, kill)
 	}
-	return p.writeStandard(w, resp, sess, backend, kill)
+	return p.writeStandard(w, resp, sess, target, kill)
 }
 
-func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, kill <-chan struct{}) (int, int64) {
+func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *session.Session, target *requestTarget, kill <-chan struct{}) (int, int64) {
+	backend := target.backend
 	// Read response body for logging/metrics
 	responseBody, err := io.ReadAll(resp.Body)
 	select {
@@ -1432,11 +1475,21 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 
 	// Write response
 	w.WriteHeader(resp.StatusCode)
-	if _, err := w.Write(responseBody); err != nil {
-		slog.Warn("write failed", "session_id", sess.ID, "error", err)
-	}
+	target.delivered = writeReply(w, responseBody, sess.ID)
 
 	return resp.StatusCode, int64(len(responseBody))
+}
+
+func writeReply(w http.ResponseWriter, body []byte, id string) bool {
+	n, err := w.Write(body)
+	if err == nil && n != len(body) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		slog.Warn("write failed", "session_id", id, "error", err)
+		return false
+	}
+	return n > 0
 }
 
 func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *session.Session, target *requestTarget, kill <-chan struct{}) (int, int64) {
@@ -1583,9 +1636,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	if _, err := w.Write(buffer.Bytes()); err != nil {
-		slog.Warn("write failed", "session_id", sess.ID, "error", err)
-	}
+	target.delivered = writeReply(w, buffer.Bytes(), sess.ID)
 
 	// Flush if supported
 	if flusher, ok := w.(http.Flusher); ok {
@@ -1702,18 +1753,14 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 			if isSSE && usage.done {
 				target.finishKV(resp.StatusCode)
 			}
-			_, writeErr := w.Write(chunk)
-			if writeErr != nil {
-				slog.Error("failed to write chunk",
-					"session_id", sess.ID,
-					"error", writeErr,
-				)
+			if !writeReply(w, chunk, sess.ID) {
 				return resp.StatusCode, totalBytes
 			}
 			flusher.Flush()
 		}
 
 		if err != nil {
+			target.delivered = err == io.EOF && totalBytes > 0
 			if err != io.EOF {
 				slog.Error("error reading stream",
 					"session_id", sess.ID,
@@ -1846,18 +1893,14 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 			if isSSE && usage.done {
 				target.finishKV(resp.StatusCode)
 			}
-			_, writeErr := w.Write(chunk)
-			if writeErr != nil {
-				slog.Error("failed to write chunk",
-					"session_id", sess.ID,
-					"error", writeErr,
-				)
+			if !writeReply(w, chunk, sess.ID) {
 				return resp.StatusCode, totalBytes
 			}
 			flusher.Flush()
 		}
 
 		if err != nil {
+			target.delivered = err == io.EOF && totalBytes > 0
 			if err != io.EOF {
 				slog.Error("error reading stream",
 					"session_id", sess.ID,

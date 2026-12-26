@@ -29,9 +29,9 @@ Map exact `sub` values with `subject_roles` or exact entries in the `groups` arr
 | Role | Access |
 |---|---|
 | `viewer` | GET stats, decision status, history stats, event stats and flagged stats |
-| `operator` | Viewer access, session list and live feed, kill, terminate, unpin and resume |
+| `operator` | Viewer access, session list and live feed, kill, terminate, unpin and resume, plus [agent registration](agent-controls.md) for assigned runners when enabled |
 | `approver` | List and decide approval requests only |
-| `admin` | General administration including settings and fleet membership policy, excluding approval decisions |
+| `admin` | General administration including settings and fleet membership policy, excluding approval decisions and agent registration |
 
 Public health and readiness probes and separately authenticated outcome reporters keep their existing access. The optional control API key, including one loaded from `ELIDA_CONTROL_API_KEY`, grants admin access. Omit it for OIDC-only access. Agent tokens only authenticate fleet sync. Keep client, reviewer, admin, fleet and external policy credentials separate.
 

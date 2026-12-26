@@ -133,6 +133,13 @@ func (m *Manager) checkTerms(s *Session, offer, permitted Terms, enforce, commit
 	}
 	if !fresh || accepted {
 		s.mu.Lock()
+		// A preflight, copied store record or later mode switch cannot
+		// establish provenance for an earlier offer.
+		if fresh && commit && enforce && cur == s && s.State == Active && s.resumeCount == 0 && s.RequestCount <= 1 {
+			s.enforcedAgreement = a.Hash
+		} else if !enforce {
+			s.enforcedAgreement = ""
+		}
 		s.Agreement = a
 		s.mu.Unlock()
 	}
@@ -208,4 +215,19 @@ func (s *Session) AgreementHash() string {
 		return ""
 	}
 	return s.Agreement.Hash
+}
+
+// AgentAgreementHash reports only a v1 agreement originally committed under
+// enforcement in this process. An empty result is observation-only.
+func (s *Session) AgentAgreementHash() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.agentAgreementHashLocked()
+}
+
+func (s *Session) agentAgreementHashLocked() string {
+	if s.State != Active || s.resumeCount != 0 || s.Agreement == nil || s.Agreement.Version != 1 || s.Agreement.Hash != s.enforcedAgreement {
+		return ""
+	}
+	return s.enforcedAgreement
 }

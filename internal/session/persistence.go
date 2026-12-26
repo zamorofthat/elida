@@ -209,6 +209,9 @@ func (m *Manager) createSession(id, backend, addr, client string) (*Session, err
 		}
 	}
 	m.live.Load().publish(id, LiveEvent{Type: "session_started"})
+	if m.agentRuns != nil {
+		m.agentRuns.created(candidate, client)
+	}
 	m.store.Put(candidate)
 	return candidate, nil
 }

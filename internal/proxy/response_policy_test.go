@@ -193,7 +193,7 @@ func TestKillAndResumeDuringResponseRead(t *testing.T) {
 			w := httptest.NewRecorder()
 			backend := p.router.GetDefaultBackend()
 			if mode == "standard" {
-				p.writeStandard(w, resp, sess, backend, kill)
+				p.writeStandard(w, resp, sess, &requestTarget{backend: backend}, kill)
 			} else {
 				p.writeStream(w, resp, sess, &requestTarget{backend: backend}, kill)
 			}

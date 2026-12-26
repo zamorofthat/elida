@@ -359,6 +359,9 @@ func New(store session.Store, manager *session.Manager, opts ...Option) *Handler
 
 	// Settings endpoints (layered config)
 	h.mux.HandleFunc("/control/settings", h.guardWrites("settings.write", h.handleSettings))
+	if h.agentRuns != nil {
+		h.mux.HandleFunc("/control/agent-runs", h.agentRuns.start)
+	}
 	if h.approvals != nil {
 		h.mux.HandleFunc("/control/approvals", h.handleApprovals)
 		h.mux.HandleFunc("/control/approvals/{id}/{decision}", h.handleApprovals)
