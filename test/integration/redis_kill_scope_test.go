@@ -162,3 +162,48 @@ func TestRedisKillScopedToLifetime(t *testing.T) {
 		})
 	}
 }
+
+func TestRedisKillPreservesLegacyID(t *testing.T) {
+	skipIfNoRedis(t)
+	prefix := "elida:test:" + uuid.NewString() + ":"
+	issuer := killScopeStore(t, 0, prefix)
+	replica := killScopeStore(t, 0, prefix)
+	client := redis.NewClient(&redis.Options{Addr: getRedisAddr()})
+	defer client.Close()
+
+	// Legacy keys kept the original bytes even when JSON replaced them.
+	// Give a valid sibling the same start time to test the ID alone.
+	const legacy = "idle\xff"
+	sibling := string([]rune(legacy))
+	defer client.Del(t.Context(), prefix+legacy, prefix+sibling)
+	issuer.Put(session.NewSession(sibling, "backend", ""))
+	raw, err := client.Get(t.Context(), prefix+sibling).Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Set(t.Context(), prefix+legacy, raw, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	target, ok := replica.Get(legacy)
+	if !ok || target.ID != legacy {
+		t.Fatal("missing legacy session")
+	}
+	other, ok := replica.Get(sibling)
+	if !ok || !other.StartTime.Equal(target.StartTime) {
+		t.Fatal("missing sibling with matching start time")
+	}
+	notice, ok := issuer.Get(legacy)
+	if !ok {
+		t.Fatal("missing session on issuer")
+	}
+	notice.SetState(session.Killed)
+	if err := issuer.PublishKill(notice); err != nil {
+		t.Fatal(err)
+	}
+	assertStillLive(t, replica, issuer, other)
+	select {
+	case <-target.KillChan():
+	default:
+		t.Fatal("legacy session missed its kill")
+	}
+}

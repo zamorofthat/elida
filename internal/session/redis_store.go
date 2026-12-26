@@ -315,9 +315,10 @@ func (s *RedisStore) Count(filter func(*Session) bool) int {
 }
 
 type redisKillNotice struct {
-	ID      string    `json:"id"`
-	Start   time.Time `json:"start_time"`
-	Resumes *uint64   `json:"resume_count"`
+	ID       string    `json:"id,omitempty"`
+	LegacyID []byte    `json:"legacy_id,omitempty"`
+	Start    time.Time `json:"start_time"`
+	Resumes  *uint64   `json:"resume_count"`
 }
 
 // PublishKill uses the committed copy. Looking up the ID again could target
@@ -325,6 +326,10 @@ type redisKillNotice struct {
 func (s *RedisStore) PublishKill(sess *Session) error {
 	resumes := sess.lifecycleState().ResumeCount
 	notice := redisKillNotice{ID: sess.ID, Start: sess.StartTime, Resumes: &resumes}
+	// JSON strings replace invalid UTF-8. Preserve legacy keys byte for byte.
+	if !utf8.ValidString(notice.ID) {
+		notice.LegacyID, notice.ID = []byte(notice.ID), ""
+	}
 	payload, err := json.Marshal(notice)
 	if err != nil {
 		return err
@@ -367,11 +372,21 @@ func (s *RedisStore) listenForKillSignals() {
 			continue
 		}
 		var notice redisKillNotice
-		if json.Unmarshal([]byte(msg.Payload), &notice) != nil || notice.ID == "" || notice.Start.IsZero() || notice.Resumes == nil {
+		if json.Unmarshal([]byte(msg.Payload), &notice) != nil || notice.Start.IsZero() || notice.Resumes == nil {
+			continue
+		}
+		id := notice.ID
+		if len(notice.LegacyID) != 0 {
+			if id != "" || utf8.Valid(notice.LegacyID) {
+				continue
+			}
+			id = string(notice.LegacyID)
+		}
+		if id == "" {
 			continue
 		}
 		s.mu.RLock()
-		signal := s.killChans[notice.ID]
+		signal := s.killChans[id]
 		// A replica may have missed an earlier kill. Stop older requests
 		// from this lifetime too, but never a subsequent resume.
 		if signal != nil && signal.start.Equal(notice.Start) && signal.resumes <= *notice.Resumes {
