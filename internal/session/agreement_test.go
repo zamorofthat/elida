@@ -121,3 +121,45 @@ func TestAgreementConcurrentExpansion(t *testing.T) {
 		t.Fatal("concurrent expansion changed the agreement")
 	}
 }
+
+func TestAgentAgreementProvenance(t *testing.T) {
+	store := NewMemoryStore()
+	m := NewManager(store, time.Hour)
+	terms := Terms{Model: "m", Tools: map[string]string{"read": "hash"}}
+	s := m.GetOrCreate("s", "backend", "")
+	if s.AgentAgreementHash() != "" {
+		t.Fatal("absent terms")
+	}
+	m.PreflightTerms(s, terms, terms)
+	if s.AgentAgreementHash() != "" {
+		t.Fatal("preflight created authority")
+	}
+	m.ObserveTerms(s, terms, terms)
+	original := s.AgreementHash()
+	m.CheckTerms(s, terms, terms, true)
+	if original == "" || s.AgentAgreementHash() != "" {
+		t.Fatal("audit upgraded to enforce")
+	}
+	store.Delete("s")
+	fresh := m.GetOrCreate("s", "backend", "")
+	m.CheckTerms(fresh, terms, terms, true)
+	if fresh.AgentAgreementHash() != original {
+		t.Fatal("v1 enforcement or hash changed")
+	}
+	restored := newSessionFromData(sessionToData(fresh), make(chan struct{}))
+	if restored.AgentAgreementHash() != "" {
+		t.Fatal("serialized authority")
+	}
+	fresh.Agreement.Version++
+	if fresh.AgentAgreementHash() != "" {
+		t.Fatal("unknown version")
+	}
+	fresh.Agreement.Version--
+	m.Kill("s")
+	if fresh.AgentAgreementHash() != "" {
+		t.Fatal("killed")
+	}
+	if !m.Resume("s") || fresh.AgentAgreementHash() != "" {
+		t.Fatal("resumed")
+	}
+}

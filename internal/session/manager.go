@@ -36,6 +36,7 @@ type KillBlockConfig struct {
 
 // Manager handles session lifecycle, timeouts, and cleanup
 type Manager struct {
+	agentRuns    *AgentRuns
 	termsLocks   [256]sync.Mutex
 	observeTerms atomic.Bool
 	live         atomic.Pointer[LiveFeed]

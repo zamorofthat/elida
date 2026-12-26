@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"elida/internal/config"
 	"elida/internal/policy"
@@ -230,5 +231,114 @@ func TestTermsSchemaAndGlobalAudit(t *testing.T) {
 	p.config.Policy.Mode = "audit"
 	if w := serve(p, termsRequest(t, change)); w.Code != 200 || len(primary.seen()) != 2 {
 		t.Fatalf("global audit: %d", w.Code)
+	}
+}
+
+func TestAgentAgreementProvenance(t *testing.T) {
+	p, _, _ := enforcingPair(t)
+	p.config.Policy.Mode = "audit"
+	if w := serve(p, termsRequest(t, nil)); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	s, err := p.manager.Lookup("alice:s1")
+	if err != nil || s == nil || s.AgreementHash() == "" || s.AgentAgreementHash() != "" {
+		t.Fatal("effective audit")
+	}
+	p.config.Policy.Mode = "enforce"
+	if w := serve(p, termsRequest(t, nil)); w.Code != 200 || s.AgentAgreementHash() != "" {
+		t.Fatal("existing audited session upgraded")
+	}
+	r := termsRequest(t, nil)
+	r.Header.Set("X-Session-ID", "fresh")
+	if w := serve(p, r); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	fresh, err := p.manager.Lookup("alice:fresh")
+	if err != nil || fresh == nil || fresh.AgentAgreementHash() == "" {
+		t.Fatal("fresh enforcement missing")
+	}
+}
+
+func TestAgentRunHeaders(t *testing.T) {
+	for _, status := range []int{200, 500} {
+		primary, sent := replyingBackend(t, status, "application/json", openAIReply)
+		fallback, retries := replyingBackend(t, 200, "application/json", openAIReply)
+		p := newFailoverProxy(t, []failoverBackend{
+			{name: "primary", srv: primary, cfg: config.BackendConfig{URL: primary.URL, Type: "openai", Default: true, Models: []string{"gemma"}}},
+			{name: "fallback", srv: fallback, cfg: config.BackendConfig{URL: fallback.URL, Type: "openai", Model: "fb-model", APIKey: "fallback-key"}},
+		})
+		r := termsRequest(t, nil)
+		r.URL.Path = "/v1/chat/completions"
+		r.Body = io.NopCloser(strings.NewReader(`{"model":"gemma","messages":[{"role":"user","content":"hello"}]}`))
+		r.ContentLength = -1
+		p.config.AgentControls.Mode = "observe"
+		r.Header.Set("X-Session-ID", session.AgentJobPrefix+"job.worker")
+		r.Header.Set(session.ClaudeCodeSessionHeader, session.AgentJobPrefix+"job.worker")
+		r.Header.Set("X-Elida-Agent-Parent", "fake")
+		r.Header.Set("x-elida-agent-ticket", "secret")
+		w := serve(p, r)
+		if w.Code != 200 || len(sent()) == 0 || status == 500 && len(retries()) == 0 {
+			t.Fatalf("provider fixture %d: %d", status, w.Code)
+		}
+		for _, req := range append(sent(), retries()...) {
+			for name := range req.header {
+				if strings.HasPrefix(strings.ToLower(name), "x-elida-agent-") || strings.EqualFold(name, "X-Session-ID") || strings.EqualFold(name, session.ClaudeCodeSessionHeader) {
+					t.Errorf("leaked %s", name)
+				}
+			}
+		}
+	}
+}
+
+func TestAgentRunBootstrap(t *testing.T) {
+	for _, kind := range []string{"explicit", "ambiguous", "implicit", "unsupported", "failed"} {
+		t.Run(kind, func(t *testing.T) {
+			p, primary, sent := enforcingPair(t)
+			p.config.Session.Agreement.Mode = "audit"
+			p.config.AgentControls.Mode = "observe"
+			runs, err := p.manager.EnableAgentRuns()
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant, err := runs.Start(session.AgentInitiator{Issuer: "id", Subject: "op", Client: "alice", Runner: "local", Profile: "supervisor"}, time.Now().Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := grant.JobID + ".worker"
+			r := termsRequest(t, nil)
+			r.Header.Set("X-Session-ID", raw)
+			r.Header.Set("X-Elida-Agent-Parent", "someone")
+			switch kind {
+			case "ambiguous":
+				r.Header.Add("X-Session-ID", "another")
+			case "implicit":
+				p.config.Session.DeriveFrom.OpenAIUser = true
+				r = termsRequest(t, func(s string) string { return strings.Replace(s, "{", `{"user":"`+raw+`",`, 1) })
+				r.Header.Del("X-Session-ID")
+			case "unsupported":
+				r.URL.Path = "/v1/responses"
+			case "failed":
+				primary.down.Store(true)
+				p.SetFailoverController(nil)
+			}
+			w := serve(p, r)
+			if kind == "failed" && w.Code == 200 {
+				t.Fatal("fixture unexpectedly succeeded")
+			}
+			if _, ok := runs.Root("local", grant.JobID); ok {
+				t.Fatal("headers registered a node")
+			}
+			_, ok := runs.Register("local", grant.JobID, grant.Ticket, raw)
+			if ok != (kind == "explicit") {
+				t.Fatalf("registration %v after HTTP %d, retries %d", ok, w.Code, len(sent()))
+			}
+			for _, url := range []string{"/v1/nodes", "/v1/jobs/id/root"} {
+				attempt := termsRequest(t, nil)
+				attempt.URL.Path = url
+				if w := serve(p, attempt); w.Code != 404 {
+					t.Errorf("runner route on proxy: %d", w.Code)
+				}
+			}
+		})
 	}
 }

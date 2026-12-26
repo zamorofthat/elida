@@ -43,6 +43,11 @@ type Session struct {
 	// Subsequent HTTP requests inherit the durable IsWebSocket flag.
 	webSocketRequest bool
 
+	// Live only. Never copied into sessionData, snapshots or durable history.
+	enforcedAgreement        string
+	agentIncarnation         string
+	agentChat, agentAttached bool
+
 	LastTermsFinding *TermsFinding `json:"last_terms_finding,omitempty"`
 	Agreement        *Agreement    `json:"agreement,omitempty"`
 	mu               sync.RWMutex

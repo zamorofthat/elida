@@ -353,6 +353,18 @@ func parseTTSRequest(provider string, body []byte) *TTSRequestInfo {
 
 // ServeHTTP handles incoming requests
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Strip untrusted agent control headers before upgrades and retry clones.
+	const agentHeader = "X-Elida-Agent-"
+	for name := range r.Header {
+		if len(name) >= len(agentHeader) && strings.EqualFold(name[:len(agentHeader)], agentHeader) {
+			delete(r.Header, name)
+		}
+	}
+	observeAgents := p.config.AgentControls.Mode == "observe"
+	if observeAgents && (r.URL.Path == "/v1/nodes" || strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/root")) {
+		http.NotFound(w, r)
+		return
+	}
 	// Proxy authentication check (skip health endpoints). A request that
 	// authenticates with a per-client key is that client (authClient); the
 	// shared key and a trusted network carry no client name.
@@ -504,6 +516,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Session identity required", http.StatusForbidden)
 		return
 	}
+	agentChat := observeAgents && strings.HasPrefix(sessionID, session.AgentJobPrefix) &&
+		r.Method == http.MethodPost && r.Header.Get("Upgrade") == "" &&
+		(r.URL.Path == "/v1/messages" && apiFormat(backend.Type) == formatAnthropic ||
+			r.URL.Path == "/v1/chat/completions" && apiFormat(backend.Type) == formatOpenAI) &&
+		p.clearIdentity(r, authClient, sessionID)
 	termsMode := p.agreementMode()
 	if termsMode == "enforce" && (isChatRequest(r, formatAnthropic) || isChatRequest(r, "openai")) {
 		if !isChatRequest(r, apiFormat(backend.Type)) {
@@ -943,6 +960,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	target := requestTarget{backend: backend, routed: routedBackend, model: clientModel, route: route}
 	statusCode, bytesOut := p.handleBackend(w, backendReq, r, sess, &target, isStreaming)
+	if agentChat && statusCode >= 200 && statusCode < 300 {
+		sess.ConfirmAgentChat()
+	}
 	backend = target.backend
 
 	target.finishKV(statusCode)
@@ -1139,6 +1159,18 @@ func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *rout
 // still supply a separate provider token. Failover can copy the original
 // headers again, so filter every outbound copy before injecting provider keys.
 func (p *Proxy) stripProxyCredentials(h http.Header) {
+	// A runner session header contains the job reference. Keep it inside
+	// ELIDA, including on failover and WebSocket copies.
+	if p.config != nil && p.config.AgentControls.Mode == "observe" {
+		for _, key := range []string{p.config.Session.Header, session.ClaudeCodeSessionHeader} {
+			for _, id := range h.Values(key) {
+				if strings.HasPrefix(id, session.AgentJobPrefix) {
+					h.Del(key)
+					break
+				}
+			}
+		}
+	}
 	h.Del("X-Elida-API-Key")
 	values := h.Values("Authorization")
 	if len(values) == 0 || p.config == nil || !p.config.Proxy.Auth.Enabled {

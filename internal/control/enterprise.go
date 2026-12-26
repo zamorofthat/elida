@@ -21,6 +21,7 @@ type tokenVerifier interface {
 }
 
 type access struct {
+	agentRuns *agentRegistration
 	oidc      tokenVerifier
 	approvals *approval.Queue
 	rules     approval.Config
@@ -70,6 +71,9 @@ func (h *Handler) authenticate(r *http.Request) (identity.Principal, error) {
 // Match the same route pattern as ServeMux. New endpoints grant no privileges
 // to restricted roles until explicitly listed here.
 func permitted(role, method, pattern, path string) bool {
+	if pattern == "/control/agent-runs" {
+		return role == "operator" && method == http.MethodPost
+	}
 	if pattern == "/control/approvals" || pattern == "/control/approvals/{id}/{decision}" || path == "/control/approvals" {
 		return role == "approver"
 	}

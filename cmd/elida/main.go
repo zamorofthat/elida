@@ -40,6 +40,7 @@ import (
 	"elida/internal/policy"
 	"elida/internal/proxy"
 	"elida/internal/redaction"
+	"elida/internal/runnerapi"
 	"elida/internal/session"
 	"elida/internal/storage"
 	"elida/internal/telemetry"
@@ -52,6 +53,8 @@ var Version = "dev"
 // app holds all shared state for the ELIDA application.
 // This replaces forward-declared variables and makes dependencies explicit.
 type app struct {
+	agentRuns    *session.AgentRuns
+	runnerServer *runnerapi.Server
 	approvals    *approval.Queue
 	oidc         *identity.Verifier
 	fleetManager *fleet.Fleet
@@ -225,6 +228,10 @@ func main() {
 	// mismatch is fatal, as it is in elida.yaml (see initDecision).
 	if err := a.applyStartupDecisionSettings(); err != nil {
 		slog.Error("startup failed", "error", err)
+		os.Exit(1)
+	}
+	if err := a.initAgentRuns(); err != nil {
+		slog.Error("agent registration initialization failed", "error", err)
 		os.Exit(1)
 	}
 	a.initControlAPI()
@@ -1427,8 +1434,27 @@ func (a *app) initSettings() {
 	slog.Info("settings store initialized", "path", filepath.Join(configDir, "settings.yaml"))
 }
 
+func (a *app) initAgentRuns() error {
+	if a.cfg.AgentControls.Mode != "observe" {
+		return nil
+	}
+	tokens, err := a.cfg.ResolveRunnerTokens()
+	if err != nil {
+		return err
+	}
+	a.agentRuns, err = a.manager.EnableAgentRuns()
+	if err != nil {
+		return err
+	}
+	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, a.agentRuns, tokens)
+	return err
+}
+
 func (a *app) initControlAPI() {
 	var controlOpts []control.Option
+	if a.agentRuns != nil {
+		controlOpts = append(controlOpts, control.WithAgentRuns(a.agentRuns, a.cfg.Control.Auth.OIDC.Issuer, a.cfg.AgentControls.Runners))
+	}
 	if a.oidc != nil {
 		controlOpts = append(controlOpts, control.WithOIDC(a.oidc))
 	}
@@ -1520,7 +1546,7 @@ func (a *app) startServers() chan error {
 		}
 	}
 
-	errChan := make(chan error, 2)
+	errChan := make(chan error, 3)
 
 	if a.cfg.TLS.Enabled {
 		tlsConfig, err := setupTLS(a.cfg.TLS)
@@ -1546,6 +1572,13 @@ func (a *app) startServers() chan error {
 		}
 	}()
 
+	if a.runnerServer != nil {
+		go func() {
+			if err := a.runnerServer.Serve(); err != nil {
+				errChan <- fmt.Errorf("runner server error: %w", err)
+			}
+		}()
+	}
 	if a.controlServer != nil {
 		go func() {
 			slog.Info("control server starting", "addr", a.cfg.Control.Listen)
@@ -1566,6 +1599,11 @@ func (a *app) shutdown(cancel context.CancelFunc) {
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), a.cfg.ShutdownTimeout)
 	defer shutdownCancel()
+	if a.runnerServer != nil {
+		if err := a.runnerServer.Shutdown(shutdownCtx); err != nil {
+			slog.Error("runner server shutdown error", "error", err)
+		}
+	}
 
 	// Step 1: Stop accepting new connections, drain in-flight HTTP requests
 	if err := a.proxyServer.Shutdown(shutdownCtx); err != nil {
