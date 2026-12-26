@@ -679,8 +679,15 @@ every request and so start its own history again each time; risk is still kept
 per session. Per-client keys stop callers colliding and make each one
 attributable. They do not stop a caller resetting itself. Callers that
 authenticate with the shared key or sit on a trusted network keep the original
-weakness. WebSocket connections do not carry a client name: their sessions are
-not namespaced.
+weakness. Named WebSocket clients now use the same session IDs as HTTP.
+The configured session header takes precedence over a safe
+`X-Claude-Code-Session-Id`. Without either, a named upgrade uses
+`<client>:default-<backend>` or receives HTTP 403 if session generation is
+disabled. The client name stays internal to ELIDA.
+
+Before upgrading, drain existing WebSocket sessions and review blocks on
+their old, unscoped IDs. They cannot be assigned automatically to a named
+client. Shared-key and trusted upgrades retain their existing identity rules.
 
 ### Trusted Networks (`proxy.auth.trusted_networks`)
 

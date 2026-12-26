@@ -395,7 +395,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Body cannot be read during WebSocket handshake. After the auth check
 	// above: an upgrade is a request like any other, and proxy.auth guards it.
 	if p.wsHandler != nil && isWebSocketRequest(r) {
-		// The WebSocket handler uses the raw header even with a named key.
+		if authClient != "" {
+			id := p.resolveSessionID(r, nil)
+			if id == "" && !p.config.Session.GenerateIfMissing {
+				http.Error(w, "Session identity required", http.StatusForbidden)
+				return
+			}
+			r = r.WithContext(session.WithClientIdentity(r.Context(), authClient, id))
+		}
 		if p.reservedOutcomeID(r.Header.Get(p.config.Session.Header)) {
 			http.Error(w, "Reserved session ID", http.StatusForbidden)
 			return
@@ -504,13 +511,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// caller chose, so two clients can never share a session. With no ID of its
 	// own the client still gets one session per backend, not the shared
 	// per-address fallback.
-	if authClient != "" {
-		if sessionID == "" && p.config.Session.GenerateIfMissing {
-			sessionID = "default-" + identityBackend
-		}
-		if sessionID != "" {
-			sessionID = authClient + ":" + sessionID
-		}
+	if authClient != "" && (sessionID != "" || p.config.Session.GenerateIfMissing) {
+		sessionID = session.NamedSessionID(authClient, sessionID, identityBackend)
 	}
 
 	var sess *session.Session

@@ -293,6 +293,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Get or create session
 	sessionID := r.Header.Get(h.sessionHeader)
+	client, id := session.ClientIdentity(ctx)
+	if client != "" {
+		sessionID = session.NamedSessionID(client, id, backend.Name)
+	}
 	var sess *session.Session
 	var admissionErr error
 
@@ -321,7 +325,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Mark session as WebSocket
+	if client != "" {
+		sess.SetMetadata("client", client)
+	}
 	sess.SetWebSocket()
 	sess.Touch()
 	// LastActivity, IsWebSocket and the other state recorded on this live

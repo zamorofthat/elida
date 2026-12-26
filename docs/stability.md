@@ -50,7 +50,9 @@ optional OpenAI `user` field. With generation enabled, an unidentified
 request falls back to the client address and backend. A named proxy key
 instead scopes the ID to that client and supplies a per-backend default
 when needed. A client-provided ID alone never proves who sent a request.
-WebSocket handshakes use the configured header and client/backend fallback.
+Named WebSocket handshakes use the same header precedence and per-client
+namespace as HTTP, including the per-backend default when enabled.
+Other handshakes keep the configured header and client/backend fallback.
 See [session ID behavior](configuration.md#session-id-behavior).
 
 A kill blocks that session and allows an eligible resume. Termination
