@@ -101,7 +101,9 @@ func TestRunnerIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.TouchAndRecord(1, "model")
-	s.ConfirmAgentChat()
+	if finish := s.BeginAgentChat(); finish != nil {
+		finish(true)
+	}
 	body := `{"job_id":"` + g.JobID + `","ticket":"` + g.Ticket + `","session_id":"` + raw + `"}`
 	for _, token := range []string{"", "operator", "admin-key", "proxy-key"} {
 		call("POST", "/v1/nodes", token, body, 401)

@@ -47,6 +47,7 @@ type Session struct {
 	enforcedAgreement        string
 	agentIncarnation         string
 	agentChat, agentAttached bool
+	agentPending             chan struct{}
 
 	LastTermsFinding *TermsFinding `json:"last_terms_finding,omitempty"`
 	Agreement        *Agreement    `json:"agreement,omitempty"`

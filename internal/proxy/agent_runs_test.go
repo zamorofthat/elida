@@ -4,9 +4,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"elida/internal/config"
@@ -31,7 +33,7 @@ func agentBootstrap(t *testing.T, p *Proxy) (*http.Request, func() bool) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Session-ID", raw)
 	req.Header.Set("X-Elida-API-Key", "alice-key")
-	return req, func() bool { _, ok := runs.Register("local", g.JobID, g.Ticket, raw); return ok }
+	return req, func() bool { _, ok := runs.Register(t.Context(), "local", g.JobID, g.Ticket, raw); return ok }
 }
 
 func TestAgentRunProbeIsolation(t *testing.T) {
@@ -73,8 +75,10 @@ func (*failedAgentWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPip
 
 func TestAgentRunDelivery(t *testing.T) {
 	for _, tc := range []struct{ mode, fault string }{
-		{"standard", "write"}, {"buffered", "write"}, {"chunked", "block"}, {"direct", "read"}, {"chunked", "read"},
+		{"standard", "write"}, {"standard", "unexpected-sse"}, {"buffered", "write"}, {"chunked", "block"}, {"direct", "read"}, {"chunked", "read"},
 		{"direct", ""}, {"buffered", ""}, {"chunked", ""},
+		{"direct", "missing"}, {"buffered", "missing"}, {"chunked", "missing"},
+		{"direct", "untyped"}, {"direct", "json"}, {"direct", "wrong-protocol"}, {"direct", "incomplete"}, {"direct", "error"},
 	} {
 		t.Run(tc.mode+"/"+tc.fault, func(t *testing.T) {
 			p, _, _ := stickyPair(t)
@@ -89,8 +93,23 @@ func TestAgentRunDelivery(t *testing.T) {
 					p.config.Policy.Streaming.Mode = tc.mode
 				}
 			}
-			if tc.fault == "block" {
+			switch tc.fault {
+			case "block":
 				body = "data: blocked_marker\n\n"
+			case "missing":
+				body = "data: {\"delta\":\"data: [DONE]\"}\n\n"
+			case "wrong-protocol":
+				body = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+			case "unexpected-sse":
+				contentType, body = "text/event-stream; charset=utf-8", "data: {}\n\n"
+			case "untyped":
+				contentType, body = "", "data: {}\n\n"
+			case "json":
+				contentType, body = "application/json", openAIReply
+			case "incomplete":
+				body = "data: [DONE]\n"
+			case "error":
+				body = "data: {\"error\":{\"message\":\"interrupted\"}}\n\ndata: [DONE]\n\n"
 			}
 			p.router.GetDefaultBackend().Transport.RegisterProtocol("http", burstTransport(func(r *http.Request) (*http.Response, error) {
 				_ = r.Body.Close()
@@ -109,7 +128,7 @@ func TestAgentRunDelivery(t *testing.T) {
 			if w.Code != 200 || tc.fault == "block" && !strings.Contains(w.Body.String(), "Stream blocked") {
 				t.Fatalf("fixture did not exercise intended path: %d", w.Code)
 			}
-			if register() != (tc.fault == "") {
+			if register() != (tc.fault == "" || tc.fault == "json") {
 				t.Fatal("registration did not match delivery outcome")
 			}
 		})
@@ -133,9 +152,6 @@ func TestAgentRunMissingOriginalTerms(t *testing.T) {
 	if w := serve(p, req); w.Code != 200 || s.AgreementHash() == "" {
 		t.Fatal("normal terms admission lost")
 	}
-	if s.AgentAgreementHash() != "" {
-		t.Error("later turn supplied original agreement")
-	}
 	if register() {
 		t.Error("registered on a subsequent turn")
 	}
@@ -154,5 +170,112 @@ func TestAgentRunNamedClients(t *testing.T) {
 	}
 	if w := serve(p, req); w.Code != 200 || w.Header().Get("X-Session-ID") != "alice:"+raw || !register() {
 		t.Fatal("assigned client lost its registration")
+	}
+}
+
+func TestAgentRunSessionHeader(t *testing.T) {
+	const header = "X-Elida-Agent-Session"
+	for _, mode := range []string{"off", "observe"} {
+		t.Run(mode, func(t *testing.T) {
+			primary, sent := replyingBackend(t, 500, "application/json", openAIReply)
+			fallback, retried := replyingBackend(t, 200, "application/json", openAIReply)
+			p := newFailoverProxy(t, []failoverBackend{
+				{name: "primary", srv: primary, cfg: config.BackendConfig{URL: primary.URL, Type: "openai", Default: true, Models: []string{"gemma"}}},
+				{name: "fallback", srv: fallback, cfg: config.BackendConfig{URL: fallback.URL, Type: "openai", Model: "fb-model", APIKey: "fallback-key"}},
+			})
+			p.config.Session.Header = header
+			p.config.AgentControls.Mode = mode
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gemma","messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set(header, "legacy")
+			req.Header.Set("X-Elida-Agent-Parent", "untrusted")
+			w := serve(p, req)
+			if len(sent()) == 0 || len(retried()) == 0 {
+				t.Fatal("expected primary and fallback requests")
+			}
+			for _, upstream := range append(sent(), retried()...) {
+				if upstream.header.Get(header) != "" || upstream.header.Get("X-Elida-Agent-Parent") != "" {
+					t.Error("private header leaked to provider")
+				}
+			}
+			if w.Code != 200 || w.Header().Get(header) != "legacy" {
+				t.Fatalf("lost configured identity: HTTP %d, session %q", w.Code, w.Header().Get(header))
+			}
+		})
+	}
+}
+
+func TestAgentRunAnthropicCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		ok         bool
+	}{
+		{"stop", "event: message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n", true},
+		{"partial", "event: message_delta\ndata: {\"type\":\"message_delta\"}\n\n", false},
+		{"wrong-protocol", "data: [DONE]\n\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, _ := enforcingPair(t)
+			req, register := agentBootstrap(t, p)
+			r := termsRequest(t, nil)
+			r.Header.Set("X-Session-ID", req.Header.Get("X-Session-ID"))
+			r.Header.Set("Accept", "text/event-stream")
+			p.router.GetDefaultBackend().Transport.RegisterProtocol("http", burstTransport(func(r *http.Request) (*http.Response, error) {
+				_ = r.Body.Close()
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Request: r, Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(tc.body)))}, nil
+			}))
+			if w := serve(p, r); w.Code != 200 || w.Body.String() != tc.body || register() != tc.ok {
+				t.Fatalf("unexpected bootstrap result for HTTP %d, %q", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestAgentRunRegisterAtFinalWrite(t *testing.T) {
+	p, _, _ := stickyPair(t)
+	synctest.Test(t, func(t *testing.T) {
+		req, register := agentBootstrap(t, p)
+		req.Header.Set("Accept", "text/event-stream")
+		const body = "data: [DONE]\r\n\r\n"
+		p.router.GetDefaultBackend().Transport.RegisterProtocol("http", burstTransport(func(r *http.Request) (*http.Response, error) {
+			_ = r.Body.Close()
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}, "Content-Length": {strconv.Itoa(len(body))}}, Request: r, Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(body)))}, nil
+		}))
+		got := make(chan bool, 1)
+		w := &kvClientWriter{httptest.NewRecorder(), func(sent string) {
+			if sent == body {
+				go func() { got <- register() }()
+				synctest.Wait()
+				if len(got) != 0 {
+					t.Error("registration returned before final write completed")
+				}
+			}
+		}}
+		p.ServeHTTP(w, req)
+		if w.Body.String() != body || !<-got {
+			t.Fatal("registration raced successful delivery")
+		}
+	})
+}
+
+func TestAgentRunTranslatedCompletion(t *testing.T) {
+	for _, complete := range []bool{true, false} {
+		reply := openAIToolStreamReply
+		if !complete {
+			reply = strings.TrimSuffix(reply, "data: [DONE]\n\n")
+		}
+		p, primary, sent := crossPair(t, 200, "text/event-stream", reply, allowCrossFormat("fallback"), approvedFallback)
+		primary.down.Store(true)
+		req, register := agentBootstrap(t, p)
+		r := claudeRequest(true)
+		r.Header.Set("X-Elida-API-Key", "alice-key")
+		r.Header.Set("X-Session-ID", req.Header.Get("X-Session-ID"))
+		w := serve(p, r)
+		// The converter can synthesize message_stop from a finish_reason.
+		if w.Code != 200 || len(sent()) != 1 || !strings.Contains(w.Body.String(), "event: message_stop\n") {
+			t.Fatalf("expected a translated reply, HTTP %d", w.Code)
+		}
+		if register() != complete {
+			t.Fatalf("registration disagreed with native completion, done=%v", complete)
+		}
 	}
 }

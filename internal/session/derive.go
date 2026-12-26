@@ -22,13 +22,13 @@ type clientIdentity struct {
 	kv         bool
 }
 
-// WithClientIdentity passes the authenticated identity across the upgrade.
+// WithClientIdentity passes the locally resolved identity across the upgrade.
 // Keep it off the wire so a header cannot supply or overwrite the client.
 func WithClientIdentity(ctx context.Context, client, id string, kv bool) context.Context {
 	return context.WithValue(ctx, clientIdentityKey{}, clientIdentity{client: client, id: id, kv: kv})
 }
 
-// ClientIdentity returns zero values for requests without a named key.
+// ClientIdentity returns an empty client for requests without a named key.
 func ClientIdentity(ctx context.Context) (client, id string, kv bool) {
 	identity, _ := ctx.Value(clientIdentityKey{}).(clientIdentity)
 	return identity.client, identity.id, identity.kv

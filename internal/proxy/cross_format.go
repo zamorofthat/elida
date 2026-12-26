@@ -275,6 +275,12 @@ func translateReply(resp *http.Response) (ok bool) {
 		header.Set("Cache-Control", "no-cache")
 		resp.Header, resp.ContentLength = header, -1
 		stream := &translatedStream{src: resp.Body, conv: conv, sess: cf.sess}
+		// A converter can synthesize message_stop from a finish reason.
+		// Verify the original stream before the first translated read.
+		if _, bootstrap := resp.Request.Context().Value(agentChatKey{}).(string); bootstrap {
+			stream.nativeChat = &translate.ChatStream{ReadCloser: stream.src, Anthropic: !toAnthropic}
+			stream.src = stream.nativeChat
+		}
 		cf.nativeStream = &stream.usage
 		resp.Body = stream
 		// Whether this is a reply at all shows in its first event. A
@@ -352,13 +358,14 @@ type streamConverter interface {
 // translatedStream reads a backend's stream and yields it in the client's
 // format.
 type translatedStream struct {
-	usage streamUsage
-	src   io.ReadCloser
-	conv  streamConverter
-	sess  *session.Session
-	chunk []byte
-	ready []byte
-	ended bool
+	nativeChat *translate.ChatStream
+	usage      streamUsage
+	src        io.ReadCloser
+	conv       streamConverter
+	sess       *session.Session
+	chunk      []byte
+	ready      []byte
+	ended      bool
 }
 
 func (t *translatedStream) Read(p []byte) (int, error) {

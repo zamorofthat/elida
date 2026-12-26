@@ -1,9 +1,11 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -60,7 +62,7 @@ func TestLineageBoundOnce(t *testing.T) {
 	grant := issueTestRun(t, r)
 	raw := grant.JobID + ".worker"
 	id := NamedSessionID("dev", raw, "")
-	redeem := func() (AgentRoot, bool) { return r.Register("local", grant.JobID, grant.Ticket, raw) }
+	redeem := func() (AgentRoot, bool) { return r.Register(t.Context(), "local", grant.JobID, grant.Ticket, raw) }
 	if _, ok := redeem(); ok || m.store.Count(nil) != 0 {
 		t.Fatal("registration created session")
 	}
@@ -74,11 +76,13 @@ func TestLineageBoundOnce(t *testing.T) {
 	terms := Terms{Model: "model"}
 	m.CheckTerms(s, terms, terms, true)
 	s.TouchAndRecord(1, "model")
-	s.ConfirmAgentChat()
-	if _, ok := r.Register("other", grant.JobID, grant.Ticket, raw); ok {
+	if finish := s.BeginAgentChat(); finish != nil {
+		finish(true)
+	}
+	if _, ok := r.Register(t.Context(), "other", grant.JobID, grant.Ticket, raw); ok {
 		t.Fatal("wrong runner")
 	}
-	if _, ok := r.Register("local", grant.JobID, "forged", raw); ok {
+	if _, ok := r.Register(t.Context(), "local", grant.JobID, "forged", raw); ok {
 		t.Fatal("forged")
 	}
 	start := make(chan struct{})
@@ -152,7 +156,9 @@ func TestLineageRejectsStaleAndAmbiguous(t *testing.T) {
 			if kind == "ambiguous" {
 				s.TouchAndRecord(0, "b")
 			}
-			s.ConfirmAgentChat()
+			if finish := s.BeginAgentChat(); finish != nil {
+				finish(true)
+			}
 			switch kind {
 			case "expired":
 				*now = now.Add(time.Minute)
@@ -173,13 +179,80 @@ func TestLineageRejectsStaleAndAmbiguous(t *testing.T) {
 				}
 				next.StartTime = s.StartTime
 				next.TouchAndRecord(0, "b")
-				next.ConfirmAgentChat()
+				if finish := next.BeginAgentChat(); finish != nil {
+					finish(true)
+				}
 			case "restart":
 				_, r, _ = newTestRuns(t)
 			}
-			if _, ok := r.Register("local", g.JobID, g.Ticket, raw); ok {
+			if _, ok := r.Register(t.Context(), "local", g.JobID, g.Ticket, raw); ok {
 				t.Fatal("invalid binding")
 			}
+		})
+	}
+}
+
+func TestLineagePendingDelivery(t *testing.T) {
+	for _, kind := range []string{"success", "failed", "expired", "killed", "second-turn", "canceled", "timeout"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, runs, now := newTestRuns(t)
+				g := issueTestRun(t, runs)
+				raw := g.JobID + ".first"
+				id := NamedSessionID("dev", raw, "")
+				s, err := m.AcquireWithClient(id, "model", "", "dev")
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.TouchAndRecord(1, "model")
+				m.ObserveTerms(s, Terms{Model: "model"}, Terms{Model: "model"})
+				finish := s.BeginAgentChat()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				redeem := func(ctx context.Context) bool {
+					_, ok := runs.Register(ctx, "local", g.JobID, g.Ticket, raw)
+					return ok
+				}
+				result := make(chan bool, 1)
+				go func() { result <- redeem(ctx) }()
+				synctest.Wait()
+				if len(result) != 0 {
+					t.Fatal("registration did not wait for delivery")
+				}
+				// Neither the registry nor the store may be locked during delivery.
+				issueTestRun(t, runs)
+				if _, ok := runs.Register(t.Context(), "local", g.JobID, "forged", raw); ok {
+					t.Fatal("forged ticket accepted")
+				}
+				switch kind {
+				case "expired":
+					*now = g.Deadline
+				case "killed":
+					m.Kill(id)
+				case "second-turn":
+					s.TouchAndRecord(1, "model")
+				case "canceled":
+					cancel()
+				case "timeout":
+					time.Sleep(6 * time.Second) // virtual clock
+				}
+				if kind == "canceled" || kind == "timeout" {
+					synctest.Wait()
+					if len(result) == 0 {
+						t.Fatal("waiter did not exit")
+					}
+				}
+				finish(kind != "failed")
+				if got := <-result; got != (kind == "success") {
+					t.Fatalf("registration returned %v", got)
+				}
+				if redeem(t.Context()) != (kind == "canceled" || kind == "timeout") {
+					t.Fatal("wrong ticket consumption")
+				}
+				if runs.jobs[g.JobID].agreementHash != "" {
+					t.Fatal("audited agreement granted authority")
+				}
+			})
 		})
 	}
 }
