@@ -24,6 +24,7 @@ A correction seen twice gets a proposed check. Each check's error message says w
 | Based work on, or aimed a PR at, `main` | Branch from and target `staging` | 2 | Prose; Dependabot setting | Partly enforced: Dependabot targets staging (#281) |
 | Changed `web/src` without rebuilding the embedded bundle | Rebuild and commit `internal/dashboard/static` | 1 (#279) | Check | Logged |
 | Let govulncheck warn instead of fail, so a reachable vulnerability passed every run | Fail on reachable vulnerabilities | 1 (GO-2026-6974) | Check | Enforced (#281) |
+| Reported #348 ready from GitHub checks while Entire had an open Low | Check both Entire reviewers on the PR head and report all open findings | 1 | Check | Agent workflow uses `scripts/entire_review.py` |
 | Wrote comments that repeat the next line | Delete them, or say why the code does it | 32 found | Check | Backlog cleaned; diff check planned |
 
 ## Audit of AGENTS.md
@@ -34,6 +35,7 @@ Each rule in `AGENTS.md`, tagged as enforceable (it should become a check) or ju
 | --- | --- | --- |
 | Commit subjects are `type(scope): subject` | Enforceable | PR titles: the PR-title check. Commit subjects: nothing yet |
 | Give a ready-to-paste PR title and say to check the squash dialog | Judgment | — (a `pr-handoff` skill is planned) |
+| Check Entire before declaring a PR ready and before merging | Enforceable in the agent workflow | `scripts/entire_review.py` checks the PR head. Triage requires judgment |
 | Pick the type by what ships | Judgment | — |
 | No Claude attribution in commits or PR text | Enforceable | Nothing yet; a commit-message and PR-body check would cover it |
 | Run `make check` before committing; don't bypass the hook | Enforceable | The pre-commit hook (`make hooks`) and the CI build |
