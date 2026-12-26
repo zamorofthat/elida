@@ -258,24 +258,40 @@ func TestAgentRunRegisterAtFinalWrite(t *testing.T) {
 }
 
 func TestAgentRunTranslatedCompletion(t *testing.T) {
-	for _, complete := range []bool{true, false} {
-		reply := openAIToolStreamReply
-		if !complete {
-			reply = strings.TrimSuffix(reply, "data: [DONE]\n\n")
-		}
-		p, primary, sent := crossPair(t, 200, "text/event-stream", reply, allowCrossFormat("fallback"), approvedFallback)
-		primary.down.Store(true)
-		req, register := agentBootstrap(t, p)
-		r := claudeRequest(true)
-		r.Header.Set("X-Elida-API-Key", "alice-key")
-		r.Header.Set("X-Session-ID", req.Header.Get("X-Session-ID"))
-		w := serve(p, r)
-		// The converter can synthesize message_stop from a finish_reason.
-		if w.Code != 200 || len(sent()) != 1 || !strings.Contains(w.Body.String(), "event: message_stop\n") {
-			t.Fatalf("expected a translated reply, HTTP %d", w.Code)
-		}
-		if register() != complete {
-			t.Fatalf("registration disagreed with native completion, done=%v", complete)
-		}
+	large := strings.Replace(openAIToolStreamReply, "Looking.", strings.Repeat("x", (1<<20)+1), 1)
+	// The native stream can include data the translated stream omits.
+	padded := strings.Replace(openAIToolStreamReply, `{"id":`, `{"metadata":"`+strings.Repeat("x", 2048)+`","id":`, 1)
+	// The reverse also occurs when the converter expands a short event.
+	short := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+	for _, tc := range []struct {
+		name, reply string
+		limit       int
+		register    bool
+	}{
+		{"complete", openAIToolStreamReply, 0, true},
+		{"missing stop", strings.TrimSuffix(openAIToolStreamReply, "data: [DONE]\n\n"), 0, false},
+		{"large default", large, 0, true},
+		{"native over limit", padded, 1024, false},
+		{"native allowed", padded, 4096, true},
+		{"translated over limit", short, 64, false},
+		{"translated allowed", short, 1024, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, primary, sent := crossPair(t, 200, "text/event-stream", tc.reply, allowCrossFormat("fallback"), approvedFallback)
+			primary.down.Store(true)
+			p.config.AgentControls.MaxEventBytes = tc.limit
+			req, register := agentBootstrap(t, p)
+			r := claudeRequest(true)
+			r.Header.Set("X-Elida-API-Key", "alice-key")
+			r.Header.Set("X-Session-ID", req.Header.Get("X-Session-ID"))
+			w := serve(p, r)
+			// The converter can synthesize message_stop from a finish_reason.
+			if w.Code != 200 || len(sent()) != 1 || !strings.Contains(w.Body.String(), "event: message_stop\n") {
+				t.Fatalf("expected a translated reply, HTTP %d", w.Code)
+			}
+			if got := register(); got != tc.register {
+				t.Fatalf("registered=%v, want %v", got, tc.register)
+			}
+		})
 	}
 }

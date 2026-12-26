@@ -277,8 +277,8 @@ func translateReply(resp *http.Response) (ok bool) {
 		stream := &translatedStream{src: resp.Body, conv: conv, sess: cf.sess}
 		// A converter can synthesize message_stop from a finish reason.
 		// Verify the original stream before the first translated read.
-		if _, bootstrap := resp.Request.Context().Value(agentChatKey{}).(string); bootstrap {
-			stream.nativeChat = &translate.ChatStream{ReadCloser: stream.src, Anthropic: !toAnthropic}
+		if opts, bootstrap := resp.Request.Context().Value(agentChatKey{}).(agentChatOptions); bootstrap {
+			stream.nativeChat = &translate.ChatStream{ReadCloser: stream.src, Anthropic: !toAnthropic, MaxEventBytes: opts.maxEventBytes}
 			stream.src = stream.nativeChat
 		}
 		cf.nativeStream = &stream.usage

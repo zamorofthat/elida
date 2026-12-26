@@ -7,25 +7,33 @@ import (
 )
 
 // ChatStream observes a chat reply without changing what reaches the client.
-// Only a dispatched SSE event counts. In particular, do not flush a partial
-// event at EOF as a translator might when recovering text.
+// A partial SSE event at EOF never counts as completion.
 type ChatStream struct {
 	io.ReadCloser
-	Anthropic    bool
-	reader       sseReader
-	done, failed bool
+	Anthropic     bool
+	MaxEventBytes int // Includes the blank line terminating each event. Zero defaults to 10 MiB.
+	reader        sseReader
+	done, failed  bool
 }
 
 func (s *ChatStream) Read(p []byte) (int, error) {
-	const maxEventBytes = 1 << 20
+	limit := s.MaxEventBytes
+	if limit <= 0 {
+		limit = 10 << 20
+	}
 	n, err := s.ReadCloser.Read(p)
 	if err != nil && err != io.EOF {
 		s.failed = true
 	}
 	for chunk := p[:n]; !s.failed && len(chunk) > 0; {
 		size := min(len(chunk), 32*1024)
-		for _, event := range s.reader.feed(chunk[:size]) {
-			if s.done || event.name == "error" || len(event.name)+len(event.data) > maxEventBytes {
+		events, ok := s.reader.feedBounded(chunk[:size], limit)
+		if !ok {
+			s.failed = true
+			break
+		}
+		for _, event := range events {
+			if s.done || event.name == "error" {
 				s.failed = true
 				break
 			}
@@ -43,11 +51,10 @@ func (s *ChatStream) Read(p []byte) (int, error) {
 			}
 			s.done = s.Anthropic && msg.Type == "message_stop" && (event.name == "" || event.name == "message_stop")
 		}
-		// Bound incomplete events even if the provider never sends a blank line.
-		if len(s.reader.pending)+len(s.reader.data)+len(s.reader.name) > maxEventBytes {
-			s.failed = true
-		}
 		chunk = chunk[size:]
+	}
+	if s.failed {
+		s.reader = sseReader{}
 	}
 	return n, err
 }

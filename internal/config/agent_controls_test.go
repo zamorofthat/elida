@@ -23,6 +23,7 @@ func TestAgentRunConfiguration(t *testing.T) {
 	for name, edit := range map[string]func(*Config){
 		"enforce":         func(b *Config) { b.AgentControls.Mode = "enforce" },
 		"typo":            func(b *Config) { b.AgentControls.Mode = "audit" },
+		"event size":      func(b *Config) { b.AgentControls.MaxEventBytes = -1 },
 		"relative socket": func(b *Config) { b.AgentControls.Socket = "runner.sock" },
 		"redis":           func(b *Config) { b.Session.Store = "redis" },
 		"disabled":        func(b *Config) { b.Control.Auth.OIDC.Enabled = false },

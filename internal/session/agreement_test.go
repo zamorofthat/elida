@@ -122,57 +122,56 @@ func TestAgreementConcurrentExpansion(t *testing.T) {
 	}
 }
 
-func (s *Session) agentAgreementHash() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.agentAgreementHashLocked()
-}
-
 func TestAgentAgreementProvenance(t *testing.T) {
+	hash := func(s *Session) string {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.agentAgreementHashLocked()
+	}
 	store := NewMemoryStore()
 	m := NewManager(store, time.Hour)
 	terms := Terms{Model: "m", Tools: map[string]string{"read": "hash"}}
 	s := m.GetOrCreate("s", "backend", "")
-	if s.agentAgreementHash() != "" {
+	if hash(s) != "" {
 		t.Fatal("absent terms")
 	}
 	m.PreflightTerms(s, terms, terms)
-	if s.agentAgreementHash() != "" {
+	if hash(s) != "" {
 		t.Fatal("preflight created authority")
 	}
 	m.ObserveTerms(s, terms, terms)
 	original := s.AgreementHash()
 	m.CheckTerms(s, terms, terms, true)
-	if original == "" || s.agentAgreementHash() != "" {
+	if original == "" || hash(s) != "" {
 		t.Fatal("audit upgraded to enforce")
 	}
 	late := m.GetOrCreate("late", "backend", "")
 	late.TouchAndRecord(1, "m")
 	late.TouchAndRecord(1, "m")
 	m.CheckTerms(late, terms, terms, true)
-	if late.AgreementHash() == "" || late.agentAgreementHash() != "" {
+	if late.AgreementHash() == "" || hash(late) != "" {
 		t.Fatal("later turn supplied original agreement")
 	}
 	store.Delete("s")
 	fresh := m.GetOrCreate("s", "backend", "")
 	m.CheckTerms(fresh, terms, terms, true)
-	if fresh.agentAgreementHash() != original {
+	if hash(fresh) != original {
 		t.Fatal("v1 enforcement or hash changed")
 	}
 	restored := newSessionFromData(sessionToData(fresh), make(chan struct{}))
-	if restored.agentAgreementHash() != "" {
+	if hash(restored) != "" {
 		t.Fatal("serialized authority")
 	}
 	fresh.Agreement.Version++
-	if fresh.agentAgreementHash() != "" {
+	if hash(fresh) != "" {
 		t.Fatal("unknown version")
 	}
 	fresh.Agreement.Version--
 	m.Kill("s")
-	if fresh.agentAgreementHash() != "" {
+	if hash(fresh) != "" {
 		t.Fatal("killed")
 	}
-	if !m.Resume("s") || fresh.agentAgreementHash() != "" {
+	if !m.Resume("s") || hash(fresh) != "" {
 		t.Fatal("resumed")
 	}
 }

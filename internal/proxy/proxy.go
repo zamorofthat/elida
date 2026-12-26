@@ -904,7 +904,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx = context.WithValue(ctx, kvObservationKey{}, obs)
 	}
 	if agentChat {
-		ctx = context.WithValue(ctx, agentChatKey{}, clientFormat)
+		ctx = context.WithValue(ctx, agentChatKey{}, agentChatOptions{
+			format: clientFormat, maxEventBytes: p.config.AgentControls.MaxEventBytes,
+		})
 	}
 	// Create the backend request with context
 	var backendReq *http.Request
@@ -1271,8 +1273,13 @@ func (p *Proxy) forwardWithoutSession(w http.ResponseWriter, r *http.Request, ba
 	}
 }
 
-// agentChatKey carries the bootstrap client's format through all attempts.
 type agentChatKey struct{}
+
+// Each attempt applies the same limit to the provider and client streams.
+type agentChatOptions struct {
+	format        string
+	maxEventBytes int
+}
 
 // Keep the serving backend local to this request. Concurrent requests in
 // the same session can change its pin before metrics are emitted.
@@ -1388,7 +1395,7 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 
 	// Observe the client protocol after translation, across every response
 	// path. A clean transport EOF alone cannot complete an SSE bootstrap.
-	if format, ok := req.Context().Value(agentChatKey{}).(string); ok && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	if opts, ok := req.Context().Value(agentChatKey{}).(agentChatOptions); ok && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if finish := sess.BeginAgentChat(); finish != nil {
 			translated, cross := resp.Body.(*translatedStream)
 			var events *translate.ChatStream
@@ -1397,7 +1404,7 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 			mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
 			mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 			if mediaType == "text/event-stream" || streaming && mediaType != "application/json" {
-				events = &translate.ChatStream{ReadCloser: resp.Body, Anthropic: format == formatAnthropic}
+				events = &translate.ChatStream{ReadCloser: resp.Body, Anthropic: opts.format == formatAnthropic, MaxEventBytes: opts.maxEventBytes}
 				resp.Body = events
 			}
 			defer func() {

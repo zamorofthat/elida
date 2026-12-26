@@ -11,6 +11,7 @@ Add this block to an installation with proxy client `dev` and OIDC subject `oper
 ```yaml
 agent_controls:
   mode: observe
+  max_event_bytes: 10485760
   socket: /run/elida-private/runner.sock
   runners:
     - name: local
@@ -21,6 +22,8 @@ agent_controls:
 ```
 
 Supply the token through the named environment variable. Keep the socket, named proxy key and runner token inaccessible to workers. Each listed operator may start any listed profile for that runner. Profiles are labels in this phase. The default mode is `off`. Selecting `enforce` fails startup. Restart to apply changes. A restart invalidates all tickets and roots.
+
+The optional `agent_controls.max_event_bytes` setting limits each server-sent event during registration. The default is 10 MiB when omitted or set to zero. The count includes all wire bytes through the terminating blank line and resets for every event. ELIDA checks provider and translated events separately. If either exceeds the limit, ELIDA continues forwarding the reply but refuses registration. Raise this limit for providers that send large tool arguments in one event. Higher values allow more memory use per concurrent bootstrap.
 
 ## Register a root
 
