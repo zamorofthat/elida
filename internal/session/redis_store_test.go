@@ -88,12 +88,17 @@ func TestRedisStaleReadCannotReopenKillSignal(t *testing.T) {
 }
 
 func TestRedisFirstLoadKeepsExistingKillListener(t *testing.T) {
-	store := &RedisStore{killChans: make(map[string]*redisKillSignal)}
+	// Registering a local listener must work even when Redis is unavailable.
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store := &RedisStore{client: client, killChans: make(map[string]*redisKillSignal)}
 	ch := store.GetKillChan("existing")
 	active := store.sessionFromData(&sessionData{ID: "existing", State: Active, StartTime: time.Now()})
 	select {
 	case <-ch:
-		t.Fatal("loading the session signaled a kill")
+		t.Fatal("registering or loading the session signaled a kill")
 	default:
 	}
 	active.Kill()
@@ -131,7 +136,7 @@ func TestRedisPublishRequiresSubscriber(t *testing.T) {
 		client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
 		client.AddHook(publishReply(n))
 		store := &RedisStore{client: client, killTopic: "test"}
-		err := store.PublishKill("s")
+		err := store.PublishKill(NewSession("s", "backend", ""))
 		_ = client.Close()
 		if (err == nil) != (n > 0) {
 			t.Errorf("PUBLISH reported %d subscribers, got error %v", n, err)
@@ -145,7 +150,7 @@ func TestRedisPublishTransportFailure(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PublishKill("s"); !errors.Is(err, redis.ErrClosed) {
+	if err := store.PublishKill(NewSession("s", "backend", "")); !errors.Is(err, redis.ErrClosed) {
 		t.Fatalf("lost Redis publish error: %v", err)
 	}
 }

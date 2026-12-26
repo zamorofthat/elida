@@ -32,7 +32,7 @@ type notificationFailure struct {
 	calls int
 }
 
-func (s *notificationFailure) PublishKill(id string) error {
+func (s *notificationFailure) PublishKill(*session.Session) error {
 	s.calls++
 	return errors.New("private Redis detail")
 }

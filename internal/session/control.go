@@ -83,10 +83,10 @@ func sameEnd(a, b *time.Time) bool {
 
 // A successful PUBLISH confirms Redis accepted the notification. It does
 // not acknowledge receipt by each replica. Keep the block if publishing fails.
-func (m *Manager) publishKill(id string) error {
-	if publisher, ok := m.store.(interface{ PublishKill(string) error }); ok {
-		if err := publisher.PublishKill(id); err != nil {
-			slog.Error("session block saved but notification failed", "session_id", id, "error", err)
+func (m *Manager) publishKill(sess *Session) error {
+	if publisher, ok := m.store.(interface{ PublishKill(*Session) error }); ok {
+		if err := publisher.PublishKill(sess); err != nil {
+			slog.Error("session block saved but notification failed", "session_id", sess.ID, "error", err)
 			return fmt.Errorf("%w: %w", ErrKillNotification, err)
 		}
 	}

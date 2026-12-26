@@ -14,7 +14,7 @@ type rejectedControlStore struct {
 	notifications int
 }
 
-func (s *rejectedControlStore) PublishKill(string) error {
+func (s *rejectedControlStore) PublishKill(*Session) error {
 	s.notifications++
 	return nil
 }

@@ -668,7 +668,7 @@ func (m *Manager) KillWithBlockChecked(id string, kb *KillBlockConfig) (bool, er
 	if err != nil {
 		return false, err
 	}
-	notifyErr := m.publishKill(id)
+	notifyErr := m.publishKill(sess)
 
 	// Export CDR immediately when session is killed. Cleanup finds it
 	// reported and only removes it.
@@ -782,7 +782,7 @@ func (m *Manager) TerminateChecked(id string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	notifyErr := m.publishKill(id)
+	notifyErr := m.publishKill(sess)
 
 	// Export session record immediately, unless the kill already did: the
 	// record has nothing to gain from the upgrade and its captured content

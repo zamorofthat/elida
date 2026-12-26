@@ -59,7 +59,7 @@ func TestSessionStoreFailureStopsAdmission(t *testing.T) {
 
 type failedKillPublisher struct{ *session.CopyStore }
 
-func (failedKillPublisher) PublishKill(string) error { return context.DeadlineExceeded }
+func (failedKillPublisher) PublishKill(*session.Session) error { return context.DeadlineExceeded }
 
 func TestPolicyBlockDoesNotClaimUnconfirmedTermination(t *testing.T) {
 	for _, target := range []string{"request", "response"} {

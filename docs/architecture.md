@@ -762,7 +762,7 @@ Each session generates an SDR exported via OpenTelemetry:
 ```
 elida:session:{session_id}     →  Session JSON including any block and its expiry policy
 elida:session:_index           →  Set of stored session IDs
-elida:kill                     →  Pub/Sub channel carrying the session ID
+elida:kill:v2:{db}:{hex-prefix} →  Pub/Sub carrying the session ID, start time and resume count
 ```
 
 ---
