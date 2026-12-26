@@ -12,7 +12,7 @@ import (
 	"elida/internal/session"
 )
 
-func kvFixture(t *testing.T, edit func(*config.Config)) (*Proxy, func() []sentRequest, func() []sentRequest) {
+func kvFixture(t *testing.T, edit func(*config.Config), options ...ProxyOption) (*Proxy, func() []sentRequest, func() []sentRequest) {
 	t.Helper()
 	a, sa := replyingBackend(t, 200, "application/json", openAIReply)
 	b, sb := replyingBackend(t, 200, "application/json", openAIReply)
@@ -28,7 +28,7 @@ func kvFixture(t *testing.T, edit func(*config.Config)) (*Proxy, func() []sentRe
 	}
 	cfg.Routing.Methods = []string{"header", "model", "default"}
 	store := session.NewMemoryStore()
-	p, err := New(cfg, store, session.NewManager(store, time.Minute))
+	p, err := New(cfg, store, session.NewManager(store, time.Minute), options...)
 	if err != nil {
 		t.Fatal(err)
 	}

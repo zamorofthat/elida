@@ -47,7 +47,7 @@ func ValidateSecurityConfig(cfg *Config) error {
 
 	// Non-loopback binding requires auth or explicit allow_insecure
 	if !loopback {
-		hasAuth := cfg.Control.Auth.Enabled && cfg.Control.Auth.APIKey != ""
+		hasAuth := cfg.Control.Auth.Enabled && (cfg.Control.Auth.APIKey != "" || cfg.Control.Auth.OIDC.Enabled)
 		if !hasAuth && !cfg.Control.Auth.AllowInsecure {
 			return fmt.Errorf(
 				"control API bound to non-loopback address %q without authentication — "+

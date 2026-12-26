@@ -96,8 +96,9 @@ type Session struct {
 	RequestTimes []time.Time `json:"-"`
 
 	// For kill signaling
-	killChan chan struct{}
-	stopKill func() // idempotent closer when Redis shares the signal across copies
+	killChan    chan struct{}
+	stopKill    func() // idempotent closer when Redis shares the signal across copies
+	resumeCount uint64 // each resume invalidates approvals for the previous kill
 
 	// Token tracking (for LLM API usage)
 	TokensIn  int64 `json:"tokens_in"`
@@ -805,6 +806,10 @@ func (s *Session) IsTerminated() bool {
 func (s *Session) Resume() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.resumeLocked()
+}
+
+func (s *Session) resumeLocked() bool {
 	if s.Terminated {
 		return false // Cannot resume terminated sessions
 	}
@@ -815,6 +820,7 @@ func (s *Session) Resume() bool {
 			s.Metadata = make(map[string]string)
 		}
 		s.Metadata["resumed"] = "true"
+		s.resumeCount++
 		s.State = Active
 		s.EndTime = nil
 		s.KillBlockMode, s.KillBlockDuration = "", 0
@@ -833,6 +839,7 @@ type lifecycle struct {
 	State             State
 	EndTime           *time.Time
 	Terminated        bool
+	ResumeCount       uint64
 	KillBlockMode     KillBlockMode
 	KillBlockDuration time.Duration
 }
@@ -840,7 +847,7 @@ type lifecycle struct {
 func (s *Session) lifecycleState() lifecycle {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	l := lifecycle{State: s.State, Terminated: s.Terminated, KillBlockMode: s.KillBlockMode, KillBlockDuration: s.KillBlockDuration}
+	l := lifecycle{State: s.State, Terminated: s.Terminated, ResumeCount: s.resumeCount, KillBlockMode: s.KillBlockMode, KillBlockDuration: s.KillBlockDuration}
 	if s.EndTime != nil {
 		t := *s.EndTime
 		l.EndTime = &t

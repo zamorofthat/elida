@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -334,6 +335,38 @@ func TestRedisStore_ShadowAndAccountingSurviveRoundTrip(t *testing.T) {
 	}
 	if strings.Contains(raw, "SENTINEL") {
 		t.Errorf("content reached the Redis blob: %s", raw)
+	}
+}
+
+func TestRedisStore_ResumeApprovalTracksKillGeneration(t *testing.T) {
+	skipIfNoRedis(t)
+	store := newTestRedisStore(t)
+	first := session.NewManager(store, time.Minute)
+	second := session.NewManager(store, time.Minute)
+	const id = "redis-review"
+	stale := first.GetOrCreate(id, "backend", "client")
+	if !first.Kill(id) {
+		t.Fatal("first kill failed")
+	}
+	// Another controller resumes and kills the same session during review.
+	resumed, err := first.ResumeWithCheck(id, func(start time.Time, count uint64) error {
+		if !start.Equal(stale.StartTime) || count != 0 || !second.Resume(id) || !second.Kill(id) {
+			t.Fatal("could not advance the kill generation")
+		}
+		return nil
+	})
+	if resumed || !errors.Is(err, session.ErrSessionChanged) {
+		t.Fatalf("stale approval: resumed=%v err=%v", resumed, err)
+	}
+	first.Persist(stale)
+	resumed, err = first.ResumeWithCheck(id, func(start time.Time, count uint64) error {
+		if !start.Equal(stale.StartTime) || count != 1 {
+			t.Fatalf("wrong kill identity after a late write: %v/%d", start, count)
+		}
+		return nil
+	})
+	if !resumed || err != nil {
+		t.Fatalf("fresh approval: resumed=%v err=%v", resumed, err)
 	}
 }
 

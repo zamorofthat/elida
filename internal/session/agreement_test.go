@@ -54,6 +54,28 @@ func TestAgreementFirstWriter(t *testing.T) {
 	}
 }
 
+func TestAgreementPreflightDoesNotReserveFirstOffer(t *testing.T) {
+	m := NewManager(NewMemoryStore(), time.Minute)
+	m.EnableTermsObservation()
+	f := m.EnableLive()
+	s := m.GetOrCreate("chat", "primary", "local")
+	_, before := f.Cursor()
+	waiting, admitted := Terms{Model: "waiting"}, Terms{Model: "admitted"}
+	if events := m.PreflightTerms(s, waiting, waiting); len(events) != 0 || s.AgreementHash() != "" {
+		t.Fatalf("preflight committed terms: %+v", events)
+	}
+	if _, head := f.Cursor(); head != before {
+		t.Fatal("preflight published an agreement")
+	}
+	// While one turn awaits external policy, a different turn is admitted.
+	if events := m.CheckTerms(s, admitted, admitted, true); len(events) != 1 || events[0].Type != "terms_agreed" {
+		t.Fatalf("first admitted offer: %+v", events)
+	}
+	if events := m.CheckTerms(s, waiting, waiting, true); len(events) != 1 || events[0].Action != "deny" || events[0].Finding != "model_changed" {
+		t.Fatalf("late decision bypassed terms: %+v", events)
+	}
+}
+
 func TestAgreementNarrowingAndExpansion(t *testing.T) {
 	m := NewManager(NewMemoryStore(), time.Minute)
 	m.EnableTermsObservation()

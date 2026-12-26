@@ -22,10 +22,10 @@ type termsKey struct{}
 // A guard travels with the request, including retries. It cannot be
 // overwritten by a simultaneous turn or a change to the session pin.
 type termsGuard struct {
-	offer   session.Terms
-	client  string
-	enforce bool
-	skipped string
+	offer, limit session.Terms
+	client       string
+	enforce      bool
+	skipped      string
 }
 
 func (p *Proxy) agreementMode() string {
@@ -198,7 +198,7 @@ func validOffer(body []byte, format string) bool {
 	return true
 }
 
-func (p *Proxy) admitTerms(w http.ResponseWriter, r *http.Request, s *session.Session, b *router.Backend, raw []byte, client, mode string, stream bool) (*termsGuard, bool) {
+func (p *Proxy) prepareTerms(w http.ResponseWriter, r *http.Request, s *session.Session, b *router.Backend, raw []byte, client, mode string, stream bool) (*termsGuard, bool) {
 	enforce := mode == "enforce"
 	offer, ok := chatOffer(raw)
 	if !ok || !validOffer(raw, apiFormat(b.Type)) {
@@ -212,7 +212,16 @@ func (p *Proxy) admitTerms(w http.ResponseWriter, r *http.Request, s *session.Se
 	}
 	offer.Stream, offer.Backend = stream, b.Name
 	limit := permittedTerms(offer, p.config.Session.Agreement, b, p.config.Backends[b.Name])
-	events := p.manager.CheckTerms(s, offer, limit, enforce)
+	return &termsGuard{offer: offer, limit: limit, client: client, enforce: enforce}, true
+}
+
+func (p *Proxy) applyTerms(w http.ResponseWriter, r *http.Request, s *session.Session, g *termsGuard, commit bool) bool {
+	var events []session.LiveEvent
+	if commit {
+		events = p.manager.CheckTerms(s, g.offer, g.limit, g.enforce)
+	} else if g.enforce {
+		events = p.manager.PreflightTerms(s, g.offer, g.limit)
+	}
 	reason := ""
 	for _, ev := range events {
 		p.auditTerms(r.Context(), s, ev)
@@ -222,9 +231,9 @@ func (p *Proxy) admitTerms(w http.ResponseWriter, r *http.Request, s *session.Se
 	}
 	if reason != "" {
 		termsError(w, reason)
-		return nil, false
+		return false
 	}
-	return &termsGuard{offer: offer, client: client, enforce: enforce}, true
+	return true
 }
 
 // Check the exact outgoing body against the admitted client offer. Only an

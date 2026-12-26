@@ -690,27 +690,37 @@ func (m *Manager) Resume(id string) bool {
 	return ok
 }
 
-// ResumeWithCheck lets the control plane invalidate evidence for this exact
-// session instance before making it active again.
-func (m *Manager) ResumeWithCheck(id string, check func(time.Time) error) (bool, error) {
+// ResumeWithCheck passes the session start and number of prior resumes to
+// the control plane. Together they identify one kill, even if the clock
+// repeats. Run the check once, outside locks and store retries.
+func (m *Manager) ResumeWithCheck(id string, check func(time.Time, uint64) error) (bool, error) {
 	sess, err := m.Lookup(id)
 	if err != nil || sess == nil {
 		return false, err
 	}
 
-	if sess.GetState() != Killed || sess.IsTerminated() {
+	l := sess.lifecycleState()
+	if l.State != Killed || l.Terminated {
 		return false, nil
 	}
 
 	if check != nil {
-		if err = check(sess.StartTime); err != nil {
+		if err = check(sess.StartTime, l.ResumeCount); err != nil {
 			return false, err
 		}
 	}
-	resumed := false
-	sess, err = m.changeSession(sess, func(s *Session) { resumed = s.Resume() })
-	if err != nil || !resumed {
-		return false, err
+	var resumed bool
+	if live, ok := m.store.(interface{ resumeIfCurrent(*Session, uint64) bool }); ok {
+		resumed = live.resumeIfCurrent(sess, l.ResumeCount)
+	} else {
+		// Copy-backed stores check the original resume count on every retry.
+		sess, err = m.changeSession(sess, func(s *Session) { resumed = s.Resume() })
+		if err != nil {
+			return false, err
+		}
+	}
+	if !resumed {
+		return false, ErrSessionChanged
 	}
 	m.live.Load().publish(sess.ID, LiveEvent{Type: "session_resumed"})
 

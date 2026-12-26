@@ -76,7 +76,7 @@ func TestControlResumeCannotUndoConcurrentTermination(t *testing.T) {
 	if !m.Kill("s") {
 		t.Fatal("setup kill failed")
 	}
-	resumed, err := m.ResumeWithCheck("s", func(time.Time) error {
+	resumed, err := m.ResumeWithCheck("s", func(time.Time, uint64) error {
 		if !NewManager(store, time.Minute).Terminate("s") {
 			t.Fatal("concurrent termination failed")
 		}
@@ -85,6 +85,42 @@ func TestControlResumeCannotUndoConcurrentTermination(t *testing.T) {
 	sess, _ := m.Get("s")
 	if resumed || !errors.Is(err, ErrSessionChanged) || !sess.IsTerminated() || sess.IsActive() {
 		t.Fatalf("stale resume undid termination: resumed=%v err=%v", resumed, err)
+	}
+}
+
+func TestControlResumeRequiresSameKillAtCommit(t *testing.T) {
+	for _, change := range []string{"kill again", "replace"} {
+		for name, store := range map[string]Store{"memory": NewMemoryStore(), "copy": NewCopyStore()} {
+			t.Run(name+"/"+change, func(t *testing.T) {
+				m := NewManager(store, time.Minute)
+				start := m.GetOrCreate("s", "a", "").StartTime
+				if !m.Kill("s") {
+					t.Fatal("setup kill failed")
+				}
+				resumed, err := m.ResumeWithCheck("s", func(checked time.Time, _ uint64) error {
+					if !checked.Equal(start) {
+						t.Fatal("wrong session start passed to history check")
+					}
+					other := NewManager(store, time.Minute)
+					if change == "replace" {
+						store.Delete("s")
+						other.GetOrCreate("s", "replacement", "")
+					} else if !other.Resume("s") {
+						t.Fatal("competing resume failed")
+					}
+					if !other.Kill("s") {
+						t.Fatal("competing kill failed")
+					}
+					return nil
+				})
+				if resumed || !errors.Is(err, ErrSessionChanged) {
+					t.Fatalf("stale check accepted: resumed=%v err=%v", resumed, err)
+				}
+				if s, ok := m.Get("s"); !ok || s.GetState() != Killed || (change == "replace" && s.Backend != "replacement") {
+					t.Fatal("newer kill or session overwritten")
+				}
+			})
+		}
 	}
 }
 

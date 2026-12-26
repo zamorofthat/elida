@@ -2,6 +2,8 @@
 
 ## Overview
 
+For the opt-in control API, see [Enterprise controls and data residency](enterprise-controls.md). It covers operator roles, OIDC, human review, fleet policy polling and external policy decisions.
+
 This guide covers how large organizations deploy, manage, and scale ELIDA across their infrastructure. ELIDA follows the same operational model as telecom Session Border Controllers: a centralized policy enforcement point that sits between AI clients and model backends, providing visibility, control, and security for all AI traffic.
 
 -----
@@ -324,6 +326,8 @@ volumes:
 
 ## Fleet Management
 
+The [fleet API](enterprise-controls.md#fleet-behavior) manages suspension and model access on enrolled customer proxies. Use the Git-based workflow below for the rest of the configuration.
+
 ### Centralized Configuration
 
 For managing ELIDA across multiple instances, use a GitOps workflow:
@@ -535,7 +539,7 @@ env:
 
 ### Audit & Compliance
 
-ELIDA's capture-all mode provides complete request/response audit trails:
+Review the [data residency model](enterprise-controls.md#data-residency) before enabling capture. The optional capture-all mode stores bounded request and response samples. Size limits, redaction and retention affect what remains available.
 
 ```yaml
 storage:
@@ -545,10 +549,10 @@ storage:
   max_captured_per_session: 100    # Max pairs per session
 ```
 
-For compliance requirements (SOC 2, HIPAA, FedRAMP):
+Choose controls based on your retention and access requirements.
 
-- Enable capture-all mode for complete audit trails
-- Ship SQLite history to durable storage (S3, GCS) on a schedule
+- Minimize collection and test redaction with representative synthetic data
+- Include authorized backups and exports in your retention and deletion process
 - Use session kill-block in `permanent` mode for compromised sessions
 - Integrate flagged session alerts with your SIEM
 
@@ -647,10 +651,11 @@ docker compose up -d --no-deps --build elida
 - ✅ Dashboard UI
 - ✅ Docker & Docker Compose support
 
-### Planned
+### Experimental
 
-- 🔜 Centralized management API (fleet-wide policy push)
-- 🔜 RBAC for control API access
+- [OIDC and control API roles, approvals, customer-hosted fleet management and external policy](enterprise-controls.md)
+
+### Planned
 - 🔜 Webhook notifications for policy violations
 - 🔜 Config hot-reload without restart
 - 🔜 Per-team policy scoping via routing rules
@@ -659,7 +664,6 @@ docker compose up -d --no-deps --build elida
 
 ### Future (Enterprise Tier)
 
-- 🔮 Fleet management control plane
 - 🔮 Centralized dashboard aggregating all instances
 - 🔮 SSO/SAML integration for dashboard access
 - 🔮 Compliance reporting (SOC 2, HIPAA templates)

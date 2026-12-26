@@ -122,6 +122,7 @@ type kvRoute struct {
 	generation uint64
 	started    time.Time
 	probe      bool
+	released   bool
 	k          *kvRouter
 	backend    *router.Backend
 	prefix     [][32]byte
@@ -283,17 +284,34 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	}
 	return route
 }
+
+// Early returns still need to release the reservation without publishing a hint.
 func (r *kvRoute) release() {
 	r.k.Lock()
 	defer r.k.Unlock()
+	if !r.released {
+		r.releaseLocked()
+	}
+}
+
+func (r *kvRoute) releaseLocked() {
+	r.released = true
 	if r.probe {
 		delete(r.k.probing, r.backend.Name)
 	}
 	r.k.done(r.backend.Name, &r.started)
 }
+
+// A streaming client may start its next request before the handler returns.
+// Publish hints and drop the reservation in one step, exactly once.
 func (r *kvRoute) finish(b *router.Backend, status int) {
 	k := r.k
 	k.Lock()
+	defer k.Unlock()
+	if r.released {
+		return
+	}
+	r.releaseLocked()
 	if r.probe && b == r.backend && status >= 200 && status < 300 && k.epoch[b.Name] == r.epoch {
 		delete(k.retryAfter, b.Name)
 	}
@@ -309,7 +327,6 @@ func (r *kvRoute) finish(b *router.Backend, status int) {
 			k.remember(r.key, b.Name, r.generation)
 		}
 	}
-	k.Unlock()
 }
 
 func (k *kvRouter) confidence(name string) float64 {
