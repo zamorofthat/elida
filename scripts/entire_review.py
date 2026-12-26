@@ -12,7 +12,7 @@ def read_json(*args):
     return json.loads(subprocess.check_output(args, timeout=45))
 
 
-def reviewer_status(change_id, sha):
+def reviewer_runs(change_id, sha):
     # Entire lists project runs newest first. A pending retry supersedes a success.
     latest = {}
     args = ["entire", "project", "agent", "run", "list", "--project",
@@ -22,10 +22,10 @@ def reviewer_status(change_id, sha):
         page = read_json(*args, *(["--cursor", cursor] if cursor else []))
         for run in page["items"]:
             if run["change_id"] == change_id and run["head_sha"] == sha:
-                latest.setdefault(run["agent"]["name"], run["status"])
+                latest.setdefault(run["agent"]["name"], (run["id"], run["status"]))
         cursor = page.get("next_cursor")
         if not cursor or all(name in latest for name in REVIEWERS):
-            return {name: latest.get(name, "missing") for name in REVIEWERS}
+            return {name: latest.get(name, (None, "missing")) for name in REVIEWERS}
 
 
 def check(number):
@@ -46,13 +46,13 @@ def check(number):
             or not sha or reviewed_head != sha):
         raise ValueError("Entire has not matched the PR base and head yet")
 
-    statuses = reviewer_status(change["id"], sha)
+    runs = reviewer_runs(change["id"], sha)
     report = read_json("entire", "trail", "finding", "list", *scope,
                        "--status", "open", "--freshness", "current")
     if report["trail"]["id"] != trail["id"]:
         raise ValueError("Entire changed trails during review")
     print(f"PR #{number} at {sha}  {report['trail']['url']}")
-    for name, status in statuses.items():
+    for name, (_, status) in runs.items():
         print(f"{name}: {status}")
     for finding in report["findings"]:
         location = finding.get("location") or {}
@@ -65,8 +65,11 @@ def check(number):
         raise ValueError("see the trail for additional findings")
     if report["findings"] or report["counts"]["Open"] != 0:
         raise ValueError("review all open findings, including Low, then recheck")
-    if any(status != "succeeded" for status in statuses.values()):
+    if any(not run_id or status != "succeeded" for run_id, status in runs.values()):
         raise ValueError("both Entire reviewers must succeed on this commit")
+    # A retry can replace the findings without changing the PR head.
+    if reviewer_runs(change["id"], sha) != runs:
+        raise ValueError("Entire review runs changed while reading findings, recheck the PR")
     if read_json(*query) != pr:
         raise ValueError("PR changed during review, recheck the new head")
     print("Entire passed with no open findings.")

@@ -13,16 +13,29 @@ class EntireReviewTest(unittest.TestCase):
         self.change = dict(id="change", current=True, branch="fix/kv", base="staging",
                            mergeability={"head_sha": self.pr["headRefOid"]})
         self.trail = dict(id="trail", changes=[self.change])
-        self.runs = [dict(change_id="change", agent={"name": name}, status="succeeded",
+        self.runs = [dict(id=name + "-1", change_id="change", agent={"name": name}, status="succeeded",
                           head_sha=self.pr["headRefOid"]) for name in ("Code review", "Slop")]
         self.report = dict(trail=dict(id="trail", url="https://entire.com/example"),
                            counts=dict(Open=0), findings=[], has_more=False)
 
-    def check(self, *pages, final_pr=None):
+    def check(self, *pages, final_pr=None, final_runs=None):
         pages = pages or (dict(items=self.runs),)
-        replies = [self.pr, self.trail, *pages, self.report, final_pr or self.pr]
+        run_pages = iter([*pages, dict(items=self.runs if final_runs is None else final_runs)])
+        prs = iter([self.pr, final_pr or self.pr])
+
+        def reply(*args):
+            if args[0] == "gh":
+                return next(prs)
+            if args[1] == "project":
+                return next(run_pages)
+            if args[2] == "show":
+                return self.trail
+            if isinstance(self.report, Exception):
+                raise self.report
+            return self.report
+
         output = io.StringIO()
-        with patch.object(entire_review, "read_json", side_effect=replies) as read, \
+        with patch.object(entire_review, "read_json", side_effect=reply) as read, \
                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             result = entire_review.main(348)
         if not self.pr["isCrossRepository"]:
@@ -57,6 +70,14 @@ class EntireReviewTest(unittest.TestCase):
         for mismatch in (dict(head_sha="old"), dict(change_id="other")):
             wrong = dict(self.runs[1], **mismatch)
             self.assertNotEqual(self.check(dict(items=[self.runs[0], wrong]))[0], 0)
+
+    def test_retry_during_findings_lookup_invalidates_the_result(self):
+        for status in ("queued", "succeeded"):
+            with self.subTest(status=status):
+                retry = dict(self.runs[1], id="Slop-2", status=status)
+                result, output = self.check(final_runs=[retry, *self.runs])
+                self.assertNotEqual(result, 0, output)
+                self.assertIn("review runs changed", output)
 
     def test_incomplete_unavailable_or_unrelated_findings_block(self):
         for report in (dict(self.report, has_more=True), dict(self.report, counts=dict(Open=1)),
