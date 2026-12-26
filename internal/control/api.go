@@ -1991,23 +1991,6 @@ func (h *Handler) handleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Count calls from the same snapshot returned by the API.
-func voiceStats(sessions []websocket.VoiceSessionInfo) websocket.VoiceSessionStats {
-	var stats websocket.VoiceSessionStats
-	for _, vs := range sessions {
-		if vs.State == websocket.VoiceSessionTerminated.String() {
-			stats.CompletedSessions++
-		} else {
-			stats.ActiveSessions++
-		}
-		stats.TotalAudioBytesIn += vs.AudioBytesIn
-		stats.TotalAudioBytesOut += vs.AudioBytesOut
-		stats.TotalAudioDurationMs += vs.AudioDurationMs
-		stats.TotalTurns += vs.TurnCount
-	}
-	return stats
-}
-
 // listVoiceSessions handles GET /control/voice/{sessionID}
 func (h *Handler) listVoiceSessions(w http.ResponseWriter, sessionID string) {
 	sessions := h.wsHandler.ListVoiceSessions(sessionID)
@@ -2016,7 +1999,7 @@ func (h *Handler) listVoiceSessions(w http.ResponseWriter, sessionID string) {
 		return
 	}
 
-	stats := voiceStats(sessions)
+	stats := websocket.VoiceStats(sessions)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"session_id":     sessionID,
 		"voice_sessions": sessions,

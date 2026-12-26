@@ -401,7 +401,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "Session identity required", http.StatusForbidden)
 				return
 			}
-			r = r.WithContext(session.WithClientIdentity(r.Context(), authClient, id))
+			r = r.WithContext(session.WithClientIdentity(r.Context(), authClient, id, p.kv != nil))
 		}
 		if p.reservedOutcomeID(r.Header.Get(p.config.Session.Header)) {
 			http.Error(w, "Reserved session ID", http.StatusForbidden)
@@ -486,12 +486,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Named client required", http.StatusForbidden)
 		return
 	}
-	identityBackend := backend.Name
-	if group := p.config.Backends[backend.Name].KVGroup; p.kv != nil && group != "" && r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
-		// Replica selection can change between turns. Implicit identities must
-		// be stable even before the policy and load checks select a replica.
-		identityBackend = "kv-group:" + group
-	}
+	identityBackend := backend.SessionScope(p.kv != nil && r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions")
 	if p.config.Isolation.Enabled && sessionID == "" && (p.config.Isolation.Mode == "session" || p.config.Isolation.SessionRisk > 0) {
 		http.Error(w, "Session identity required", http.StatusForbidden)
 		return
@@ -518,7 +513,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var sess *session.Session
 	var admissionErr error
 	if sessionID != "" {
-		sess, admissionErr = p.manager.Acquire(sessionID, backend.URL.String(), r.RemoteAddr)
+		sess, admissionErr = p.manager.AcquireWithClient(sessionID, backend.URL.String(), r.RemoteAddr, authClient)
 	} else if p.config.Session.GenerateIfMissing {
 		// No derivable identity - use client IP + backend based session tracking
 		sess, admissionErr = p.manager.AcquireByClient(session.RealClientAddr(r), identityBackend, backend.URL.String())
@@ -576,9 +571,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		activityBackend = answeredFor
 	}
 	sess.TouchAndRecord(int64(len(requestBody)), activityBackend)
-	if authClient != "" {
-		sess.SetMetadata("client", authClient)
-	}
 	sess.ObserveUserAgent(r.Header.Get("User-Agent"))
 
 	// Check if session was killed

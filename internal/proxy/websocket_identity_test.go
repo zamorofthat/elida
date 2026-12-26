@@ -13,6 +13,7 @@ import (
 
 	"elida/internal/config"
 	"elida/internal/control"
+	"elida/internal/session"
 	ws "elida/internal/websocket"
 )
 
@@ -247,5 +248,59 @@ func TestWebSocketNamedClientConcurrentVoiceControls(t *testing.T) {
 	closeSocket(second)
 	if handler.ListVoiceSessions(id) != nil || len(handler.VoiceParentIDs()) != 0 {
 		t.Fatal("last disconnect left a voice manager registered")
+	}
+}
+
+func TestWebSocketNamedClientKVGroupKill(t *testing.T) {
+	p, _, _ := kvFixture(t, func(c *config.Config) {
+		c.Proxy.Auth.Enabled = true
+		c.Proxy.Auth.Keys = []config.ProxyAuthKey{{Name: "team", Key: "key"}}
+	})
+	p.SetWebSocketHandler(ws.NewHandler(&config.WebSocketConfig{}, "X-Session-ID", p.manager, p.router))
+	chat := kvRequest("")
+	chat.Header.Set("X-Elida-API-Key", "key")
+	if w := serve(p, chat); w.Code != http.StatusOK || !p.manager.Kill("team:default-kv-group:replicas") {
+		t.Fatalf("could not block implicit group session: %d", w.Code)
+	}
+	for _, backend := range []string{"a", "b"} {
+		r := upgradeRequest("key")
+		r.Header.Set("X-Backend", backend)
+		if w := serve(p, r); w.Code != http.StatusForbidden {
+			t.Errorf("upgrade on %s escaped the group block: %d", backend, w.Code)
+		}
+	}
+	if n := len(p.manager.ListAll()); n != 1 {
+		t.Fatalf("created %d sessions for the same named client and KV group", n)
+	}
+}
+
+func TestWebSocketNamedClientEarlyKillAttribution(t *testing.T) {
+	backend := websocketIdentityEcho(t)
+	defer backend.Close()
+	p, m, store := newCopyStoreProxy(t, backend.URL)
+	p.config.Proxy.Auth.Enabled = true
+	p.config.Proxy.Auth.Keys = []config.ProxyAuthKey{{Name: "team", Key: "key"}}
+	p.SetWebSocketHandler(ws.NewHandler(&config.WebSocketConfig{}, "X-Session-ID", m, p.router))
+	server := httptest.NewServer(p)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	h := http.Header{}
+	h.Set("X-Elida-API-Key", "key")
+	h.Set("X-Session-ID", "job")
+	conn, resp, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/ws", &websocket.DialOptions{HTTPHeader: h})
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.CloseNow() }()
+	// A different controller reads the persisted copy before any socket save.
+	peer := session.NewManager(store, time.Minute)
+	var reported string
+	peer.SetSessionEndCallback(func(s *session.Session) { reported = s.Snapshot().Metadata["client"] })
+	if !peer.Kill("team:job") || reported != "team" {
+		t.Fatalf("early kill attributed to %q", reported)
 	}
 }

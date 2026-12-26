@@ -34,6 +34,13 @@ func saveCopy(store dataPutter, s *Session, request bool) {
 		if request {
 			out.State, out.EndTime, out.Terminated = cur.State, cur.EndTime, cur.Terminated
 			out.ResumeCount = cur.ResumeCount
+			// A request loaded before client attribution must not erase it.
+			if client := cur.Metadata["client"]; client != "" {
+				if out.Metadata == nil {
+					out.Metadata = make(map[string]string)
+				}
+				out.Metadata["client"] = client
+			}
 			out.KillBlockMode, out.KillBlockDuration = cur.KillBlockMode, cur.KillBlockDuration
 		}
 		// A stale request cannot undo a lifetime restriction.
@@ -50,12 +57,6 @@ func saveCopy(store dataPutter, s *Session, request bool) {
 				// Long-lived sockets own their activity and counters. Preserve
 				// HTTP routing, tool history and policy decisions from Redis.
 				out = *cur
-				if client := local.Metadata["client"]; client != "" {
-					if out.Metadata == nil {
-						out.Metadata = make(map[string]string)
-					}
-					out.Metadata["client"] = client
-				}
 			}
 			out.IsWebSocket = local.IsWebSocket || cur.IsWebSocket
 			out.FrameCount = cur.FrameCount + (local.FrameCount - prev.FrameCount)
@@ -162,8 +163,11 @@ func (m *Manager) RequireSessionCache(s *Session, escalate bool) (bool, error) {
 
 // Two requests can both observe a missing ID. Only the first may create
 // the instance. The other must use the same start time and accounting.
-func (m *Manager) createSession(id, backend, addr string) (*Session, error) {
+func (m *Manager) createSession(id, backend, addr, client string) (*Session, error) {
 	candidate := NewSession(id, backend, addr)
+	if client != "" {
+		candidate.SetMetadata("client", client)
+	}
 	if store, ok := m.store.(dataPutter); ok {
 		data := sessionToData(candidate)
 		created := false

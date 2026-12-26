@@ -686,8 +686,10 @@ authenticate with the shared key or sit on a trusted network keep the original
 weakness. Named WebSocket clients now use the same session IDs as HTTP.
 The configured session header takes precedence over a safe
 `X-Claude-Code-Session-Id`. Without either, a named upgrade uses
-`<client>:default-<backend>` or receives HTTP 403 if session generation is
-disabled. The client name stays internal to ELIDA.
+`<client>:default-<backend>`. When KV routing is enabled for a replica group,
+upgrades share the chat session `<client>:default-kv-group:<group>` across
+its replicas. Disabling session generation makes an ID mandatory (HTTP 403
+when missing). ELIDA stores the client name with the initial session record.
 
 Before upgrading, drain existing WebSocket sessions and review blocks on
 their old, unscoped IDs. They cannot be assigned automatically to a named

@@ -276,15 +276,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Get or create session
 	sessionID := r.Header.Get(h.sessionHeader)
-	client, id := session.ClientIdentity(ctx)
+	client, id, kv := session.ClientIdentity(ctx)
 	if client != "" {
-		sessionID = session.NamedSessionID(client, id, backend.Name)
+		sessionID = session.NamedSessionID(client, id, backend.SessionScope(kv))
 	}
 	var sess *session.Session
 	var admissionErr error
 
 	if sessionID != "" {
-		sess, admissionErr = h.manager.Acquire(sessionID, backend.URL.String(), r.RemoteAddr)
+		sess, admissionErr = h.manager.AcquireWithClient(sessionID, backend.URL.String(), r.RemoteAddr, client)
 	} else {
 		sess, admissionErr = h.manager.AcquireByClient(session.RealClientAddr(r), backend.Name, backend.URL.String())
 	}
@@ -308,9 +308,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if client != "" {
-		sess.SetMetadata("client", client)
-	}
 	sess.SetWebSocket()
 	sess.Touch()
 	// Save connection activity and frame counts periodically and on close.

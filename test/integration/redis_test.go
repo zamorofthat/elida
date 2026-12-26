@@ -549,8 +549,13 @@ func TestRedisWebSocketSavesPreserveHTTPState(t *testing.T) {
 	store := newTestRedisStore(t)
 	m := session.NewManager(store, time.Minute)
 	const id = "team:conversation"
-	socket := m.GetOrCreate(id, "primary", "")
-	socket.SetMetadata("client", "team")
+	socket, err := m.AcquireWithClient(id, "primary", "", "team")
+	if err != nil || socket == nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	if initial, ok := store.Get(id); !ok || initial.Metadata["client"] != "team" {
+		t.Fatal("client missing before the first socket save")
+	}
 	socket.SetWebSocket()
 	socket.Touch()
 	end := m.TrackRequest(socket)

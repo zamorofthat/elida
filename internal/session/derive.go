@@ -17,18 +17,21 @@ var safeIDValue = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
 const ClaudeCodeSessionHeader = "X-Claude-Code-Session-Id"
 
 type clientIdentityKey struct{}
-type clientIdentity struct{ client, id string }
+type clientIdentity struct {
+	client, id string
+	kv         bool
+}
 
 // WithClientIdentity passes the authenticated identity across the upgrade.
 // Keep it off the wire so a header cannot supply or overwrite the client.
-func WithClientIdentity(ctx context.Context, client, id string) context.Context {
-	return context.WithValue(ctx, clientIdentityKey{}, clientIdentity{client, id})
+func WithClientIdentity(ctx context.Context, client, id string, kv bool) context.Context {
+	return context.WithValue(ctx, clientIdentityKey{}, clientIdentity{client: client, id: id, kv: kv})
 }
 
-// ClientIdentity returns empty strings for requests without a named key.
-func ClientIdentity(ctx context.Context) (client, id string) {
+// ClientIdentity returns zero values for requests without a named key.
+func ClientIdentity(ctx context.Context) (client, id string, kv bool) {
 	identity, _ := ctx.Value(clientIdentityKey{}).(clientIdentity)
-	return identity.client, identity.id
+	return identity.client, identity.id, identity.kv
 }
 
 // NamedSessionID scopes HTTP and WebSocket sessions to the same client.

@@ -38,6 +38,15 @@ type Backend struct {
 	Transport      *http.Transport
 }
 
+// SessionScope keeps an implicit session stable when a KV group can
+// serve successive turns on different replicas.
+func (b *Backend) SessionScope(kv bool) string {
+	if kv && b.kvGroup != "" {
+		return "kv-group:" + b.kvGroup
+	}
+	return b.Name
+}
+
 // Router handles routing requests to multiple backends
 type Router struct {
 	backends            map[string]*Backend

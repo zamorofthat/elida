@@ -622,33 +622,36 @@ func (m *VoiceSessionManager) EndAll(reason string) {
 	}
 }
 
-// Stats returns aggregate statistics
+// Stats returns aggregate statistics without copying audio transcripts.
 func (m *VoiceSessionManager) Stats() VoiceSessionStats {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	stats := VoiceSessionStats{}
-
-	// Active sessions
-	for _, vs := range m.sessions {
-		snap := vs.Snapshot()
-		stats.ActiveSessions++
-		stats.TotalAudioBytesIn += snap.AudioBytesIn
-		stats.TotalAudioBytesOut += snap.AudioBytesOut
-		stats.TotalAudioDurationMs += snap.AudioDurationMs
-		stats.TotalTurns += snap.TurnCount
+	var stats VoiceSessionStats
+	for _, vs := range m.allSessions() {
+		vs.mu.RLock()
+		stats.add(vs.State == VoiceSessionTerminated, vs.AudioBytesIn, vs.AudioBytesOut, vs.AudioDurationMs, vs.TurnCount)
+		vs.mu.RUnlock()
 	}
-
-	// Historical sessions
-	for _, vs := range m.history {
-		stats.CompletedSessions++
-		stats.TotalAudioBytesIn += vs.AudioBytesIn
-		stats.TotalAudioBytesOut += vs.AudioBytesOut
-		stats.TotalAudioDurationMs += vs.AudioDurationMs
-		stats.TotalTurns += vs.TurnCount
-	}
-
 	return stats
+}
+
+// VoiceStats aggregates exactly the call snapshots returned by the control API.
+func VoiceStats(sessions []VoiceSessionInfo) VoiceSessionStats {
+	var stats VoiceSessionStats
+	for _, vs := range sessions {
+		stats.add(vs.State == VoiceSessionTerminated.String(), vs.AudioBytesIn, vs.AudioBytesOut, vs.AudioDurationMs, vs.TurnCount)
+	}
+	return stats
+}
+
+func (stats *VoiceSessionStats) add(completed bool, in, out, durationMs int64, turns int) {
+	if completed {
+		stats.CompletedSessions++
+	} else {
+		stats.ActiveSessions++
+	}
+	stats.TotalAudioBytesIn += in
+	stats.TotalAudioBytesOut += out
+	stats.TotalAudioDurationMs += durationMs
+	stats.TotalTurns += turns
 }
 
 // VoiceSessionStats holds aggregate voice session statistics
