@@ -131,7 +131,7 @@ func TestRedisPublishRequiresSubscriber(t *testing.T) {
 		client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
 		client.AddHook(publishReply(n))
 		store := &RedisStore{client: client, killTopic: "test"}
-		err := store.PublishKill("s")
+		err := store.PublishKill(NewSession("s", "backend", ""))
 		_ = client.Close()
 		if (err == nil) != (n > 0) {
 			t.Errorf("PUBLISH reported %d subscribers, got error %v", n, err)
@@ -145,7 +145,7 @@ func TestRedisPublishTransportFailure(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PublishKill("s"); !errors.Is(err, redis.ErrClosed) {
+	if err := store.PublishKill(NewSession("s", "backend", "")); !errors.Is(err, redis.ErrClosed) {
 		t.Fatalf("lost Redis publish error: %v", err)
 	}
 }

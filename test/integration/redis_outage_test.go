@@ -279,9 +279,9 @@ type interruptPublication struct {
 	disconnect func(bool)
 }
 
-func (s *interruptPublication) PublishKill(id string) error {
+func (s *interruptPublication) PublishKill(sess *session.Session) error {
 	s.disconnect(true)
-	return s.RedisStore.PublishKill(id)
+	return s.RedisStore.PublishKill(sess)
 }
 
 func TestRedisOutageBetweenCommitAndPublish(t *testing.T) {

@@ -241,8 +241,17 @@ A resume restores normal expiry and starts a new kill signal for requests
 on each replica. Termination prevents resume. Redis persistence, eviction
 settings and availability still determine whether Redis retains the data.
 
-Redis must allow both `SUBSCRIBE` and `PUBLISH` on `elida:kill`. ELIDA
-waits for subscription confirmation at startup. A connection loss can
+All replicas of a deployment must share the Redis database number and session
+key prefix. Give independent deployments different databases or non-overlapping
+prefixes. [Redis Pub/Sub ignores database selection](https://redis.io/docs/latest/develop/pubsub/#database--scoping),
+so ELIDA includes both values in the channel. Allow `SUBSCRIBE` and `PUBLISH`
+on `elida:kill:v2:<db>:<hex-prefix>`, where the suffix is the lowercase hex
+encoding of the prefix bytes. For DB 0 and `elida:session:` the channel is
+`elida:kill:v2:0:656c6964613a73657373696f6e3a`. Restrict channel access with
+Redis ACLs. Each notification identifies a session by ID, start time and
+resume count, so a delayed kill cannot stop a replacement session.
+
+ELIDA waits for subscription confirmation at startup. A connection loss can
 interrupt notifications even when the session store still accepts writes.
 After resubscribing, each replica rechecks local sessions with batches of
 up to 64 pipelined `GET` commands. If a record is missing or unreadable,
@@ -252,6 +261,12 @@ See [kill acknowledgements](api.md#kill-acknowledgements) before retrying a
 failed control operation.
 
 #### Upgrading Redis sessions
+
+**Drain traffic before upgrading or rolling back across the v2 channel change.**
+Grant the new channel permissions first. Older replicas use `elida:kill` and
+cannot exchange live cancellation signals with v2 replicas. Upgrade all
+replicas together, verify a kill across two replicas, then reopen traffic.
+Remove the old channel permissions once rollback is no longer needed.
 
 Stop writes on all replicas, back up Redis separately and record outstanding
 blocks before upgrading. Use a dedicated, non-overlapping session key prefix.

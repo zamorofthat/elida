@@ -87,7 +87,9 @@ func NewRedisStore(cfg RedisConfig, sessionTTL time.Duration) (*RedisStore, erro
 		keyPrefix: keyPrefix,
 		ttl:       sessionTTL + 5*time.Minute, // Keep slightly longer than session timeout
 		killChans: make(map[string]*redisKillSignal),
-		killTopic: "elida:kill",
+		// Redis Pub/Sub ignores SELECT. Encode the prefix literally so that
+		// even prefixes with ACL glob characters have an exact channel.
+		killTopic: fmt.Sprintf("elida:kill:v2:%d:%x", cfg.DB, keyPrefix),
 	}
 
 	budget := cmp.Or(cfg.MigrationTimeout, 5*time.Minute)
@@ -312,10 +314,22 @@ func (s *RedisStore) Count(filter func(*Session) bool) int {
 	return len(sessions)
 }
 
-// PublishKill broadcasts a kill signal to all instances
-func (s *RedisStore) PublishKill(sessionID string) error {
-	ctx := context.Background()
-	subscribers, err := s.client.Publish(ctx, s.killTopic, sessionID).Result()
+type redisKillNotice struct {
+	ID      string    `json:"id"`
+	Start   time.Time `json:"start_time"`
+	Resumes *uint64   `json:"resume_count"`
+}
+
+// PublishKill uses the committed copy. Looking up the ID again could target
+// a new session or a resume that raced with publication.
+func (s *RedisStore) PublishKill(sess *Session) error {
+	resumes := sess.lifecycleState().ResumeCount
+	notice := redisKillNotice{ID: sess.ID, Start: sess.StartTime, Resumes: &resumes}
+	payload, err := json.Marshal(notice)
+	if err != nil {
+		return err
+	}
+	subscribers, err := s.client.Publish(context.Background(), s.killTopic, payload).Result()
 	if err != nil {
 		return err
 	}
@@ -349,31 +363,19 @@ func (s *RedisStore) listenForKillSignals() {
 			continue
 		}
 		msg, ok := event.(*redis.Message)
-		if !ok {
+		if !ok || msg.Channel != s.killTopic {
 			continue
 		}
-		sessionID := msg.Payload
-		slog.Debug("Received kill signal", "session_id", sessionID)
-
+		var notice redisKillNotice
+		if json.Unmarshal([]byte(msg.Payload), &notice) != nil || notice.ID == "" || notice.Start.IsZero() || notice.Resumes == nil {
+			continue
+		}
 		s.mu.RLock()
-		signal := s.killChans[sessionID]
+		signal := s.killChans[notice.ID]
+		if signal != nil && signal.start.Equal(notice.Start) && signal.resumes == *notice.Resumes {
+			signal.stop()
+		}
 		s.mu.RUnlock()
-		if signal == nil {
-			continue
-		}
-		if signal.resumes > 0 {
-			// Pub/sub carries only an ID. An earlier kill can arrive after
-			// resume. Check current state before stopping the new requests.
-			raw, err := s.client.Get(context.Background(), s.sessionKey(sessionID)).Bytes()
-			var current struct {
-				State       State  `json:"state"`
-				ResumeCount uint64 `json:"resume_count"`
-			}
-			if err == nil && json.Unmarshal(raw, &current) == nil && current.State == Active && current.ResumeCount == signal.resumes {
-				continue
-			}
-		}
-		signal.stop()
 	}
 }
 
@@ -434,8 +436,20 @@ func (s *RedisStore) recheckKillSignals() {
 	}
 }
 
-// GetKillChan returns the kill channel for a session.
+// GetKillChan binds an ID-only listener to the stored lifetime. A session
+// that does not exist yet binds the listener on its first local load.
 func (s *RedisStore) GetKillChan(id string) <-chan struct{} {
+	if s.client != nil {
+		live, err := s.GetContext(context.Background(), id)
+		if err != nil {
+			closed := make(chan struct{})
+			close(closed)
+			return closed
+		}
+		if live != nil {
+			return live.KillChan()
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.killChans[id] == nil {

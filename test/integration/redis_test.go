@@ -268,8 +268,8 @@ func TestRedisStore_KillChannel(t *testing.T) {
 	sess := session.NewSession("kill-chan-test", "http://backend", "127.0.0.1")
 	store.Put(sess)
 
-	// Get kill channel
-	killChan := store.GetKillChan("kill-chan-test")
+	// Register without loading the session first.
+	killChan := store.GetKillChan(sess.ID)
 
 	// Verify it's not closed
 	select {
@@ -280,7 +280,7 @@ func TestRedisStore_KillChannel(t *testing.T) {
 	}
 
 	// Publish kill via the store's method
-	if err := store.PublishKill("kill-chan-test"); err != nil {
+	if err := store.PublishKill(sess); err != nil {
 		t.Fatal(err)
 	}
 	select {
