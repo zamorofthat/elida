@@ -88,12 +88,17 @@ func TestRedisStaleReadCannotReopenKillSignal(t *testing.T) {
 }
 
 func TestRedisFirstLoadKeepsExistingKillListener(t *testing.T) {
-	store := &RedisStore{killChans: make(map[string]*redisKillSignal)}
+	// Registering a local listener must work even when Redis is unavailable.
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store := &RedisStore{client: client, killChans: make(map[string]*redisKillSignal)}
 	ch := store.GetKillChan("existing")
 	active := store.sessionFromData(&sessionData{ID: "existing", State: Active, StartTime: time.Now()})
 	select {
 	case <-ch:
-		t.Fatal("loading the session signaled a kill")
+		t.Fatal("registering or loading the session signaled a kill")
 	default:
 	}
 	active.Kill()

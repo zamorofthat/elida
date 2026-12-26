@@ -288,7 +288,13 @@ func TestRedisOutageBetweenCommitAndPublish(t *testing.T) {
 	skipIfNoRedis(t)
 	peer := newTestRedisStore(t)
 	remote := session.NewManager(peer, time.Minute)
+	serving := newTestRedisStore(t)
 	remote.GetOrCreate("committed", "backend", "")
+	// This replica serves an in-flight request without reloading the session.
+	inflight, ok := serving.Get("committed")
+	if !ok {
+		t.Fatal("serving replica did not load the session")
+	}
 	addr, disconnect := partitionableRedis(t, false)
 	store, err := session.NewRedisStore(session.RedisConfig{Addr: addr, KeyPrefix: "elida:integration-test:"}, time.Minute)
 	if err != nil {
@@ -313,6 +319,18 @@ func TestRedisOutageBetweenCommitAndPublish(t *testing.T) {
 	if s, readErr := remote.Acquire("committed", "backend", ""); s != nil || readErr != nil {
 		t.Fatalf("remote admission after failed notification: session=%v err=%v", s, readErr)
 	}
+	if !remote.Resume("committed") {
+		t.Fatal("could not resume after failed publication")
+	}
+	select {
+	case <-inflight.KillChan():
+		t.Fatal("serving replica did not miss the first notification")
+	default:
+	}
+	if !remote.Kill("committed") {
+		t.Fatal("second kill failed")
+	}
+	awaitRemoteStop(t, inflight)
 }
 
 func TestRedisListRetainsUnreadableSession(t *testing.T) {

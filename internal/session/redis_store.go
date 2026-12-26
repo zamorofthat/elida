@@ -372,7 +372,9 @@ func (s *RedisStore) listenForKillSignals() {
 		}
 		s.mu.RLock()
 		signal := s.killChans[notice.ID]
-		if signal != nil && signal.start.Equal(notice.Start) && signal.resumes == *notice.Resumes {
+		// A replica may have missed an earlier kill. Stop older requests
+		// from this lifetime too, but never a subsequent resume.
+		if signal != nil && signal.start.Equal(notice.Start) && signal.resumes <= *notice.Resumes {
 			signal.stop()
 		}
 		s.mu.RUnlock()
@@ -436,20 +438,9 @@ func (s *RedisStore) recheckKillSignals() {
 	}
 }
 
-// GetKillChan binds an ID-only listener to the stored lifetime. A session
-// that does not exist yet binds the listener on its first local load.
+// GetKillChan registers a local listener. The first session load binds
+// it to a lifetime before it can receive remote notifications.
 func (s *RedisStore) GetKillChan(id string) <-chan struct{} {
-	if s.client != nil {
-		live, err := s.GetContext(context.Background(), id)
-		if err != nil {
-			closed := make(chan struct{})
-			close(closed)
-			return closed
-		}
-		if live != nil {
-			return live.KillChan()
-		}
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.killChans[id] == nil {

@@ -249,7 +249,9 @@ on `elida:kill:v2:<db>:<hex-prefix>`, where the suffix is the lowercase hex
 encoding of the prefix bytes. For DB 0 and `elida:session:` the channel is
 `elida:kill:v2:0:656c6964613a73657373696f6e3a`. Restrict channel access with
 Redis ACLs. Each notification identifies a session by ID, start time and
-resume count, so a delayed kill cannot stop a replacement session.
+resume count. A kill stops requests from that resume and earlier ones in
+the same lifetime, so a replica can catch up after a missed notification.
+A delayed kill cannot stop a later resume or a replacement session.
 
 ELIDA waits for subscription confirmation at startup. A connection loss can
 interrupt notifications even when the session store still accepts writes.

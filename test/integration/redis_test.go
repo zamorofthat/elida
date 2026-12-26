@@ -268,8 +268,12 @@ func TestRedisStore_KillChannel(t *testing.T) {
 	sess := session.NewSession("kill-chan-test", "http://backend", "127.0.0.1")
 	store.Put(sess)
 
-	// Register without loading the session first.
-	killChan := store.GetKillChan(sess.ID)
+	// Load the stored lifetime before listening for remote notifications.
+	live, ok := store.Get(sess.ID)
+	if !ok {
+		t.Fatal("missing stored session")
+	}
+	killChan := live.KillChan()
 
 	// Verify it's not closed
 	select {

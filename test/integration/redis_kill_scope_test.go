@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -89,6 +90,27 @@ func TestRedisKillScopedToDeployment(t *testing.T) {
 			assertStillLive(t, other, otherIssuer, unrelated)
 		})
 	}
+}
+
+func TestRedisKillRequiresResumeCount(t *testing.T) {
+	skipIfNoRedis(t)
+	prefix := "elida:test:" + uuid.NewString() + ":"
+	issuer := killScopeStore(t, 0, prefix)
+	replica := killScopeStore(t, 0, prefix)
+	live := session.NewManager(replica, time.Minute).GetOrCreate("same", "backend", "")
+	if live == nil {
+		t.Fatal("missing session")
+	}
+
+	// Missing resume_count must not be interpreted as the first generation.
+	client := redis.NewClient(&redis.Options{Addr: getRedisAddr()})
+	defer client.Close()
+	topic := fmt.Sprintf("elida:kill:v2:0:%x", prefix)
+	payload := fmt.Sprintf(`{"id":"same","start_time":%q}`, live.StartTime.Format(time.RFC3339Nano))
+	if n, err := client.Publish(t.Context(), topic, payload).Result(); err != nil || n != 2 {
+		t.Fatalf("incomplete notice reached %d subscribers: %v", n, err)
+	}
+	assertStillLive(t, replica, issuer, live)
 }
 
 type delayedKillPublisher struct {
