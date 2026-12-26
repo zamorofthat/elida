@@ -388,6 +388,40 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 // Acquire returns a nil session without error for a blocked ID.
 // Storage and admission failures return an error instead.
 func (m *Manager) Acquire(id, backend, clientAddr string) (*Session, error) {
+	return m.acquire(id, backend, clientAddr, "")
+}
+
+// AcquireWithClient records the authenticated client before the first request
+// starts. A kill can export the session before a long-lived request saves.
+func (m *Manager) AcquireWithClient(id, backend, clientAddr, client string) (*Session, error) {
+	sess, err := m.acquire(id, backend, clientAddr, client)
+	if sess == nil || err != nil || client == "" {
+		return sess, err
+	}
+	sess.mu.RLock()
+	owner := sess.Metadata["client"]
+	sess.mu.RUnlock()
+	if owner == client {
+		return sess, nil
+	}
+	if owner != "" {
+		return nil, ErrSessionChanged
+	}
+	// An active record from an older replica may predate attribution.
+	// Update just that field and retain the request's original kill channel.
+	if _, ok := m.store.(dataPutter); ok {
+		_, err = m.changeSession(sess, func(current *Session) {
+			current.SetMetadata("client", client)
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	sess.SetMetadata("client", client)
+	return sess, nil
+}
+
+func (m *Manager) acquire(id, backend, clientAddr, client string) (*Session, error) {
 	if id == "" {
 		id = m.generateID()
 	}
@@ -425,7 +459,7 @@ func (m *Manager) Acquire(id, backend, clientAddr string) (*Session, error) {
 	if m.admitSession != nil && !m.admitSession() {
 		return nil, ErrHistoryUnavailable
 	}
-	sess, err := m.createSession(id, backend, clientAddr)
+	sess, err := m.createSession(id, backend, clientAddr, client)
 	if sess == nil || err != nil {
 		return nil, err
 	}
@@ -511,7 +545,7 @@ func (m *Manager) AcquireByClient(clientAddr, backendName, backendURL string) (*
 	if m.admitSession != nil && !m.admitSession() {
 		return nil, ErrHistoryUnavailable
 	}
-	sess, err := m.createSession(sessionID, backendURL, clientAddr)
+	sess, err := m.createSession(sessionID, backendURL, clientAddr, "")
 	if sess == nil || err != nil {
 		return nil, err
 	}

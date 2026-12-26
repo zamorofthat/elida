@@ -167,16 +167,39 @@ func TestLateCreateHonorsWinningSessionAndKill(t *testing.T) {
 			m := NewManager(store, time.Minute)
 			first := m.GetOrCreate("same", "winner", "")
 			// The later request saw a missing key before the first committed.
-			joined, err := m.createSession("same", "loser", "")
+			joined, err := m.createSession("same", "loser", "", "")
 			if err != nil || joined == nil || !joined.StartTime.Equal(first.StartTime) || joined.Backend != "winner" {
 				t.Fatalf("winning lifetime replaced: session=%v err=%v", joined, err)
 			}
 			if !m.Kill("same") {
 				t.Fatal("kill failed")
 			}
-			if late, lateErr := m.createSession("same", "loser", ""); late != nil || lateErr != nil {
+			if late, lateErr := m.createSession("same", "loser", "", ""); late != nil || lateErr != nil {
 				t.Fatalf("late create after block: session=%v err=%v", late, lateErr)
 			}
 		})
+	}
+}
+
+func TestAcquireWithClientRequiresDurableAttribution(t *testing.T) {
+	store := &rejectedControlStore{CopyStore: NewCopyStore()}
+	m := NewManager(store, time.Minute)
+	const id = "team:legacy"
+	older := m.GetOrCreate(id, "backend", "")
+	store.reject = true
+	if sess, err := m.AcquireWithClient(id, "backend", "", "team"); !errors.Is(err, ErrSessionStore) || sess != nil {
+		t.Fatalf("admitted after failed attribution: session=%v, err=%v", sess, err)
+	}
+	store.reject = false
+	sess, err := m.AcquireWithClient(id, "backend", "", "team")
+	if err != nil || sess == nil || sess.Metadata["client"] != "team" {
+		t.Fatalf("missing client after retry: %v", err)
+	}
+	m.Persist(older)
+	if got, ok := store.Get(id); !ok || got.Metadata["client"] != "team" {
+		t.Fatal("stale save removed the client")
+	}
+	if other, err := m.AcquireWithClient(id, "backend", "", "other"); !errors.Is(err, ErrSessionChanged) || other != nil {
+		t.Fatalf("changed existing client: session=%v, err=%v", other, err)
 	}
 }

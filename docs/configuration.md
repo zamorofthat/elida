@@ -199,9 +199,11 @@ count, per-tool call counts and the tool-call projection (tool name, type,
 request ID and timestamp of the last 100 calls), failed backends, the
 WebSocket flag and frame-counter fields, and both shadow lists
 (`semantic_shadow`, `correlation_shadow`, at most 50 entries each, newest
-first). The frame-counter fields (`frame_count`, `text_frames`,
-`binary_frames`) are carried but are currently always zero: nothing in the
-proxy increments them. A value is typically a few KB. The worst case is
+first). The frame counters (`frame_count`, `text_frames`, `binary_frames`)
+count messages read by the proxy in both directions, including those
+subsequently blocked by policy.
+
+A value is typically a few KB. The worst case is
 roughly 70 KB: about 30 KB for 50 semantic shadow entries, 24 KB for 50
 correlation shadow entries and 15.5 KB for 100 tool-call records (measured
 with full-length decision IDs and 64-character model checksums).
@@ -222,10 +224,12 @@ deliveries that recorded nothing, so at most one write per recorded shadow
 decision), and every 5 minutes for requests still in flight.
 
 Redis uses `WATCH` and a transaction to update each session. Concurrent
-request saves merge changes to request counts, bytes, tokens and cache
-accounting. They preserve the stored lifecycle, including a concurrent
-kill or termination. Other fields, including the two shadow lists, can
-still lose concurrent changes. Run all replicas on the same version.
+request saves merge changes to request counts, bytes, tokens, WebSocket
+frame counts and cache accounting. They preserve the stored lifecycle,
+including a concurrent kill or termination. A WebSocket save preserves
+the routing pin and tool history recorded by HTTP requests sharing the
+same session. Concurrent HTTP saves can still overwrite other fields,
+including the two shadow lists. Run all replicas on the same version.
 
 Active session keys expire `session.timeout` plus five minutes after the
 last write. A kill stores its effective mode and duration, including any
@@ -674,9 +678,10 @@ a bearer token, is that client:
 - Its session IDs are namespaced by the client's name: `team-a:<id>`, whatever
   `<id>` the caller chose or ELIDA derived. Two clients can never share a
   session, and killing one client's session does not touch another's.
-- With no session ID of its own, a keyed client gets one session per backend in
-  its namespace (`team-a:default-<backend>`) instead of the per-address
-  fallback shared by everything behind one address.
+- With no supplied or derived session ID, a keyed client normally gets one
+  session per backend (`team-a:default-<backend>`). With KV routing enabled,
+  `POST /v1/chat/completions` uses `team-a:default-kv-group:<group>` across
+  the replicas of a configured KV group.
 - The name is recorded on the session as the `client` metadata entry, which the
   control API returns with the session.
 
@@ -696,8 +701,21 @@ every request and so start its own history again each time; risk is still kept
 per session. Per-client keys stop callers colliding and make each one
 attributable. They do not stop a caller resetting itself. Callers that
 authenticate with the shared key or sit on a trusted network keep the original
-weakness. WebSocket connections do not carry a client name: their sessions are
-not namespaced.
+weakness.
+
+**Named WebSocket clients.** The configured session header takes precedence
+over a safe `X-Claude-Code-Session-Id`. Handshakes have no body to derive an
+ID from. Without either header, upgrades on `/v1/chat/completions` and its
+`/ws` alias use the chat POST default. All other upgrades, including
+`/v1/responses` and `/v1/realtime`, keep the selected backend's HTTP default
+even in a KV group. For example, a block on `team-a:default-a` stops a
+Responses upgrade on backend `a` and leaves backend `b` available.
+Disabling session generation makes an ID mandatory (HTTP 403 when missing).
+ELIDA stores the client name with the initial session record.
+
+Before upgrading, drain existing WebSocket sessions and review blocks on
+their old, unscoped IDs. They cannot be assigned automatically to a named
+client. Shared-key and trusted upgrades retain their existing identity rules.
 
 ### Trusted Networks (`proxy.auth.trusted_networks`)
 
@@ -1118,7 +1136,7 @@ For HTTP requests ELIDA looks for a session ID in this order.
 1. The configured `session.header`, which defaults to `X-Session-ID`.
 2. `X-Claude-Code-Session-Id` when the value contains 1–64 ASCII letters, digits, dots, underscores, colons or hyphens.
 3. The enabled `session.derive_from` body sources, in the order below.
-4. With `session.generate_if_missing` enabled, a per-client and backend default for a named proxy key or the client-IP and backend fallback otherwise.
+4. With `session.generate_if_missing` enabled, a default based on the named client or client IP and the backend. For `POST /v1/chat/completions` with KV routing enabled, the backend's KV group takes its place when configured.
 
 A named proxy key scopes the resolved ID to its client. Use the returned session ID for control operations. With no named key, clients that supply the same ID can share a session. The example uses the default header without a named key.
 

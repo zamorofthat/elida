@@ -34,6 +34,13 @@ func saveCopy(store dataPutter, s *Session, request bool) {
 		if request {
 			out.State, out.EndTime, out.Terminated = cur.State, cur.EndTime, cur.Terminated
 			out.ResumeCount = cur.ResumeCount
+			// A request loaded before client attribution must not erase it.
+			if client := cur.Metadata["client"]; client != "" {
+				if out.Metadata == nil {
+					out.Metadata = make(map[string]string)
+				}
+				out.Metadata["client"] = client
+			}
 			out.KillBlockMode, out.KillBlockDuration = cur.KillBlockMode, cur.KillBlockDuration
 		}
 		// A stale request cannot undo a lifetime restriction.
@@ -46,14 +53,24 @@ func saveCopy(store dataPutter, s *Session, request bool) {
 			}
 		}
 		if prev := s.saved; prev != nil {
-			out.TokensIn += cur.TokensIn - prev.TokensIn
-			out.TokensOut += cur.TokensOut - prev.TokensOut
-			out.TokensCached += cur.TokensCached - prev.TokensCached
-			out.BytesIn += cur.BytesIn - prev.BytesIn
-			out.BytesOut += cur.BytesOut - prev.BytesOut
-			out.RequestCount += cur.RequestCount - prev.RequestCount
-			if cur.LastActivity.After(out.LastActivity) {
-				out.LastActivity = cur.LastActivity
+			if request && s.webSocketRequest {
+				// Long-lived sockets own their activity and counters. Preserve
+				// HTTP routing, tool history and policy decisions from Redis.
+				out = *cur
+			}
+			out.IsWebSocket = local.IsWebSocket || cur.IsWebSocket
+			out.FrameCount = cur.FrameCount + (local.FrameCount - prev.FrameCount)
+			out.BinaryFrames = cur.BinaryFrames + (local.BinaryFrames - prev.BinaryFrames)
+			out.TextFrames = cur.TextFrames + (local.TextFrames - prev.TextFrames)
+			out.TokensIn = cur.TokensIn + (local.TokensIn - prev.TokensIn)
+			out.TokensOut = cur.TokensOut + (local.TokensOut - prev.TokensOut)
+			out.TokensCached = cur.TokensCached + (local.TokensCached - prev.TokensCached)
+			out.BytesIn = cur.BytesIn + (local.BytesIn - prev.BytesIn)
+			out.BytesOut = cur.BytesOut + (local.BytesOut - prev.BytesOut)
+			out.RequestCount = cur.RequestCount + (local.RequestCount - prev.RequestCount)
+			out.LastActivity = cur.LastActivity
+			if local.LastActivity.After(cur.LastActivity) {
+				out.LastActivity = local.LastActivity
 			}
 			out.CacheByBackend = mergeCache(cur.CacheByBackend, prev.CacheByBackend, local.CacheByBackend)
 		}
@@ -68,6 +85,7 @@ func saveCopy(store dataPutter, s *Session, request bool) {
 
 func accountingBaseline(d *sessionData) *sessionData {
 	return &sessionData{ResumeCount: d.ResumeCount, TokensIn: d.TokensIn, TokensOut: d.TokensOut, TokensCached: d.TokensCached,
+		FrameCount: d.FrameCount, BinaryFrames: d.BinaryFrames, TextFrames: d.TextFrames,
 		BytesIn: d.BytesIn, BytesOut: d.BytesOut, RequestCount: d.RequestCount, CacheByBackend: d.CacheByBackend}
 }
 
@@ -145,8 +163,11 @@ func (m *Manager) RequireSessionCache(s *Session, escalate bool) (bool, error) {
 
 // Two requests can both observe a missing ID. Only the first may create
 // the instance. The other must use the same start time and accounting.
-func (m *Manager) createSession(id, backend, addr string) (*Session, error) {
+func (m *Manager) createSession(id, backend, addr, client string) (*Session, error) {
 	candidate := NewSession(id, backend, addr)
+	if client != "" {
+		candidate.SetMetadata("client", client)
+	}
 	if store, ok := m.store.(dataPutter); ok {
 		data := sessionToData(candidate)
 		created := false

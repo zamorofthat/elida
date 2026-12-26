@@ -120,7 +120,7 @@ func TestCacheStoreUnavailable(t *testing.T) {
 	if _, err := m.RequireSessionCache(s, false); err == nil {
 		t.Fatal("corrupt state must not allow shared cache")
 	}
-	if got, err := m.createSession("s", "a", ""); got != nil || err == nil {
+	if got, err := m.createSession("s", "a", "", ""); got != nil || err == nil {
 		t.Fatal("replaced unreadable session")
 	}
 	m.Persist(s)

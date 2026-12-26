@@ -1908,27 +1908,28 @@ func (h *Handler) handleVoiceSessions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Collect all voice sessions across all WebSocket connections
-	managers := h.wsHandler.ListVoiceManagers()
+	parents := h.wsHandler.VoiceParentIDs()
 	allSessions := make([]websocket.VoiceSessionInfo, 0)
 	stats := make(map[string]int)
 
-	for sessionID, mgr := range managers {
+	for _, sessionID := range parents {
 		sessions := h.wsHandler.ListVoiceSessions(sessionID)
 		allSessions = append(allSessions, sessions...)
 
-		// Count by state
 		for _, vs := range sessions {
 			stats[vs.State]++
 		}
-		mgrStats := mgr.Stats()
-		stats["active"] = mgrStats.ActiveSessions
-		stats["completed"] = mgrStats.CompletedSessions
+	}
+	// Preserve the API's live/completed totals across all connections.
+	if len(parents) > 0 {
+		stats["completed"] = stats[websocket.VoiceSessionTerminated.String()]
+		stats["active"] = len(allSessions) - stats["completed"]
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"voice_sessions":     allSessions,
 		"total":              len(allSessions),
-		"websocket_sessions": len(managers),
+		"websocket_sessions": len(parents),
 		"stats":              stats,
 	})
 }
@@ -1998,12 +1999,7 @@ func (h *Handler) listVoiceSessions(w http.ResponseWriter, sessionID string) {
 		return
 	}
 
-	mgr := h.wsHandler.GetVoiceManager(sessionID)
-	var stats interface{}
-	if mgr != nil {
-		stats = mgr.Stats()
-	}
-
+	stats := websocket.VoiceStats(sessions)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"session_id":     sessionID,
 		"voice_sessions": sessions,
@@ -2020,20 +2016,21 @@ func (h *Handler) getVoiceSession(w http.ResponseWriter, sessionID, voiceID stri
 		return
 	}
 
+	snap := vs.Snapshot()
 	info := websocket.VoiceSessionInfo{
-		ID:              vs.ID,
-		ParentSessionID: vs.ParentSessionID,
-		State:           vs.GetState().String(),
-		AudioFramesIn:   vs.AudioFramesIn,
-		AudioFramesOut:  vs.AudioFramesOut,
-		AudioBytesIn:    vs.AudioBytesIn,
-		AudioBytesOut:   vs.AudioBytesOut,
-		AudioDurationMs: vs.AudioDurationMs,
-		TurnCount:       vs.TurnCount,
-		Model:           vs.Model,
-		Voice:           vs.Voice,
-		Language:        vs.Language,
-		Metadata:        vs.Metadata,
+		ID:              snap.ID,
+		ParentSessionID: snap.ParentSessionID,
+		State:           snap.State.String(),
+		AudioFramesIn:   snap.AudioFramesIn,
+		AudioFramesOut:  snap.AudioFramesOut,
+		AudioBytesIn:    snap.AudioBytesIn,
+		AudioBytesOut:   snap.AudioBytesOut,
+		AudioDurationMs: snap.AudioDurationMs,
+		TurnCount:       snap.TurnCount,
+		Model:           snap.Model,
+		Voice:           snap.Voice,
+		Language:        snap.Language,
+		Metadata:        snap.Metadata,
 	}
 
 	writeJSON(w, http.StatusOK, info)

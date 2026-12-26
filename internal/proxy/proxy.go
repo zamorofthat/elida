@@ -276,6 +276,15 @@ func isWebSocketRequest(r *http.Request) bool {
 	return hasUpgrade && isWebSocket
 }
 
+// Chat upgrades and their /ws alias share the implicit session of a chat
+// POST. Other endpoints keep the selected backend's HTTP session ID.
+func usesChatSessionScope(r *http.Request, upgrade bool) bool {
+	if upgrade && r.URL.Path == "/ws" {
+		return true
+	}
+	return r.URL.Path == "/v1/chat/completions" && (upgrade || r.Method == http.MethodPost)
+}
+
 // TTSRequestInfo contains parsed TTS request details
 type TTSRequestInfo struct {
 	Provider string
@@ -394,8 +403,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Check for WebSocket upgrade BEFORE reading body
 	// Body cannot be read during WebSocket handshake. After the auth check
 	// above: an upgrade is a request like any other, and proxy.auth guards it.
-	if p.wsHandler != nil && isWebSocketRequest(r) {
-		// The WebSocket handler uses the raw header even with a named key.
+	upgrade := p.wsHandler != nil && isWebSocketRequest(r)
+	useKVGroup := p.kv != nil && usesChatSessionScope(r, upgrade)
+	if upgrade {
+		if authClient != "" {
+			id := p.resolveSessionID(r, nil)
+			if id == "" && !p.config.Session.GenerateIfMissing {
+				http.Error(w, "Session identity required", http.StatusForbidden)
+				return
+			}
+			r = r.WithContext(session.WithClientIdentity(r.Context(), authClient, id, useKVGroup))
+		}
 		if p.reservedOutcomeID(r.Header.Get(p.config.Session.Header)) {
 			http.Error(w, "Reserved session ID", http.StatusForbidden)
 			return
@@ -481,12 +499,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Named client required", http.StatusForbidden)
 		return
 	}
-	identityBackend := backend.Name
-	if group := p.config.Backends[backend.Name].KVGroup; p.kv != nil && group != "" && r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
-		// Replica selection can change between turns. Implicit identities must
-		// be stable even before the policy and load checks select a replica.
-		identityBackend = "kv-group:" + group
-	}
+	identityBackend := backend.SessionScope(useKVGroup)
 	if p.config.Isolation.Enabled && sessionID == "" && (p.config.Isolation.Mode == "session" || p.config.Isolation.SessionRisk > 0) {
 		http.Error(w, "Session identity required", http.StatusForbidden)
 		return
@@ -503,22 +516,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// A keyed client's sessions live in its own namespace, whatever ID the
-	// caller chose, so two clients can never share a session. With no ID of its
-	// own the client still gets one session per backend, not the shared
-	// per-address fallback.
-	if authClient != "" {
-		if sessionID == "" && p.config.Session.GenerateIfMissing {
-			sessionID = "default-" + identityBackend
-		}
-		if sessionID != "" {
-			sessionID = authClient + ":" + sessionID
-		}
+	// caller chose. Its default is scoped to the selected backend or chat
+	// replica group, independent of the client's address.
+	if authClient != "" && (sessionID != "" || p.config.Session.GenerateIfMissing) {
+		sessionID = session.NamedSessionID(authClient, sessionID, identityBackend)
 	}
 
 	var sess *session.Session
 	var admissionErr error
 	if sessionID != "" {
-		sess, admissionErr = p.manager.Acquire(sessionID, backend.URL.String(), r.RemoteAddr)
+		sess, admissionErr = p.manager.AcquireWithClient(sessionID, backend.URL.String(), r.RemoteAddr, authClient)
 	} else if p.config.Session.GenerateIfMissing {
 		// No derivable identity - use client IP + backend based session tracking
 		sess, admissionErr = p.manager.AcquireByClient(session.RealClientAddr(r), identityBackend, backend.URL.String())
@@ -576,9 +583,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		activityBackend = answeredFor
 	}
 	sess.TouchAndRecord(int64(len(requestBody)), activityBackend)
-	if authClient != "" {
-		sess.SetMetadata("client", authClient)
-	}
 	sess.ObserveUserAgent(r.Header.Get("User-Agent"))
 
 	// Check if session was killed

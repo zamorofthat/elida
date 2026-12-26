@@ -39,6 +39,9 @@ func (s State) String() string {
 type Session struct {
 	persistMu sync.Mutex
 	saved     *sessionData
+	// Only the copy serving a live upgrade sets this flag (under persistMu).
+	// Subsequent HTTP requests inherit the durable IsWebSocket flag.
+	webSocketRequest bool
 
 	LastTermsFinding *TermsFinding `json:"last_terms_finding,omitempty"`
 	Agreement        *Agreement    `json:"agreement,omitempty"`
@@ -649,6 +652,9 @@ func (s *Session) AddFrame(frameType FrameType, size int64, direction FrameDirec
 
 // SetWebSocket marks this session as a WebSocket session
 func (s *Session) SetWebSocket() {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.webSocketRequest = true
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.IsWebSocket = true

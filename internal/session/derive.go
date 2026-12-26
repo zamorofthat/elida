@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,32 @@ var safeIDValue = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
 // ClaudeCodeSessionHeader is the header Claude Code sends to identify a
 // conversation; its subagents share it.
 const ClaudeCodeSessionHeader = "X-Claude-Code-Session-Id"
+
+type clientIdentityKey struct{}
+type clientIdentity struct {
+	client, id string
+	kv         bool
+}
+
+// WithClientIdentity passes the authenticated identity across the upgrade.
+// Keep it off the wire so a header cannot supply or overwrite the client.
+func WithClientIdentity(ctx context.Context, client, id string, kv bool) context.Context {
+	return context.WithValue(ctx, clientIdentityKey{}, clientIdentity{client: client, id: id, kv: kv})
+}
+
+// ClientIdentity returns zero values for requests without a named key.
+func ClientIdentity(ctx context.Context) (client, id string, kv bool) {
+	identity, _ := ctx.Value(clientIdentityKey{}).(clientIdentity)
+	return identity.client, identity.id, identity.kv
+}
+
+// NamedSessionID scopes HTTP and WebSocket sessions to the same client.
+func NamedSessionID(client, id, backend string) string {
+	if id == "" {
+		id = "default-" + backend
+	}
+	return client + ":" + id
+}
 
 // SafeID reports whether v can be used verbatim as a session ID.
 func SafeID(v string) bool {

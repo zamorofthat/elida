@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -397,5 +398,40 @@ func TestManagerRun_PersistsInflightOnTheTicker(t *testing.T) {
 			t.Fatal("the periodic persist never wrote the in-flight session")
 		case <-time.After(5 * time.Millisecond):
 		}
+	}
+}
+
+func TestPersistConcurrentWebSocketsCountEachFrameOnce(t *testing.T) {
+	store := NewCopyStore()
+	m := NewManager(store, time.Minute)
+	const id = "team:shared"
+	a, err := m.AcquireWithClient(id, "backend", "", "team")
+	if err != nil || a == nil {
+		t.Fatalf("first upgrade: %v", err)
+	}
+	b, err := m.AcquireWithClient(id, "backend", "", "team")
+	if err != nil || b == nil {
+		t.Fatalf("second upgrade: %v", err)
+	}
+	for _, socket := range []*Session{a, b} {
+		socket.SetWebSocket()
+		socket.Touch()
+	}
+	a.AddFrame(FrameText, 3, FrameInbound)
+	b.AddFrame(FrameBinary, 7, FrameOutbound)
+	var wg sync.WaitGroup
+	for _, socket := range []*Session{a, b} {
+		wg.Go(func() {
+			m.Persist(socket)
+			m.Persist(socket)
+		})
+	}
+	wg.Wait()
+	live, ok := store.Get(id)
+	if !ok || live.Metadata["client"] != "team" {
+		t.Fatal("missing named client")
+	}
+	if live.RequestCount != 2 || live.FrameCount != 2 || live.BinaryFrames != 1 || live.TextFrames != 1 || live.BytesIn != 3 || live.BytesOut != 7 {
+		t.Fatalf("requests=%d frames=%d text=%d binary=%d bytes=%d/%d", live.RequestCount, live.FrameCount, live.TextFrames, live.BinaryFrames, live.BytesIn, live.BytesOut)
 	}
 }

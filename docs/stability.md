@@ -48,9 +48,13 @@ HTTP uses the configured session header first, then a valid
 `X-Claude-Code-Session-Id`, then the configured body paths in order and the
 optional OpenAI `user` field. With generation enabled, an unidentified
 request falls back to the client address and backend. A named proxy key
-instead scopes the ID to that client and supplies a per-backend default
-when needed. A client-provided ID alone never proves who sent a request.
-WebSocket handshakes use the configured header and client/backend fallback.
+instead scopes the ID to that client. A client-provided ID alone never
+proves who sent a request. Named WebSocket handshakes follow HTTP header
+precedence and use the same per-client defaults as the corresponding HTTP
+endpoint. With KV routing enabled, chat POSTs and chat upgrades (including
+`/ws`) share a configured replica group's default. Other endpoints keep
+their per-backend defaults.
+Other handshakes keep the configured header and client/backend fallback.
 See [session ID behavior](configuration.md#session-id-behavior).
 
 A kill blocks that session and allows an eligible resume. Termination

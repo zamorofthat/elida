@@ -547,3 +547,55 @@ func TestRedisStore_OutcomeLifecycle(t *testing.T) {
 		t.Fatal("failed lookup indistinguishable from missing session")
 	}
 }
+
+func TestRedisWebSocketSavesPreserveHTTPState(t *testing.T) {
+	skipIfNoRedis(t)
+	store := newTestRedisStore(t)
+	m := session.NewManager(store, time.Minute)
+	const id = "team:conversation"
+	socket, err := m.AcquireWithClient(id, "primary", "", "team")
+	if err != nil || socket == nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	if initial, ok := store.Get(id); !ok || initial.Metadata["client"] != "team" {
+		t.Fatal("client missing before the first socket save")
+	}
+	socket.SetWebSocket()
+	socket.Touch()
+	end := m.TrackRequest(socket)
+
+	httpReq := m.GetOrCreate(id, "primary", "")
+	httpReq.SetPinnedBackend("fallback")
+	httpReq.RecordToolCall("read", "function", "req-1", "")
+	httpReq.SetMetadata("http", "kept")
+	httpReq.AddTokens(7, 9)
+	m.Persist(httpReq)
+	socket.AddFrame(session.FrameBinary, 12, session.FrameInbound)
+	m.Persist(socket)
+	check := func(wantPin string, frames int64, calls int) {
+		t.Helper()
+		current, ok := store.Get(id)
+		if !ok {
+			t.Fatal("session disappeared")
+		}
+		s := current.Snapshot()
+		if current.GetPinnedBackend() != wantPin || len(s.ToolCallHistory) != calls || s.ToolCalls != calls || s.Metadata["http"] != "kept" {
+			t.Errorf("HTTP state lost: pin=%q history=%d calls=%d metadata=%v", current.GetPinnedBackend(), len(s.ToolCallHistory), s.ToolCalls, s.Metadata)
+		}
+		if !s.IsWebSocket || s.FrameCount != frames || s.BinaryFrames != 1 || s.TextFrames != frames-1 || s.BytesIn != 12 || s.BytesOut != (frames-1)*5 || s.RequestCount != 1 || s.TokensIn != 7 || s.TokensOut != 9 || s.Metadata["client"] != "team" {
+			t.Errorf("incorrect merged counters: frames=%d bytes=%d/%d requests=%d tokens=%d/%d", s.FrameCount, s.BytesIn, s.BytesOut, s.RequestCount, s.TokensIn, s.TokensOut)
+		}
+	}
+	check("fallback", 1, 1)
+	// An HTTP copy loaded after a socket save inherits the durable flag,
+	// but must still be able to update HTTP state.
+	next := m.GetOrCreate(id, "fallback", "")
+	next.SetPinnedBackend("")
+	next.RecordToolCall("write", "function", "req-2", "")
+	socket.AddFrame(session.FrameText, 5, session.FrameOutbound)
+	m.Persist(socket)
+	m.Persist(next)
+	check("", 2, 2)
+	end()
+	check("", 2, 2)
+}
