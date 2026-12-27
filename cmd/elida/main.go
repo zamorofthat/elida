@@ -455,11 +455,22 @@ func (a *app) initPanel() {
 }
 
 func (a *app) initSessionEndCallback() {
-	if !a.cfg.Storage.Enabled && !a.cfg.Telemetry.Enabled && !a.cfg.OCSF.Enabled && a.fingerprinter == nil && !a.cfg.Decision.Enabled {
+	export := a.cfg.Storage.Enabled || a.cfg.Telemetry.Enabled || a.cfg.OCSF.Enabled || a.fingerprinter != nil || a.cfg.Decision.Enabled
+	// Startup wires this callback before it constructs the policy engine.
+	if !export && !a.cfg.Policy.Enabled {
 		return
 	}
 
 	a.manager.SetSessionEndCallback(func(sess *session.Session) {
+		// A kill report carries the generation from before a concurrent resume.
+		resumes := sess.ResumeCount()
+		if !export {
+			if a.policyEngine != nil {
+				a.policyEngine.ReleaseSession(sess.ID, sess.StartTime, resumes)
+			}
+			return
+		}
+
 		// Release the session from the semantic runner first, so a late
 		// async result is dropped rather than recorded onto a session whose
 		// record is being built below.
@@ -518,18 +529,14 @@ func (a *app) initSessionEndCallback() {
 			record.FingerprintBucket = res.Bucket
 			record.FingerprintClass = res.Class
 		}
+		// The record now owns a copy of the evidence and fingerprint scoring
+		// has finished updating risk. Retire the live state before slow I/O
+		// so a resumed request cannot re-export the previous finding.
+		if a.policyEngine != nil {
+			a.policyEngine.ReleaseSession(sess.ID, sess.StartTime, resumes)
+		}
 		integrity := a.persistToSQLite(&record, &snap)
 		a.exportToTelemetry(&record, &snap, endTime, integrity)
-
-		// Persistence and export have taken their snapshots. Let go
-		// of the session: its flagged entry, events and semantic dedup set
-		// would otherwise live for the whole process (alongside Unbind
-		// above, which releases the runner's side). A session at block or
-		// terminate is retained (bounded), so a client reusing its ID still
-		// meets that action; see policy.Engine.ReleaseFlaggedSession.
-		if a.policyEngine != nil {
-			a.policyEngine.ReleaseFlaggedSession(sess.ID)
-		}
 	})
 }
 
@@ -564,7 +571,7 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 		})
 	}
 	for _, v := range flagged.Violations {
-		if !v.Timestamp.IsZero() && v.Timestamp.Before(start) {
+		if !v.ForSessionSave(start) {
 			continue
 		}
 		record.Violations = append(record.Violations, storage.Violation{
@@ -584,6 +591,7 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 			Timestamp:         v.Timestamp,
 			// Decision metadata carries no content, so it needs no redaction.
 			Semantic: storage.SemanticEvidenceFromPolicy(v.Semantic),
+			Anomaly:  v.Anomaly,
 			// Match evidence carries no content either.
 			Correlation: storage.CorrelationEvidenceFromPolicy(v.Correlation),
 		})
@@ -853,6 +861,7 @@ func telemetryRecordFrom(record *storage.SessionRecord, snap *session.Session, e
 			SourceRole:    v.SourceRole,
 			EvidenceOnly:  v.EvidenceOnly,
 			EventID:       v.EventID,
+			Anomaly:       v.Anomaly,
 			Semantic:      telemetrySemantic(v.Semantic),
 			Correlation:   telemetryCorrelation(v.Correlation),
 		})
@@ -1052,17 +1061,11 @@ func (a *app) setupPolicyEngine() error {
 	})
 
 	// Wire anomaly callback for real-time OCSF 2004 emission
-	a.policyEngine.SetAnomalyCallback(func(sessionID string, v policy.Violation, det *policy.SessionDetector) {
+	a.policyEngine.SetAnomalyCallback(func(sessionID string, v policy.Violation, _ *policy.SessionDetector) {
 		if a.ocsfEmitter == nil {
 			return
 		}
-		var compoundScore, rateScore, entropyScore float64
-		if det != nil {
-			rateScore = det.RateScore()
-			entropyScore = det.EntropyScore()
-			compoundScore = rateScore * entropyScore
-		}
-		finding := telemetry.BuildCompoundAnomalyDetection(sessionID, compoundScore, rateScore, entropyScore, v.RuleName)
+		finding := telemetry.BuildAnomalyAlert(sessionID, v)
 		a.ocsfEmitter.Emit(context.Background(), telemetry.OCSFClassDetectionFinding, finding.SeverityID, finding)
 	})
 

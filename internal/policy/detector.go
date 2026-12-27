@@ -2,6 +2,7 @@ package policy
 
 import (
 	"math"
+	"sync"
 	"time"
 )
 
@@ -41,6 +42,12 @@ type BurstSummary struct {
 // SessionDetector tracks per-session state for adaptive CUSUM + compound scoring.
 // All updates are O(1) time. Total state is ~2KB per session.
 type SessionDetector struct {
+	mu sync.Mutex
+
+	// Immutable instance identity. A session ID may be reused before export ends.
+	startedAt   time.Time
+	resumeCount uint64
+
 	// Rate tracking (adaptive CUSUM)
 	emaRate     float64
 	cusumHigh   float64
@@ -60,6 +67,11 @@ type SessionDetector struct {
 
 	// Config
 	cfg CompoundAnomalyConfig
+}
+
+// A resume keeps the start time but advances the counter.
+func (d *SessionDetector) newerThan(start time.Time, resumes uint64) bool {
+	return d.startedAt.After(start) || (d.startedAt.Equal(start) && d.resumeCount > resumes)
 }
 
 // NewSessionDetector creates a detector with the given config.
@@ -113,13 +125,22 @@ func (d *SessionDetector) entropyBaseline() float64 {
 // Returns 0 during warmup or if no anomaly detected.
 // contentBytes is the request/response body for entropy tracking (can be nil).
 func (d *SessionDetector) Update(now time.Time, contentBytes []byte) float64 {
+	score, _, _ := d.updateScores(now, contentBytes)
+	return score
+}
+
+// Take the components under the same lock as the decision. A concurrent
+// content update must not change the evidence for a score already computed.
+func (d *SessionDetector) updateScores(now time.Time, contentBytes []byte) (score, rate, entropy float64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if !d.initialized {
 		d.initialized = true
 		d.lastTime = now
 		d.burstStart = now
-		d.addBytes(contentBytes)
+		d.addBytesLocked(contentBytes)
 		d.burstCount = 1
-		return 0
+		return 0, 0, 0
 	}
 
 	gap := now.Sub(d.lastTime).Seconds()
@@ -146,39 +167,39 @@ func (d *SessionDetector) Update(now time.Time, contentBytes []byte) float64 {
 	d.cusumHigh = math.Max(0, d.cusumHigh+deviation)
 
 	// Incremental entropy
-	d.addBytes(contentBytes)
+	d.addBytesLocked(contentBytes)
 
 	d.burstCount++
 	d.lastTime = now
 
 	// No scoring during warmup
 	if d.burstCount < d.warmupRequests() {
-		return 0
+		return 0, 0, 0
 	}
 
-	return d.compoundScore()
-}
-
-// compoundScore returns the multiplicative fusion of rate and entropy signals.
-func (d *SessionDetector) compoundScore() float64 {
-	rateScore := Clamp(d.cusumHigh/d.cusumThreshold(), 0, 1)
-
-	entropyScore := 0.0
-	if d.byteTotal > 0 {
-		h := d.entropy()
-		entropyScore = Clamp((h-d.entropyBaseline())/DefaultEntropyRange, 0, 1)
-	}
-
-	return rateScore * entropyScore
+	rate, entropy = d.rateScore(), d.entropyScore()
+	return rate * entropy, rate, entropy
 }
 
 // RateScore returns the current normalized CUSUM score (0-1).
 func (d *SessionDetector) RateScore() float64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.rateScore()
+}
+
+func (d *SessionDetector) rateScore() float64 {
 	return Clamp(d.cusumHigh/d.cusumThreshold(), 0, 1)
 }
 
 // EntropyScore returns the current normalized entropy score (0-1).
 func (d *SessionDetector) EntropyScore() float64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.entropyScore()
+}
+
+func (d *SessionDetector) entropyScore() float64 {
 	if d.byteTotal == 0 {
 		return 0
 	}
@@ -188,26 +209,40 @@ func (d *SessionDetector) EntropyScore() float64 {
 
 // Entropy returns the current burst entropy in bits per byte.
 func (d *SessionDetector) Entropy() float64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.entropy()
 }
 
 // BurstCount returns the number of requests in the current burst.
 func (d *SessionDetector) BurstCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.burstCount
 }
 
 // CUSUMHigh returns the current upper CUSUM statistic.
 func (d *SessionDetector) CUSUMHigh() float64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.cusumHigh
 }
 
 // BurstHistoryLen returns the number of completed bursts in the ring buffer.
 func (d *SessionDetector) BurstHistoryLen() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.burstFill
 }
 
 // addBytes updates the incremental byte frequency table.
 func (d *SessionDetector) addBytes(data []byte) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.addBytesLocked(data)
+}
+
+func (d *SessionDetector) addBytesLocked(data []byte) {
 	for _, b := range data {
 		d.byteFreq[b]++
 	}

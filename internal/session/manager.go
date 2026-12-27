@@ -702,7 +702,16 @@ func (m *Manager) KillWithBlockChecked(id string, kb *KillBlockConfig) (bool, er
 	if kb == nil || kb.Mode == "" {
 		kb = &m.killBlockConfig
 	}
-	sess, err = m.changeSession(sess, func(s *Session) { s.killWith(kb) })
+	var ended *Session
+	sess, err = m.changeSession(sess, func(s *Session) {
+		if s == sess {
+			ended = s.killForReport(kb)
+		} else {
+			// A copy-backed store already gives the transaction its own session.
+			s.killWith(kb)
+			ended = s
+		}
+	})
 	if err != nil {
 		return false, err
 	}
@@ -710,12 +719,12 @@ func (m *Manager) KillWithBlockChecked(id string, kb *KillBlockConfig) (bool, er
 
 	// Export CDR immediately when session is killed. Cleanup finds it
 	// reported and only removes it.
-	m.reportEnd(sess)
+	m.reportEnd(ended)
 
 	slog.Info("session killed",
 		"session_id", id,
-		"duration", sess.Duration(),
-		"requests", sess.RequestCount,
+		"duration", ended.Duration(),
+		"requests", ended.RequestCount,
 	)
 
 	return notifyErr == nil, notifyErr

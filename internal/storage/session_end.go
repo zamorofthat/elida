@@ -272,6 +272,7 @@ func (end sessionEnding) events(ctx context.Context, tx *sql.Tx) error {
 			RuleName: v.RuleName, Description: v.Description, Severity: v.Severity,
 			MatchedText: v.MatchedText, Action: v.Action, EvidenceOnly: v.EvidenceOnly,
 			EventID: v.EventID, EventCategory: v.EventCategory, SourceRole: v.SourceRole,
+			Anomaly: v.Anomaly,
 		}); err != nil {
 			return err
 		}

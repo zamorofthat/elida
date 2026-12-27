@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"elida/internal/policy"
 )
@@ -196,5 +197,40 @@ func TestReleaseFlaggedSession_RetainedEntryHoldsNoContent(t *testing.T) {
 	// The copy taken before the release is untouched (no in-place edit).
 	if before.Violations[0].MatchedText == "" {
 		t.Error("slimming must not edit a previously returned copy in place")
+	}
+}
+
+func TestReleaseAlsoForgetsCompoundDetector(t *testing.T) {
+	quietSlog(t)
+	for _, tc := range []struct {
+		points int
+		action string
+	}{
+		{0, "unflagged"}, {6, "warn"}, {31, "block"}, {51, "terminate"},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			rules := []policy.Rule{{Name: "compound", Type: "compound_anomaly", Severity: "warning", Action: "flag", MinSamples: 1}}
+			pe := newRiskLadderEngine(rules, baselineThresholds())
+			const id = "test-detector"
+			pe.Evaluate(policy.SessionMetrics{SessionID: id, RequestTimes: []time.Time{time.Now()}})
+			if pe.GetDetector(id) == nil {
+				t.Fatal("expected detector")
+			}
+			if tc.points > 0 {
+				pe.AddExternalRiskPoints(id, tc.points, "test")
+			}
+			retain := tc.action == "block" || tc.action == "terminate"
+			if pe.ReleaseFlaggedSession(id) != retain {
+				t.Fatal("wrong retention decision")
+			}
+			if pe.GetDetector(id) != nil {
+				t.Error("ended session retained detector")
+			}
+			if retain {
+				if _, action, _ := pe.GetSessionRiskScore(id); action != tc.action {
+					t.Errorf("lost %q enforcement", tc.action)
+				}
+			}
+		})
 	}
 }

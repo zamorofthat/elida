@@ -164,10 +164,41 @@ Each policy violation includes source attribution and SIEM classification:
 | `framework_ref` | string | Framework reference: `OWASP-LLM01` through `OWASP-LLM10`, `ELIDA-FIREWALL` |
 | `event_id` | string | Stable occurrence ID; for a correlation match, the match ID. Absent on older rows |
 | `evidence_only` | bool | Recorded as evidence that contributed no risk |
+| `anomaly` | object | Numeric evidence for a rate or compound anomaly. Older records omit it. |
 | `semantic` | object | Semantic rules only: the representative decision's metadata (see [api.md](api.md#semantic-decision-records)) |
 | `correlation` | object | Correlation matches only: `match_id`, `rule`, `shape`, `mode`, `event_ids`, `categories`, `first_event`, `last_event` (see [api.md](api.md#correlation-evidence)) |
 
 `correlation` holds the retained match per rule: a later firing of the rule in the session replaces the earlier evidence, so the column is not a ledger of every match.
+
+### Anomaly evidence
+
+With SQLite enabled, look up `violations[].anomaly` in
+`GET /control/history/{id}`. At session end, ELIDA saves the latest firing
+of each rule and includes its evidence in the corresponding
+`violation_detected` event. Match the two by `event_id`. When OCSF is enabled,
+each live alert carries `elida.event_id` and `elida.anomaly` in `unmapped`.
+Repeated firings replace the session's representative finding. Keep the
+live alerts separately if you need individual occurrences.
+
+Resuming a killed session starts a fresh detector warmup. The history API
+keeps the previous anomaly for each rule until it fires again. Saving the
+resumed session does not generate a second audit event for the old finding.
+
+| Rule category | Decision | Additional evidence |
+| --- | --- | --- |
+| `compound_anomaly` | `compound_score` exceeds `threshold` (`gt`) | `rate_score` × `entropy_score` |
+| `rate_anomaly` | `p_value` falls below `threshold` (`lt`) | `expected_requests` and `observed_requests` in the test window |
+
+Both store `detected_at`, `metric`, `score`, `comparison`, `threshold`,
+`samples` and `min_samples`. A score of zero is a measured value. The
+snapshot contains no request text, response text or byte frequencies.
+[Capture settings](#capture-modes) govern stored content separately.
+
+For evidence that must survive a history outage and restart, enable
+[strict durable recovery](deployment.md#enable-durable-recovery) on a
+separate persistent volume. Recovery protects completed queue writes.
+A crash can still lose an active session's latest finding. Set
+[retention](#retention) for both session records and audit events.
 
 ### Correlation shadow
 

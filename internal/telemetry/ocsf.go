@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"elida/internal/framework"
+	"elida/internal/policy"
 )
 
 // OCSF schema version
@@ -129,6 +130,8 @@ type OCSFMessageContext struct {
 
 // OCSFUnmapped holds ELIDA-specific fields not in OCSF schema
 type OCSFUnmapped struct {
+	Anomaly *policy.AnomalyEvidence `json:"elida.anomaly,omitempty"`
+
 	Backend       string   `json:"elida.backend,omitempty"`
 	Action        string   `json:"elida.action,omitempty"`
 	MatchedText   string   `json:"elida.matched_text,omitempty"`
@@ -146,9 +149,7 @@ type OCSFUnmapped struct {
 	// that contributed no risk. Such a finding is exported at severity_id
 	// Informational whatever its rule severity.
 	EvidenceOnly bool `json:"elida.evidence_only,omitempty"`
-	// EventID is set for semantic and correlation findings only (the
-	// representative decision's event ID, or the match ID); Semantic is
-	// that decision's metadata, set for semantic findings only.
+	// EventID identifies an anomaly, semantic decision or correlation match.
 	EventID  string        `json:"elida.event_id,omitempty"`
 	Semantic *OCSFSemantic `json:"elida.semantic,omitempty"`
 	// Correlation is set for correlation-match findings only.
@@ -318,6 +319,7 @@ func BuildPolicyDetection(sessionID string, v Violation, record SessionRecord) O
 			Session: OCSFSession{UID: sessionID},
 		},
 		Unmapped: OCSFUnmapped{
+			Anomaly:      v.Anomaly,
 			Backend:      record.Backend,
 			Action:       v.Action,
 			MatchedText:  v.MatchedText,
@@ -328,7 +330,7 @@ func BuildPolicyDetection(sessionID string, v Violation, record SessionRecord) O
 			Frameworks:   v.Frameworks,
 		},
 	}
-	if v.Semantic != nil || v.Correlation != nil {
+	if v.Anomaly != nil || v.Semantic != nil || v.Correlation != nil {
 		finding.Unmapped.EventID = safeToken(v.EventID)
 	}
 	if v.Semantic != nil {
@@ -486,6 +488,28 @@ func BuildToolChainAnomalyDetection(sessionID string, percentile, perplexity flo
 			},
 		},
 	}
+}
+
+// BuildAnomalyAlert uses the decision snapshot even when the detector
+// has already advanced or been released. Preserve the existing compound
+// score fields for consumers of the real-time feed.
+func BuildAnomalyAlert(sessionID string, v policy.Violation) OCSFDetectionFinding {
+	a := v.Anomaly
+	var finding OCSFDetectionFinding
+	if v.EventCategory == "compound_anomaly" && a != nil {
+		finding = BuildCompoundAnomalyDetection(sessionID, a.Score, a.RateScore, a.EntropyScore, v.RuleName)
+	} else {
+		finding = BuildPolicyDetection(sessionID, Violation{
+			RuleName: v.RuleName, Severity: string(v.Severity), Description: v.Description,
+			EventCategory: v.EventCategory, FrameworkRef: v.FrameworkRef,
+		}, SessionRecord{})
+		finding.Analytic = OCSFAnalytic{Name: v.FrameworkRef, Type: "Statistical"}
+	}
+	finding.Time = v.Timestamp.UnixMilli()
+	finding.Unmapped.EventID = safeToken(v.EventID)
+	finding.Unmapped.Action = v.Action
+	finding.Unmapped.Anomaly = a
+	return finding
 }
 
 // BuildCompoundAnomalyDetection builds a Detection Finding (class 2004) for compound

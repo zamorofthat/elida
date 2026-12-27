@@ -2,8 +2,10 @@ package storage
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"elida/internal/policy"
@@ -79,6 +81,13 @@ func loadPriorHistory(tx *sql.Tx, record *SessionRecord) (priorHistory, error) {
 			record.Metadata["resumed"] = "true"
 		}
 		unmarshalJSON(prior, &p, "prior_history", id)
+		if record.Metadata["resumed"] == "true" && violations.Valid && violations.String != "" {
+			var saved []Violation
+			if err := json.Unmarshal([]byte(violations.String), &saved); err != nil {
+				return p, fmt.Errorf("read resumed session evidence: %w", err)
+			}
+			restoreResumedAnomalies(record, saved)
+		}
 		return p, nil
 	}
 	// A reused ID starts with no evaluator verdicts. Compare instants in
@@ -96,6 +105,32 @@ func loadPriorHistory(tx *sql.Tx, record *SessionRecord) (priorHistory, error) {
 	p.SemanticDecisionsDropped = sd.Dropped
 	unmarshalJSON(cshadow, &p.CorrelationShadow, "correlation_shadow", id)
 	return p, nil
+}
+
+// A resume preserves StartTime, but the kill already released the live
+// findings. Restore the latest anomaly per rule in the SQLite row only.
+// The caller's record still drives audit events and must not be mutated.
+func restoreResumedAnomalies(record *SessionRecord, saved []Violation) {
+	current := slices.Clone(record.Violations)
+	rules := make(map[string]int, len(current))
+	for i, v := range current {
+		rules[v.RuleName] = i
+	}
+	var carried []Violation
+	for _, v := range saved {
+		// Earlier instances are already represented in prior_history.
+		if v.Anomaly == nil || v.Timestamp.Before(record.StartTime) {
+			continue
+		}
+		if i, ok := rules[v.RuleName]; ok {
+			if current[i].Timestamp.Before(v.Timestamp) || (current[i].EventID == v.EventID && current[i].Anomaly == nil) {
+				current[i] = v
+			}
+			continue
+		}
+		carried = append(carried, v)
+	}
+	record.Violations = append(keepTail(carried, MaxCarriedViolations-len(current)), current...)
 }
 
 // violationKey identifies a violation occurrence: its EventID when present,

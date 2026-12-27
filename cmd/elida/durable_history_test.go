@@ -25,9 +25,17 @@ func TestDurableHistoryCrash(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		a.cfg.Policy.Enabled = true
+		a.cfg.Policy.Preset = "standard"
+		a.cfg.Policy.Rules = nil
+		a.cfg.ApplyPolicyPreset()
+		if err := a.setupPolicyEngine(); err != nil {
+			t.Fatal(err)
+		}
 		sess := a.manager.GetOrCreate("before-crash", "backend", "client")
 		sess.SetMetadata("large", string(make([]byte, 65536)))
 		sess.AddTokens(7, 2)
+		triggerCompoundFinding(t, a, sess)
 		if !a.manager.Kill(sess.ID) {
 			t.Fatal("kill failed")
 		}
@@ -65,9 +73,10 @@ func TestDurableHistoryCrash(t *testing.T) {
 			for n := 0; n < 2; n++ {
 				a := openRecoveryApp(t, path)
 				saved, readErr := a.sqliteStore.GetSession("before-crash")
-				if readErr != nil || saved == nil || saved.TokensIn != 7 || saved.Integrity == nil || saved.Integrity.EventCount != 2 {
+				if readErr != nil || saved == nil || saved.TokensIn != 7 || saved.Integrity == nil || saved.Integrity.EventCount != 3 {
 					t.Fatalf("ending incomplete after restart %d: %v", n, readErr)
 				}
+				checkCompoundHistory(t, a.sqliteStore, "before-crash")
 				for _, kind := range []storage.EventType{storage.EventSessionEnded, storage.EventTokensUsed} {
 					events, listErr := a.sqliteStore.ListEvents(storage.ListEventsOptions{SessionID: "before-crash", Type: kind})
 					if listErr != nil || len(events) != 1 {

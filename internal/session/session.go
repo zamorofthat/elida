@@ -767,6 +767,20 @@ func (s *Session) Kill() {
 func (s *Session) killWith(kb *KillBlockConfig) {
 	s.mu.Lock()
 	defer s.unlockLifecycle("killed")
+	s.killLocked(kb)
+}
+
+// Freeze the ending before unlocking a live session. A concurrent resume
+// can otherwise change its generation and clear EndTime before reportEnd.
+func (s *Session) killForReport(kb *KillBlockConfig) *Session {
+	s.mu.Lock()
+	defer s.unlockLifecycle("killed")
+	s.killLocked(kb)
+	ended := s.snapshotLocked()
+	return &ended
+}
+
+func (s *Session) killLocked(kb *KillBlockConfig) {
 	if s.State == Active {
 		s.State = Killed
 		now := time.Now()
@@ -818,6 +832,14 @@ func (s *Session) IsTerminated() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.Terminated
+}
+
+// ResumeCount distinguishes successive lifetimes that share a start time.
+// The same counter is persisted and compared by the Redis session store.
+func (s *Session) ResumeCount() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resumeCount
 }
 
 // Resume reactivates a killed session, allowing new requests
@@ -1132,13 +1154,16 @@ func (s *Session) Serialize() *SessionState {
 
 // Snapshot returns a copy of the session for safe reading.
 // Note: Returns a new Session with a fresh zero-value mutex, not copying s.mu.
-//
-//nolint:govet // mutex field is zero-initialized, not copied from source
 func (s *Session) Snapshot() Session {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.snapshotLocked()
+}
 
+//nolint:govet // mutex field is zero-initialized, not copied from source
+func (s *Session) snapshotLocked() Session {
 	snap := Session{
+		resumeCount:  s.resumeCount,
 		ID:           s.ID,
 		State:        s.State,
 		StartTime:    s.StartTime,

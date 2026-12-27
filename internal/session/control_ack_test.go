@@ -203,3 +203,27 @@ func TestAcquireWithClientRequiresDurableAttribution(t *testing.T) {
 		t.Fatalf("changed existing client: session=%v, err=%v", other, err)
 	}
 }
+
+// A memory store shares the live session pointer. Simulate a resume after
+// the kill commits but before its end callback starts.
+type resumeBeforeReportStore struct{ *MemoryStore }
+
+func (s *resumeBeforeReportStore) PublishKill(killed *Session) error {
+	if !killed.Resume() {
+		return errors.New("resume failed")
+	}
+	return nil
+}
+
+func TestKillReportKeepsOriginalLifetime(t *testing.T) {
+	m := NewManager(&resumeBeforeReportStore{NewMemoryStore()}, time.Minute)
+	live := m.GetOrCreate("resume", "backend", "client")
+	var ended *Session
+	m.SetSessionEndCallback(func(s *Session) { ended = s })
+	if !m.Kill(live.ID) || !live.IsActive() || live.ResumeCount() != 1 {
+		t.Fatal("expected a kill followed by immediate resume")
+	}
+	if ended == nil || ended.GetState() != Killed || ended.ResumeCount() != 0 || ended.EndTime == nil {
+		t.Fatal("kill report picked up the resumed lifetime")
+	}
+}
