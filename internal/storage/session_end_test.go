@@ -167,3 +167,49 @@ func TestAnomalyEncodingFailurePreservesHistory(t *testing.T) {
 		t.Fatalf("prior finding lost: %+v, %v", saved, err)
 	}
 }
+
+func TestResumedHistoryCarriesOnlyLatestAnomalyPerRule(t *testing.T) {
+	db, err := NewSQLiteStore(filepath.Join(t.TempDir(), "resume.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	start := time.Now().UTC().Truncate(time.Microsecond)
+	finding := func(id string, at time.Time) Violation {
+		return Violation{RuleName: "burst", EventID: id, Timestamp: at, Anomaly: &policy.AnomalyEvidence{DetectedAt: at, Score: 0.61}}
+	}
+	first := finding("prior", start.Add(-time.Minute))
+	record := SessionRecord{ID: "reuse", State: "killed", StartTime: start.Add(-time.Hour), EndTime: first.Timestamp, Violations: []Violation{first}}
+	if err = db.SaveSession(record); err != nil {
+		t.Fatal(err)
+	}
+	original := finding("on-kill", start.Add(time.Second))
+	record.StartTime = start
+	record.EndTime = start.Add(2 * time.Second)
+	record.Violations = []Violation{original}
+	if _, err = db.SaveSessionEnd(record, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	record.Metadata = map[string]string{"resumed": "true"}
+	record.State = "flagged"
+	record.Violations = nil
+	check := func(want string) {
+		t.Helper()
+		if saveErr := db.SaveSession(record); saveErr != nil {
+			t.Fatal(saveErr)
+		}
+		row, getErr := db.GetSession(record.ID)
+		if getErr != nil || row == nil || len(row.Violations) != 2 || row.Violations[0].EventID != "prior" || row.Violations[1].EventID != want || row.Violations[1].Anomaly == nil {
+			t.Fatalf("want prior instance plus %s: %+v %v", want, row, getErr)
+		}
+	}
+	check("on-kill")
+	check("on-kill")
+	record.Violations = []Violation{finding("new", start.Add(3*time.Second))}
+	check("new")
+	// A delayed update from before resume cannot roll back the finding.
+	record.Violations = []Violation{original}
+	check("new")
+	record.Violations = nil
+	check("new")
+}

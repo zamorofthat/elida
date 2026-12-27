@@ -462,12 +462,12 @@ func (a *app) initSessionEndCallback() {
 	}
 
 	a.manager.SetSessionEndCallback(func(sess *session.Session) {
-		// Release even when history and telemetry are off. With exports enabled,
-		// keep evidence available until persistence and export have finished.
-		if a.policyEngine != nil {
-			defer a.policyEngine.ReleaseSession(sess.ID, sess.StartTime)
-		}
+		// A kill report carries the generation from before a concurrent resume.
+		resumes := sess.ResumeCount()
 		if !export {
+			if a.policyEngine != nil {
+				a.policyEngine.ReleaseSession(sess.ID, sess.StartTime, resumes)
+			}
 			return
 		}
 
@@ -529,6 +529,12 @@ func (a *app) initSessionEndCallback() {
 			record.FingerprintBucket = res.Bucket
 			record.FingerprintClass = res.Class
 		}
+		// The record now owns a copy of the evidence and fingerprint scoring
+		// has finished updating risk. Retire the live state before slow I/O
+		// so a resumed request cannot re-export the previous finding.
+		if a.policyEngine != nil {
+			a.policyEngine.ReleaseSession(sess.ID, sess.StartTime, resumes)
+		}
 		integrity := a.persistToSQLite(&record, &snap)
 		a.exportToTelemetry(&record, &snap, endTime, integrity)
 	})
@@ -565,7 +571,7 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 		})
 	}
 	for _, v := range flagged.Violations {
-		if !v.Timestamp.IsZero() && v.Timestamp.Before(start) {
+		if !v.ForSessionSave(start) {
 			continue
 		}
 		record.Violations = append(record.Violations, storage.Violation{

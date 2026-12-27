@@ -71,13 +71,51 @@ func TestFlaggedAnomalyEvidence(t *testing.T) {
 	if _, err = db.SaveSessionEnd(*saved, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !e.ReleaseSession(s.ID, s.StartTime) || e.GetDetector(s.ID) != nil || e.GetFlaggedSession(s.ID).Violations[0].Anomaly != nil {
+	if !e.ReleaseSession(s.ID, s.StartTime, s.ResumeCount()) || e.GetDetector(s.ID) != nil || e.GetFlaggedSession(s.ID).Violations[0].Anomaly != nil {
 		t.Fatal("expected only the enforcement state to remain")
+	}
+	s.Kill()
+	if !s.Resume() {
+		t.Fatal("resume failed")
+	}
+	p.persistFlaggedSession(s, "backend")
+	resumed, err := db.GetSession(s.ID)
+	if err != nil || resumed == nil || len(resumed.Violations) != 1 || resumed.Violations[0].Anomaly == nil || resumed.Violations[0].EventID != v.EventID {
+		t.Fatalf("mid-session resume save lost the original evidence: %+v, %v", resumed, err)
 	}
 	next := session.NewSession(s.ID, "backend", "client")
 	p.persistFlaggedSession(next, "backend")
 	again, err := db.GetSession(s.ID)
 	if err != nil || again == nil || len(again.Violations) != 1 || again.Violations[0].Anomaly == nil || *again.Violations[0].Anomaly != *v.Anomaly || again.Violations[0].EventID != v.EventID {
 		t.Fatalf("reused ID lost the original evidence: %+v, %v", again, err)
+	}
+}
+
+func TestDelayedResponseCannotReclaimResumedDetector(t *testing.T) {
+	e := policy.NewEngine(policy.Config{Enabled: true, Rules: []policy.Rule{{Name: "compound", Type: policy.RuleTypeCompoundAnomaly, MinSamples: 1}}})
+	p := &Proxy{policy: e}
+	s := session.NewSession("resume", "backend", "client")
+	s.Touch()
+	p.evaluatePolicy(s, "POST", "/v1/messages", nil, 200)
+	old := e.GetDetector(s.ID)
+	s.Kill()
+	if !s.Resume() {
+		t.Fatal("resume failed")
+	}
+	s.Touch()
+	p.evaluatePolicy(s, "POST", "/v1/messages", nil, 200)
+	resumed := e.GetDetector(s.ID)
+	if resumed == nil || resumed == old {
+		t.Fatal("resume did not start a new detector")
+	}
+	// A copy-backed request from the earlier lifetime finishes last.
+	e.Evaluate(policy.SessionMetrics{SessionID: s.ID, StartTime: s.StartTime, RequestTimes: s.GetRequestTimes()})
+	e.ReleaseSession(s.ID, s.StartTime, 0)
+	if e.GetDetector(s.ID) != resumed || resumed.BurstCount() != 1 {
+		t.Fatal("old generation changed the new detector")
+	}
+	e.ReleaseSession(s.ID, s.StartTime, s.ResumeCount())
+	if e.GetDetector(s.ID) != nil {
+		t.Fatal("current generation failed to release")
 	}
 }

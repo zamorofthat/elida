@@ -180,6 +180,10 @@ each live alert carries `elida.event_id` and `elida.anomaly` in `unmapped`.
 Repeated firings replace the session's representative finding. Keep the
 live alerts separately if you need individual occurrences.
 
+Resuming a killed session starts a fresh detector warmup. The history API
+keeps the previous anomaly for each rule until it fires again. Saving the
+resumed session does not generate a second audit event for the old finding.
+
 | Rule category | Decision | Additional evidence |
 | --- | --- | --- |
 | `compound_anomaly` | `compound_score` exceeds `threshold` (`gt`) | `rate_score` × `entropy_score` |

@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"encoding/json"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -76,5 +78,37 @@ func TestAnomalyEvidenceSnapshots(t *testing.T) {
 	e.Evaluate(m)
 	if e.GetFlaggedSession(m.SessionID).Violations[0].Anomaly != nil {
 		t.Fatal("stale anomaly survived a change of rule type")
+	}
+}
+
+func TestAnomalyEvidenceNonFiniteThresholds(t *testing.T) {
+	for _, invalid := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		e := NewEngine(Config{Enabled: true, Rules: []Rule{
+			{Name: "rate", Type: RuleTypeRateAnomaly, ThresholdFloat: invalid, MinSamples: 4},
+			{Name: "compound", Type: RuleTypeCompoundAnomaly, ThresholdFloat: invalid, MinSamples: 1},
+		}})
+		now := time.Now()
+		m := SessionMetrics{SessionID: "non-finite", RequestTimes: []time.Time{now, now.Add(time.Second), now.Add(2 * time.Second), now.Add(2*time.Second + time.Millisecond)}}
+		for range DefaultWarmupRequests {
+			e.Evaluate(m)
+			e.UpdateDetectorContent(m.SessionID, []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
+		}
+		saved := e.GetFlaggedSession(m.SessionID)
+		if saved == nil || len(saved.Violations) != 2 {
+			t.Errorf("threshold %v disabled a detector", invalid)
+			continue
+		}
+		for _, v := range saved.Violations {
+			want := 0.01
+			if v.RuleName == "compound" {
+				want = DefaultCompoundThreshold
+			}
+			if v.Anomaly == nil || v.Anomaly.Threshold != want {
+				t.Errorf("threshold %v produced %+v", invalid, v.Anomaly)
+			}
+		}
+		if _, err := json.Marshal(saved.Violations); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -50,6 +50,7 @@ func detectorTurn(a *app, s *session.Session) {
 	a.policyEngine.Evaluate(policy.SessionMetrics{
 		SessionID:    s.ID,
 		StartTime:    s.StartTime,
+		ResumeCount:  s.ResumeCount(),
 		RequestTimes: s.GetRequestTimes(),
 	})
 }

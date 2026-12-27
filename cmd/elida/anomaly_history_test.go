@@ -148,3 +148,102 @@ func TestAnomalyAlertMatchesHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestResumeDuringKillExportKeepsDetector(t *testing.T) {
+	quietLogs(t)
+	a := detectorApp(t, true)
+	s := a.manager.GetOrCreate("resume-race", "backend", "client")
+	triggerCompoundFinding(t, a, s)
+	// Hold the only SQLite connection after the kill has taken its snapshot.
+	// WaitCount confirms the exporter is blocked before we resume.
+	db := a.sqliteStore.DB()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prev := db.Stats().WaitCount
+	done := make(chan bool, 1)
+	waited := false
+	go func() { done <- a.manager.Kill(s.ID) }()
+	defer func() {
+		_ = conn.Close()
+		if !waited {
+			<-done
+		}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for db.Stats().WaitCount == prev && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if db.Stats().WaitCount == prev {
+		t.Fatal("kill never entered SQLite export")
+	}
+	if !a.manager.Resume(s.ID) {
+		t.Fatal("failed to resume during export")
+	}
+	for range 9 {
+		detectorTurn(a, s)
+	}
+	d := a.policyEngine.GetDetector(s.ID)
+	if d == nil || d.BurstCount() < 5 {
+		t.Fatal("detector not active after resume")
+	}
+	if closeErr := conn.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	ok := <-done
+	waited = true
+	if !ok || !s.IsActive() {
+		t.Fatal("expected a successful kill followed by resume")
+	}
+	if a.policyEngine.GetDetector(s.ID) != d {
+		t.Fatal("late kill export deleted the resumed detector")
+	}
+	a.manager.Complete(s.ID)
+	if a.policyEngine.GetDetector(s.ID) != nil {
+		t.Fatal("resumed detector leaked after completion")
+	}
+	checkCompoundHistory(t, a.sqliteStore, s.ID)
+}
+
+func TestResumePreservesAnomalyHistory(t *testing.T) {
+	quietLogs(t)
+	for _, action := range []string{"flag", "block"} {
+		t.Run(action, func(t *testing.T) {
+			a := detectorApp(t, true)
+			if action == "block" {
+				a.policyEngine = policy.NewEngine(policy.Config{
+					Enabled: true, Mode: "enforce",
+					RiskLadder: policy.RiskLadderConfig{Enabled: true, Thresholds: []policy.RiskThreshold{{Score: 1, Action: policy.ActionBlock}}},
+					Rules:      []policy.Rule{{Name: "compound_anomaly", Type: policy.RuleTypeCompoundAnomaly, MinSamples: 5, Severity: policy.SeverityWarning, Action: action}},
+				})
+			}
+			s := a.manager.GetOrCreate("resume-history", "backend", "client")
+			triggerCompoundFinding(t, a, s)
+			if !a.manager.Kill(s.ID) {
+				t.Fatal("kill failed")
+			}
+			old, err := a.sqliteStore.GetSession(s.ID)
+			if err != nil || old == nil || len(old.Violations) != 1 || old.Violations[0].Anomaly == nil {
+				t.Fatal("missing evidence at kill")
+			}
+			if !a.manager.Resume(s.ID) {
+				t.Fatal("resume failed")
+			}
+			a.manager.Complete(s.ID)
+			after, err := a.sqliteStore.GetSession(s.ID)
+			if err != nil || after == nil || !after.StartTime.Equal(old.StartTime) {
+				t.Fatal("missing resumed session")
+			}
+			if len(after.Violations) != 1 || after.Violations[0].Anomaly == nil || *after.Violations[0].Anomaly != *old.Violations[0].Anomaly || after.Violations[0].EventID != old.Violations[0].EventID {
+				t.Error("same-session completion lost the previously stored anomaly evidence")
+			}
+			events, err := a.sqliteStore.ListEvents(storage.ListEventsOptions{SessionID: s.ID, Type: storage.EventViolationDetected})
+			if err != nil || len(events) != 1 {
+				t.Fatalf("got %d audit findings after resume, want one: %v", len(events), err)
+			}
+		})
+	}
+}

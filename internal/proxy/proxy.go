@@ -1063,6 +1063,7 @@ func (p *Proxy) terminateSession(sess *session.Session) bool {
 // evaluatePolicy checks the session against policy rules
 func (p *Proxy) evaluatePolicy(sess *session.Session, method, path string, requestBody []byte, statusCode int) {
 	snap := sess.Snapshot()
+	resumes := snap.ResumeCount()
 
 	metrics := policy.SessionMetrics{
 		SessionID:    snap.ID,
@@ -1072,13 +1073,14 @@ func (p *Proxy) evaluatePolicy(sess *session.Session, method, path string, reque
 		Duration:     sess.Duration(),
 		IdleTime:     sess.IdleTime(),
 		StartTime:    snap.StartTime,
+		ResumeCount:  resumes,
 		IsActive: func() bool {
 			// A Redis-backed request can hold a still-active copy after a kill.
 			select {
 			case <-sess.KillChan():
 				return false
 			default:
-				return sess.IsActive()
+				return sess.IsActive() && sess.ResumeCount() == resumes
 			}
 		},
 		RequestTimes: sess.GetRequestTimes(),
@@ -2844,6 +2846,10 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		TranslationDropped: snap.TranslationDropped,
 	}
 
+	if snap.ResumeCount() > 0 {
+		record.Metadata = map[string]string{"resumed": "true"}
+	}
+
 	for _, c := range flaggedData.CapturedContent {
 		record.CapturedContent = append(record.CapturedContent, storage.CapturedRequest{
 			Timestamp:    c.Timestamp,
@@ -2877,7 +2883,7 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 	for _, v := range flaggedData.Violations {
 		// As at session end, let SQLite carry the original finding for a
 		// reused ID. A retained block has already shed its evidence.
-		if !v.Timestamp.IsZero() && v.Timestamp.Before(snap.StartTime) {
+		if !v.ForSessionSave(snap.StartTime) {
 			continue
 		}
 		record.Violations = append(record.Violations, storage.Violation{

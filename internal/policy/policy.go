@@ -214,7 +214,8 @@ func (a *AnomalyEvidence) clone() *AnomalyEvidence {
 
 // Violation represents a policy violation
 type Violation struct {
-	Anomaly *AnomalyEvidence `json:"anomaly,omitempty"`
+	Anomaly         *AnomalyEvidence `json:"anomaly,omitempty"`
+	reportedAnomaly bool             // retained for enforcement after the original ending
 
 	RuleName       string    `json:"rule_name"`
 	Description    string    `json:"description"`
@@ -273,6 +274,7 @@ type SessionMetrics struct {
 	Duration     time.Duration
 	IdleTime     time.Duration
 	StartTime    time.Time
+	ResumeCount  uint64
 	RequestTimes []time.Time // For rate calculation
 
 	// A late response can be evaluated after a kill has released the detector.
@@ -286,6 +288,12 @@ type SessionMetrics struct {
 	// Tool call metrics
 	ToolCalls  int
 	ToolFanout int // Distinct tools used
+}
+
+// ForSessionSave excludes earlier instances and already reported anomalies.
+// SQLite carries those findings, including across resume with the same start.
+func (v Violation) ForSessionSave(start time.Time) bool {
+	return !v.reportedAnomaly && (v.Timestamp.IsZero() || !v.Timestamp.Before(start))
 }
 
 // FlaggedSession tracks a session that has policy violations
@@ -1260,7 +1268,7 @@ func (e *Engine) evaluateRateAnomaly(rule Rule, metrics SessionMetrics) *Violati
 	k := len(test)
 
 	threshold := rule.ThresholdFloat
-	if threshold <= 0 || math.IsInf(threshold, 1) {
+	if threshold <= 0 || math.IsNaN(threshold) || math.IsInf(threshold, 1) {
 		threshold = 0.01
 	}
 
@@ -1304,21 +1312,23 @@ func (e *Engine) evaluateCompoundAnomaly(rule Rule, metrics SessionMetrics) *Vio
 		return nil
 	}
 
+	threshold := rule.ThresholdFloat
+	if threshold <= 0 || math.IsNaN(threshold) || math.IsInf(threshold, 1) {
+		threshold = DefaultCompoundThreshold
+	}
+
 	// Get or create per-session detector
 	e.mu.Lock()
 	det, ok := e.detectors[metrics.SessionID]
-	if ok && det.startedAt.After(metrics.StartTime) {
+	if ok && det.newerThan(metrics.StartTime, metrics.ResumeCount) {
 		e.mu.Unlock()
 		return nil // A newer session has already claimed this ID.
 	}
-	created := !ok || !det.startedAt.Equal(metrics.StartTime)
+	created := !ok || !det.startedAt.Equal(metrics.StartTime) || det.resumeCount != metrics.ResumeCount
 	if created {
-		cfg := CompoundAnomalyConfig{}
-		if rule.ThresholdFloat > 0 {
-			cfg.CompoundThreshold = rule.ThresholdFloat
-		}
-		det = NewSessionDetector(cfg)
+		det = NewSessionDetector(CompoundAnomalyConfig{CompoundThreshold: threshold})
 		det.startedAt = metrics.StartTime
+		det.resumeCount = metrics.ResumeCount
 		e.detectors[metrics.SessionID] = det
 	}
 	e.mu.Unlock()
@@ -1338,11 +1348,6 @@ func (e *Engine) evaluateCompoundAnomaly(rule Rule, metrics SessionMetrics) *Vio
 	// Feed the latest request time (content bytes handled separately via content path)
 	latest := metrics.RequestTimes[len(metrics.RequestTimes)-1]
 	score, rate, entropy := det.updateScores(latest, nil)
-
-	threshold := rule.ThresholdFloat
-	if threshold <= 0 {
-		threshold = DefaultCompoundThreshold
-	}
 
 	if score > threshold {
 		v := &Violation{
@@ -1371,7 +1376,7 @@ func (e *Engine) notifyAnomaly(m SessionMetrics, v Violation) {
 	cb := e.anomalyCallback
 	var det *SessionDetector
 	if v.EventCategory == "compound_anomaly" {
-		if d := e.detectors[m.SessionID]; d != nil && d.startedAt.Equal(m.StartTime) {
+		if d := e.detectors[m.SessionID]; d != nil && d.startedAt.Equal(m.StartTime) && d.resumeCount == m.ResumeCount {
 			det = d
 		}
 	}
@@ -2147,7 +2152,7 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 						mergeSemanticViolation(existing, v)
 						break
 					}
-					if v.Anomaly != nil || existing.Anomaly != nil {
+					if v.Anomaly != nil || existing.Anomaly != nil || existing.reportedAnomaly {
 						// Keep the evidence, rule configuration and event ID from one
 						// firing, even when a rule changes type on reload.
 						if (!v.EvidenceOnly || existing.EvidenceOnly) && !v.Timestamp.Before(existing.Timestamp) {
@@ -2582,16 +2587,21 @@ const MaxRetainedFlaggedSessions = 4096
 // It reports whether the entry was retained; false also covers a session
 // that was never flagged.
 func (e *Engine) ReleaseFlaggedSession(sessionID string) bool {
-	return e.ReleaseSession(sessionID, time.Time{})
+	return e.ReleaseSession(sessionID, time.Time{}, 0)
 }
 
 // ReleaseSession applies the same retention rule as ReleaseFlaggedSession.
 // Detector state is disposable even for retained blocks and unflagged sessions.
 // A delayed export must not discard a replacement session's detector.
-func (e *Engine) ReleaseSession(sessionID string, start time.Time) bool {
+func (e *Engine) ReleaseSession(sessionID string, start time.Time, resumes uint64) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if det := e.detectors[sessionID]; det != nil && (start.IsZero() || det.startedAt.Equal(start)) {
+	if det := e.detectors[sessionID]; det != nil {
+		// A later request can claim this ID while a kill callback is exporting.
+		// Leave all of that lifetime's policy state intact.
+		if !start.IsZero() && det.newerThan(start, resumes) {
+			return false
+		}
 		delete(e.detectors, sessionID)
 	}
 	if e.correlation != nil {
@@ -2611,10 +2621,11 @@ func (e *Engine) ReleaseSession(sessionID string, start time.Time) bool {
 		e.removeFlaggedLocked(sessionID)
 		return false
 	}
+	// A resumed session may have added new findings to its retained entry.
+	e.slimRetainedLocked(sessionID, flagged)
 	if _, already := e.retained[sessionID]; already {
 		return true
 	}
-	e.slimRetainedLocked(sessionID, flagged)
 	e.retainedSeq++
 	e.retained[sessionID] = e.retainedSeq
 	e.retainedOrder = append(e.retainedOrder, retainedRef{id: sessionID, seq: e.retainedSeq})
@@ -2657,7 +2668,10 @@ func (e *Engine) slimRetainedLocked(sessionID string, flagged *FlaggedSession) {
 	for i, v := range flagged.Violations {
 		v.MatchedText = ""
 		v.SourceContent = ""
-		v.Anomaly = nil
+		if v.Anomaly != nil {
+			v.reportedAnomaly = true
+			v.Anomaly = nil
+		}
 		slim[i] = v
 	}
 	flagged.Violations = slim
