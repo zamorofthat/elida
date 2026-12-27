@@ -72,6 +72,11 @@ restart: stop build
 run-policy: build
 	ELIDA_POLICY_ENABLED=true ELIDA_POLICY_PRESET=standard ./bin/${BINARY_NAME} -config configs/elida.yaml
 
+# Run the README walkthrough against a local model stub, without cached results.
+.PHONY: demo-session
+demo-session:
+	@go test -count=1 -v -run '^TestSessionDemo$$' ./cmd/elida
+
 # Run with policy + storage + capture-all (demo mode)
 run-demo: build
 	ELIDA_POLICY_ENABLED=true ELIDA_POLICY_PRESET=standard ELIDA_STORAGE_ENABLED=true ELIDA_STORAGE_CAPTURE_MODE=all ./bin/${BINARY_NAME} -config configs/elida.yaml
