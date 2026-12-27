@@ -170,6 +170,18 @@ Each policy violation includes source attribution and SIEM classification:
 
 `correlation` holds the retained match per rule: a later firing of the rule in the session replaces the earlier evidence, so the column is not a ledger of every match.
 
+### Evidence after a resume
+
+When a killed session resumes, `GET /control/history/{id}` keeps the later
+session state and totals even if the kill report arrives last. SQLite
+combines the findings, enabled captures, semantic decisions and shadow
+matches from both endings within the history limits. A resumed completion
+does not reissue a `violation_detected` event for a finding the kill
+already reported. Match each reported finding to its event by `event_id`.
+
+An SDR proof verifies that an event belongs to the recorded event set.
+It does not cover captured bodies or prove the session row is complete.
+
 ### Anomaly evidence
 
 With SQLite enabled, look up `violations[].anomaly` in

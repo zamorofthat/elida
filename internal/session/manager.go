@@ -802,9 +802,7 @@ func (m *Manager) ResumeWithCheck(id string, check func(time.Time, uint64) error
 	return true, nil
 }
 
-// Keep the latest local generation in the existing end mark until the next
-// ending or cleanup. An active resume has no end time. A delayed notification
-// must never replace an ending that raced ahead of it.
+// noteResumeLocked marks an active resume with no end time, preserving any newer ending.
 func (m *Manager) noteResumeLocked(sess *Session, resumes uint64) {
 	if cur, ok := m.ends[sess.ID]; ok && cur.start.Equal(sess.StartTime) && cur.resumes >= resumes {
 		return

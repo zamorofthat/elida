@@ -784,9 +784,7 @@ func (s *Session) killForReport(kb *KillBlockConfig) *Session {
 	return &ended
 }
 
-// The runner can still accept shadow decisions before Unbind. Both shadow
-// lists are copy-on-write. Publish their latest versions to the frozen end
-// report under its own lock so the post-Unbind snapshot sees them.
+// updateReportShadowsLocked copies shadow evidence accepted before Unbind into the pending kill report.
 func (s *Session) updateReportShadowsLocked() {
 	if report := s.killReport; report != nil {
 		report.mu.Lock()

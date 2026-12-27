@@ -79,7 +79,7 @@ func TestCorrelationExport_MatchPersistsAndExports(t *testing.T) {
 	sess, _ := a.manager.Get(id)
 	snap := sess.Snapshot()
 	rec := storage.SessionRecord{ID: id, StartTime: snap.StartTime}
-	a.enrichRecordFromPolicy(&rec, id, snap.StartTime, snap.ResumeCount())
+	enrichRecordFromPolicy(&rec, fs)
 	tr := telemetryRecordFrom(&rec, &snap, time.Now(), nil)
 	var tv *telemetry.Violation
 	for i := range tr.Violations {

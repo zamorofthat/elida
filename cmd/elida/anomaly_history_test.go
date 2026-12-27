@@ -319,3 +319,40 @@ func TestKillNotificationResume(t *testing.T) {
 		})
 	}
 }
+
+func TestKillNotificationClaimsEachFindingOnce(t *testing.T) {
+	quietLogs(t)
+	a := detectorApp(t, true)
+	store := &killNotificationStore{MemoryStore: session.NewMemoryStore()}
+	a.manager = session.NewManager(store, time.Minute)
+	a.initSessionEndCallback()
+	s := a.manager.GetOrCreate("ordinary-overlap", "backend", "client")
+	a.policyEngine.RecordInstructionViolation(s.ID, policy.Violation{RuleName: "before", Severity: policy.SeverityWarning})
+	store.notify = func() error {
+		if !a.manager.Resume(s.ID) {
+			return errors.New("resume failed")
+		}
+		a.policyEngine.RecordInstructionViolation(s.ID, policy.Violation{RuleName: "after", Severity: policy.SeverityWarning})
+		return nil
+	}
+	if !a.manager.Kill(s.ID) || !s.IsActive() {
+		t.Fatal("expected a resumed session")
+	}
+	a.manager.Complete(s.ID)
+	row, err := a.sqliteStore.GetSession(s.ID)
+	if err != nil || row == nil || len(row.Violations) != 2 || row.Violations[0].RuleName != "before" || row.Violations[1].RuleName != "after" {
+		t.Fatalf("missing findings in completed session: %+v, %v", row, err)
+	}
+	events, err := a.sqliteStore.ListEvents(storage.ListEventsOptions{SessionID: s.ID, Type: storage.EventViolationDetected})
+	if err != nil || len(events) != 2 {
+		t.Fatalf("got %d violation events, want exactly one per finding: %v", len(events), err)
+	}
+	want := map[string]string{"before": row.Violations[0].EventID, "after": row.Violations[1].EventID}
+	for _, event := range events {
+		var v storage.ViolationDetectedData
+		if err := json.Unmarshal(event.Data, &v); err != nil || v.EventID == "" || want[v.RuleName] != v.EventID {
+			t.Fatalf("unmatched or repeated finding %s: %v", event.Data, err)
+		}
+		delete(want, v.RuleName)
+	}
+}

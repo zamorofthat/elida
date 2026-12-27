@@ -243,3 +243,135 @@ func TestLateKillPreservesResumedCompletion(t *testing.T) {
 		}
 	}
 }
+
+func TestResumedEvidenceInEitherSaveOrder(t *testing.T) {
+	for _, order := range []string{"kill-first", "kill-last"} {
+		t.Run(order, func(t *testing.T) {
+			db, path := blockedHistory(t)
+			queue := filepath.Join(t.TempDir(), "queue")
+			if err := db.EnableRecovery(queue, 1<<20, true); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now().UTC().Truncate(time.Microsecond)
+			makeEnd := func(state, id string, n int) SessionRecord {
+				at := start.Add(time.Duration(n) * time.Second)
+				return SessionRecord{ID: "resumed", State: state, StartTime: start, EndTime: at, RequestCount: n,
+					Violations:        []Violation{{RuleName: "requests", EventID: id, Timestamp: at}},
+					CapturedContent:   []CapturedRequest{{Timestamp: at, Method: "POST", Path: "/v1/messages", RequestBody: id}},
+					SemanticShadow:    []SemanticShadow{{DecisionID: id, Timestamp: at}},
+					CorrelationShadow: []CorrelationShadow{{MatchID: id, Timestamp: at}},
+					SemanticDecisions: []SemanticDecision{{EventID: id, Timestamp: at}},
+				}
+			}
+			kill := makeEnd("killed", "before", 1)
+			done := makeEnd("completed", "after", 3)
+			done.Metadata = map[string]string{"resumed": "true", "client": "agent"}
+			done.TokensIn = 42
+			ends := []SessionRecord{kill, done}
+			if order == "kill-last" {
+				ends[0], ends[1] = ends[1], ends[0]
+			}
+			for _, end := range ends {
+				if _, err := db.SaveSessionEnd(end, nil, nil); err == nil {
+					t.Fatal("expected a queued ending during the outage")
+				}
+			}
+			if stats := db.HistoryStats(); stats.Pending != 2 || stats.Dropped != 0 {
+				t.Fatalf("failed to queue both endings: %+v", stats)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, openErr := NewSQLiteStore(path)
+			if openErr != nil {
+				t.Fatal(openErr)
+			}
+			defer db.Close()
+			if _, err := db.DB().Exec("DROP TRIGGER unavailable"); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.EnableRecovery(queue, 1<<20, true); err != nil {
+				t.Fatal(err)
+			}
+			waitRecovery(t, db)
+			check := func() {
+				t.Helper()
+				row, err := db.GetSession(done.ID)
+				if err != nil || row == nil || row.State != done.State || !row.EndTime.Equal(done.EndTime) ||
+					row.RequestCount != done.RequestCount || row.TokensIn != done.TokensIn || row.Metadata["client"] != "agent" {
+					t.Fatalf("lost completion: %+v, %v", row, err)
+				}
+				if len(row.Violations) != 2 || row.Violations[0].EventID != "before" || row.Violations[1].EventID != "after" {
+					t.Errorf("expected both occurrences of the rule, got %+v", row.Violations)
+				}
+				if len(row.CapturedContent) != 2 || row.CapturedContent[0].RequestBody != "before" || row.CapturedContent[1].RequestBody != "after" {
+					t.Errorf("captures missing or repeated: %+v", row.CapturedContent)
+				}
+				if len(row.SemanticShadow) != 2 || row.SemanticShadow[0].DecisionID != "after" ||
+					len(row.CorrelationShadow) != 2 || row.CorrelationShadow[0].MatchID != "after" ||
+					len(row.SemanticDecisions) != 2 || row.SemanticDecisions[0].EventID != "before" {
+					t.Error("missing, duplicate or out-of-order decision evidence")
+				}
+			}
+			check()
+			if err := db.SaveSession(done); err != nil {
+				t.Fatal(err)
+			}
+			check()
+			events, err := db.ListEvents(ListEventsOptions{SessionID: done.ID, Type: EventViolationDetected})
+			if err != nil || len(events) != 2 {
+				t.Fatalf("expected two audit events, got %d: %v", len(events), err)
+			}
+			want := map[string]bool{"before": true, "after": true}
+			for _, event := range events {
+				var v ViolationDetectedData
+				if err := json.Unmarshal(event.Data, &v); err != nil || !want[v.EventID] {
+					t.Fatalf("unexpected or duplicate event %s: %v", event.Data, err)
+				}
+				delete(want, v.EventID)
+				proof, err := db.GetSDRProof(t.Context(), done.ID, event.ID)
+				if err != nil || proof == nil || !VerifySDRProof(*proof) {
+					t.Fatalf("invalid proof for %s: %v", v.EventID, err)
+				}
+			}
+		})
+	}
+}
+
+func TestResumedHistorySeparatesReusedIDAndOverlappingCaptures(t *testing.T) {
+	db, err := NewSQLiteStore(filepath.Join(t.TempDir(), "overlap.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	start := time.Now().UTC().Truncate(time.Microsecond)
+	prior := SessionRecord{ID: "overlap", StartTime: start.Add(-time.Hour), State: "completed",
+		SemanticDecisionsDropped: 3, SemanticDecisions: []SemanticDecision{{EventID: "prior"}},
+		CapturedContent: []CapturedRequest{{Timestamp: start.Add(-time.Minute), RequestBody: "prior"}}}
+	kill := SessionRecord{ID: prior.ID, StartTime: start, EndTime: start.Add(time.Second), State: "killed",
+		SemanticDecisionsDropped: 2, SemanticDecisions: []SemanticDecision{{EventID: "before"}},
+		CapturedContent: []CapturedRequest{{Timestamp: start, RequestBody: "earlier body", ResponseBody: "reply", StatusCode: 200}}}
+	resumed := SessionRecord{ID: prior.ID, StartTime: start, EndTime: start.Add(time.Minute), State: "flagged",
+		Metadata: map[string]string{"resumed": "true"}, SemanticDecisionsDropped: 2,
+		SemanticDecisions: []SemanticDecision{{EventID: "before"}, {EventID: "after"}},
+		CapturedContent:   []CapturedRequest{{Timestamp: start, RequestBody: "[REDACTED]"}, {Timestamp: start.Add(time.Second), RequestBody: "[REDACTED]"}}}
+	for _, rec := range []SessionRecord{prior, kill, resumed, resumed} {
+		if err = db.SaveSession(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	row, err := db.GetSession(prior.ID)
+	if err != nil || row == nil {
+		t.Fatalf("missing resumed history: %v", err)
+	}
+	if len(row.SemanticDecisions) != 3 || row.SemanticDecisions[0].EventID != "prior" || row.SemanticDecisionsDropped != 5 {
+		t.Errorf("decisions counted twice: %+v, dropped %d", row.SemanticDecisions, row.SemanticDecisionsDropped)
+	}
+	if c := row.CapturedContent; len(c) != 3 || c[0].RequestBody != "prior" || c[1].RequestBody != "[REDACTED]" ||
+		c[1].ResponseBody != "reply" || c[1].StatusCode != 200 || c[2].RequestBody != "[REDACTED]" {
+		t.Errorf("lost capture details or collapsed separate requests: %+v", c)
+	}
+	if resumed.CapturedContent[0].ResponseBody != "" {
+		t.Error("history merge changed the caller's telemetry")
+	}
+}

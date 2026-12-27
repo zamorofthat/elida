@@ -166,3 +166,35 @@ func TestSeenDecisionIDs_CapEvictsOldest(t *testing.T) {
 		t.Fatalf("the evicted oldest DecisionID should be accepted: %d events, want %d", got, want+1)
 	}
 }
+
+func TestClaimSessionFindingsAcrossResume(t *testing.T) {
+	e := NewEngine(Config{Enabled: true, Rules: []Rule{
+		{Name: "requests", Type: RuleTypeRequestCount, Severity: SeverityWarning, Threshold: 1},
+		{Name: "input", Type: RuleTypeBytesIn, Severity: SeverityWarning, Threshold: 10},
+	}})
+	m := SessionMetrics{SessionID: "overlap", StartTime: time.Now(), RequestCount: 2}
+	e.Evaluate(m)
+	m.RequestCount, m.BytesIn, m.ResumeCount = 0, 25, 1
+	e.Evaluate(m)
+
+	claim := func(resumes uint64, rule string) string {
+		t.Helper()
+		fs := e.ClaimSessionFindings(m.SessionID, m.StartTime, resumes)
+		if fs == nil || len(fs.Violations) != 1 || fs.Violations[0].RuleName != rule || fs.Violations[0].EventID == "" {
+			t.Fatalf("expected just %q at resume %d, got %+v", rule, resumes, fs)
+		}
+		return fs.Violations[0].EventID
+	}
+	first := claim(0, "requests")
+	e.ReleaseSession(m.SessionID, m.StartTime, 0)
+	claim(1, "input")
+	// A new occurrence of a claimed rule must get a new event.
+	m.RequestCount, m.BytesIn, m.ResumeCount = 3, 0, 2
+	e.Evaluate(m)
+	if claim(2, "requests") == first {
+		t.Fatal("new firing reused the first event ID")
+	}
+	if fs := e.ClaimSessionFindings(m.SessionID, m.StartTime, 2); fs == nil || len(fs.Violations) != 0 {
+		t.Fatal("an ending claimed the same finding twice")
+	}
+}

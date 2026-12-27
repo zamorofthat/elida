@@ -789,26 +789,47 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 }
 
 func saveSession(tx *sql.Tx, record SessionRecord) error {
-	prior, findingsOnly, err := loadPriorHistory(tx, &record)
+	prior, evidenceOnly, err := loadPriorHistory(tx, &record)
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
 	}
-	if !findingsOnly {
-		record, prior = mergeHistory(record, prior)
-	}
+	record, prior = mergeHistory(record, prior)
 	violations, err := json.Marshal(record.Violations)
 	if err != nil {
 		return fmt.Errorf("encoding session violations: %w", err)
 	}
-	if findingsOnly {
-		_, err = tx.Exec("UPDATE sessions SET violations = ? WHERE id = ?", string(violations), record.ID)
-		return err
+	capturedContent, err := json.Marshal(record.CapturedContent)
+	if err != nil {
+		return fmt.Errorf("encoding captures: %w", err)
 	}
+
+	semanticShadow, err := json.Marshal(record.SemanticShadow)
+	if err != nil {
+		return fmt.Errorf("encoding semantic shadow: %w", err)
+	}
+
+	semanticDecisions, err := json.Marshal(semanticDecisionsColumn{Decisions: record.SemanticDecisions, Dropped: record.SemanticDecisionsDropped})
+	if err != nil {
+		return fmt.Errorf("encoding semantic decisions: %w", err)
+	}
+
+	correlationShadow, err := json.Marshal(record.CorrelationShadow)
+	if err != nil {
+		return fmt.Errorf("encoding correlation shadow: %w", err)
+	}
+
 	priorJSON, err := json.Marshal(prior)
 	if err != nil {
 		return fmt.Errorf("encoding prior history: %w", err)
 	}
 
+	if evidenceOnly {
+		_, err = tx.Exec(`UPDATE sessions SET violations = ?, captured_content = ?, semantic_shadow = ?,
+			semantic_decisions = ?, correlation_shadow = ?, prior_history = ? WHERE id = ?`,
+			string(violations), string(capturedContent), string(semanticShadow), string(semanticDecisions),
+			string(correlationShadow), string(priorJSON), record.ID)
+		return err
+	}
 	cacheJSON, err := json.Marshal(record.CacheByBackend)
 	if err != nil {
 		return fmt.Errorf("encoding cache coverage: %w", err)
@@ -816,26 +837,6 @@ func saveSession(tx *sql.Tx, record SessionRecord) error {
 	metadata, err := json.Marshal(record.Metadata)
 	if err != nil {
 		metadata = []byte("{}")
-	}
-
-	capturedContent, err := json.Marshal(record.CapturedContent)
-	if err != nil {
-		capturedContent = []byte("[]")
-	}
-
-	semanticShadow, err := json.Marshal(record.SemanticShadow)
-	if err != nil {
-		semanticShadow = []byte("[]")
-	}
-
-	semanticDecisions, err := json.Marshal(semanticDecisionsColumn{Decisions: record.SemanticDecisions, Dropped: record.SemanticDecisionsDropped})
-	if err != nil {
-		semanticDecisions = []byte("{}")
-	}
-
-	correlationShadow, err := json.Marshal(record.CorrelationShadow)
-	if err != nil {
-		correlationShadow = []byte("[]")
 	}
 
 	// A session with no opinions stores the empty string rather than "null",
