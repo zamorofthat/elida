@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"elida/internal/policy"
 	"elida/internal/session"
 )
 
@@ -143,5 +145,25 @@ func TestBadEndingDoesNotBlockOtherSessions(t *testing.T) {
 		if saved, readErr := after.GetSession(id); readErr != nil || saved == nil {
 			t.Fatalf("missing %q, %v", id, readErr)
 		}
+	}
+}
+
+func TestAnomalyEncodingFailurePreservesHistory(t *testing.T) {
+	db, err := NewSQLiteStore(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rec := SessionRecord{ID: "flagged", State: "flagged", StartTime: time.Now(), Violations: []Violation{{RuleName: "legacy"}}}
+	if err = db.SaveSession(rec); err != nil {
+		t.Fatal(err)
+	}
+	rec.Violations = []Violation{{RuleName: "invalid", Anomaly: &policy.AnomalyEvidence{Score: math.NaN()}}}
+	if err = db.SaveSession(rec); err == nil {
+		t.Fatal("invalid evidence silently replaced history")
+	}
+	saved, err := db.GetSession(rec.ID)
+	if err != nil || saved == nil || len(saved.Violations) != 1 || saved.Violations[0].RuleName != "legacy" || saved.Violations[0].Anomaly != nil {
+		t.Fatalf("prior finding lost: %+v, %v", saved, err)
 	}
 }

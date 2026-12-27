@@ -41,6 +41,8 @@ type CapturedRequest struct {
 
 // Violation records a policy violation for session records
 type Violation struct {
+	Anomaly *policy.AnomalyEvidence `json:"anomaly,omitempty"`
+
 	RuleName      string   `json:"rule_name"`
 	Description   string   `json:"description"`
 	Severity      string   `json:"severity"`
@@ -794,7 +796,7 @@ func saveSession(tx *sql.Tx, record SessionRecord) error {
 	record, prior = mergeHistory(record, prior)
 	priorJSON, err := json.Marshal(prior)
 	if err != nil {
-		priorJSON = []byte("{}")
+		return fmt.Errorf("encoding prior history: %w", err)
 	}
 
 	cacheJSON, err := json.Marshal(record.CacheByBackend)
@@ -813,7 +815,7 @@ func saveSession(tx *sql.Tx, record SessionRecord) error {
 
 	violations, err := json.Marshal(record.Violations)
 	if err != nil {
-		violations = []byte("[]")
+		return fmt.Errorf("encoding session violations: %w", err)
 	}
 
 	semanticShadow, err := json.Marshal(record.SemanticShadow)

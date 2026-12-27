@@ -18,6 +18,7 @@ import (
 // session changes severity the moment it ends.
 func TestPersistedViolationKeepsItsSourceWeightedSeverity(t *testing.T) {
 	const sessionID = "sess-effective-severity"
+	sess := session.NewSession(sessionID, "default", "127.0.0.1")
 	engine := policy.NewEngine(policy.Config{
 		Enabled: true,
 		Mode:    "enforce",
@@ -56,7 +57,7 @@ func TestPersistedViolationKeepsItsSourceWeightedSeverity(t *testing.T) {
 		t.Fatalf("New proxy: %v", err)
 	}
 	p.SetStorage(store)
-	p.persistFlaggedSession(session.NewSession(sessionID, "default", "127.0.0.1"), "default")
+	p.persistFlaggedSession(sess, "default")
 
 	rec, err := store.GetSession(sessionID)
 	if err != nil || rec == nil || len(rec.Violations) != 1 {

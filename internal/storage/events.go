@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"elida/internal/policy"
 )
 
 // EventType defines the type of event
@@ -60,6 +62,8 @@ type SessionEndedData struct {
 
 // ViolationDetectedData contains data for violation_detected events
 type ViolationDetectedData struct {
+	Anomaly *policy.AnomalyEvidence `json:"anomaly,omitempty"`
+
 	RuleName    string `json:"rule_name"`
 	Description string `json:"description"`
 	Severity    string `json:"severity"`

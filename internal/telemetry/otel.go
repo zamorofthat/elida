@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"elida/internal/policy"
 	"elida/internal/session"
 
 	"go.opentelemetry.io/otel"
@@ -801,9 +802,10 @@ type Violation struct {
 	// severity, so a SIEM never reads audit evidence as a finding.
 	EvidenceOnly bool
 	// EventID is the policy engine's stable ID for the occurrence behind
-	// this violation. It is exported for semantic and correlation
+	// this violation. It is exported for anomaly, semantic and correlation
 	// violations only (for a correlation match it is the match ID).
 	EventID string
+	Anomaly *policy.AnomalyEvidence
 	// Semantic is the representative decision's metadata for a semantic
 	// rule: scores, identifiers and offsets, never content. Every string in
 	// it is exported through safeToken.

@@ -585,6 +585,7 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 			Timestamp:         v.Timestamp,
 			// Decision metadata carries no content, so it needs no redaction.
 			Semantic: storage.SemanticEvidenceFromPolicy(v.Semantic),
+			Anomaly:  v.Anomaly,
 			// Match evidence carries no content either.
 			Correlation: storage.CorrelationEvidenceFromPolicy(v.Correlation),
 		})
@@ -854,6 +855,7 @@ func telemetryRecordFrom(record *storage.SessionRecord, snap *session.Session, e
 			SourceRole:    v.SourceRole,
 			EvidenceOnly:  v.EvidenceOnly,
 			EventID:       v.EventID,
+			Anomaly:       v.Anomaly,
 			Semantic:      telemetrySemantic(v.Semantic),
 			Correlation:   telemetryCorrelation(v.Correlation),
 		})
@@ -1053,17 +1055,11 @@ func (a *app) setupPolicyEngine() error {
 	})
 
 	// Wire anomaly callback for real-time OCSF 2004 emission
-	a.policyEngine.SetAnomalyCallback(func(sessionID string, v policy.Violation, det *policy.SessionDetector) {
+	a.policyEngine.SetAnomalyCallback(func(sessionID string, v policy.Violation, _ *policy.SessionDetector) {
 		if a.ocsfEmitter == nil {
 			return
 		}
-		var compoundScore, rateScore, entropyScore float64
-		if det != nil {
-			rateScore = det.RateScore()
-			entropyScore = det.EntropyScore()
-			compoundScore = rateScore * entropyScore
-		}
-		finding := telemetry.BuildCompoundAnomalyDetection(sessionID, compoundScore, rateScore, entropyScore, v.RuleName)
+		finding := telemetry.BuildAnomalyAlert(sessionID, v)
 		a.ocsfEmitter.Emit(context.Background(), telemetry.OCSFClassDetectionFinding, finding.SeverityID, finding)
 	})
 

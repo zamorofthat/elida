@@ -1095,6 +1095,11 @@ func (p *Proxy) evaluatePolicy(sess *session.Session, method, path string, reque
 
 	if len(violations) > 0 {
 		for _, v := range violations {
+			if a := v.Anomaly; a != nil {
+				slog.Warn("policy violation detected", "session_id", sess.ID, "rule", v.RuleName, "severity", v.Severity,
+					"event_id", v.EventID, "metric", a.Metric, "threshold", a.Threshold, "actual", a.Score)
+				continue
+			}
 			slog.Warn("policy violation detected",
 				"session_id", sess.ID,
 				"rule", v.RuleName,
@@ -2870,6 +2875,11 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 
 	// Add violations
 	for _, v := range flaggedData.Violations {
+		// As at session end, let SQLite carry the original finding for a
+		// reused ID. A retained block has already shed its evidence.
+		if !v.Timestamp.IsZero() && v.Timestamp.Before(snap.StartTime) {
+			continue
+		}
 		record.Violations = append(record.Violations, storage.Violation{
 			RuleName:      v.RuleName,
 			Description:   v.Description,
@@ -2887,6 +2897,7 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 			Timestamp:         v.Timestamp,
 			// Decision metadata carries no content, so it needs no redaction.
 			Semantic: storage.SemanticEvidenceFromPolicy(v.Semantic),
+			Anomaly:  v.Anomaly,
 			// Match evidence carries no content either.
 			Correlation: storage.CorrelationEvidenceFromPolicy(v.Correlation),
 		})
