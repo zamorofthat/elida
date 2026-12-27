@@ -85,6 +85,8 @@ type RunView struct {
 }
 
 type agentJob struct {
+	id                  string
+	sequence            uint64
 	initiator           AgentInitiator
 	ticket              [32]byte
 	deadline, expiresAt time.Time
@@ -95,12 +97,17 @@ type agentJob struct {
 // AgentRuns is process-local. No job, ticket or incarnation comes from history.
 // Hold mu before pinning the store entry, then take the session lock.
 type AgentRuns struct {
-	mu    sync.Mutex
-	store *MemoryStore
-	now   func() time.Time
-	jobs  map[string]*agentJob
-	slots int
-	epoch func() uint64
+	mu         sync.Mutex
+	store      *MemoryStore
+	now        func() time.Time
+	jobs       map[string]*agentJob
+	slots      int
+	epoch      func() uint64
+	process    string
+	withPolicy func(func(uint64, uint64) error) error
+	sink       func([]AgentEvent) error
+	events     []AgentEvent
+	notices    []chan struct{}
 }
 
 // EnableAgentRuns runs once before starting the listeners.
@@ -109,25 +116,24 @@ func (m *Manager) EnableAgentRuns() (*AgentRuns, error) {
 	if !ok || m.agentRuns != nil {
 		return nil, errors.New("agent registration requires a fresh memory manager")
 	}
-	m.agentRuns = &AgentRuns{store: store, now: time.Now, epoch: func() uint64 { return 1 }, jobs: make(map[string]*agentJob)}
+	m.agentRuns = &AgentRuns{
+		process: rand.Text(), store: store, now: time.Now,
+		epoch: func() uint64 { return 1 }, jobs: make(map[string]*agentJob),
+	}
 	return m.agentRuns, nil
 }
 
-// TrackEnforcement binds new sessions to the policy engine's current
-// enforcement epoch. Install once before starting any listener.
-func (r *AgentRuns) TrackEnforcement(epoch func() uint64) { r.epoch = epoch }
-
 func (r *AgentRuns) Start(op AgentInitiator, expiry time.Time) (AgentTicket, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	now := r.now()
 	if op.Subject == "" || op.Issuer == "" || op.Client == "" || op.Runner == "" || op.Profile == "" || !now.Before(expiry) {
 		return AgentTicket{}, errors.New("invalid agent initiator")
 	}
 	pending := 0
-	for id, j := range r.jobs {
+	for _, j := range r.jobs {
 		if j.expired(now) {
-			delete(r.jobs, id)
+			r.expireLocked(j)
 			continue
 		}
 		if j.nodeID == "" {
@@ -146,7 +152,7 @@ func (r *AgentRuns) Start(op AgentInitiator, expiry time.Time) (AgentTicket, err
 	}
 	grant := AgentTicket{JobID: AgentJobPrefix + rand.Text(), Ticket: rand.Text(), Deadline: deadline, ExpiresAt: expiry}
 	r.slots++
-	r.jobs[grant.JobID] = &agentJob{initiator: op, ticket: sha256.Sum256([]byte(grant.Ticket)), deadline: deadline, expiresAt: expiry}
+	r.jobs[grant.JobID] = &agentJob{id: grant.JobID, initiator: op, ticket: sha256.Sum256([]byte(grant.Ticket)), deadline: deadline, expiresAt: expiry}
 	return grant, nil
 }
 
@@ -162,7 +168,7 @@ func (r *AgentRuns) created(s *Session, client string) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	j := r.jobs[id]
 	if j == nil || j.initiator.Client != client || j.expired(r.now()) || j.nodeID == "" && j.incarnation != "" {
 		return
@@ -237,14 +243,14 @@ func (r *AgentRuns) RegisterNode(ctx context.Context, p RunnerPrincipal, q Regis
 				parent.denied++
 			}
 		}
-		r.mu.Unlock()
+		r.unlock()
 	}
 	return v, err
 }
 
 func (r *AgentRuns) runnerJobLocked(runner, id string) *agentJob {
 	j := r.jobs[id]
-	if j == nil || j.initiator.Runner != runner || j.expired(r.now()) {
+	if j == nil || j.initiator.Runner != runner || r.expireIfDue(j) {
 		return nil
 	}
 	return j
@@ -266,7 +272,7 @@ func (j *agentJob) find(parentID NodeID, sid string) (parent, bound *agentNode) 
 
 func (r *AgentRuns) tryRegister(ctx context.Context, p RunnerPrincipal, q RegisterRequest, expected *agentDelivery) (NodeView, *agentDelivery, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	j := r.runnerJobLocked(p.Runner, q.JobID)
 	if j == nil {
 		return NodeView{}, nil, errRegistration
@@ -331,7 +337,8 @@ func (r *AgentRuns) bindLocked(ctx context.Context, j *agentJob, q RegisterReque
 			return NodeView{}, nil, errRegistration
 		}
 	}
-	if ctx.Err() != nil || j.expired(r.now()) || epoch != r.epoch() || !matchesWorker(s, j.initiator.Client) {
+	current, revision := r.policySnapshot()
+	if ctx.Err() != nil || j.expired(r.now()) || epoch != current || !matchesWorker(s, j.initiator.Client) {
 		return NodeView{}, nil, errRegistration
 	}
 	if bound != nil {
@@ -349,7 +356,7 @@ func (r *AgentRuns) bindLocked(ctx context.Context, j *agentJob, q RegisterReque
 
 	n := agentNode{
 		nodeID: NodeID(rand.Text()), index: len(j.nodes), sessionID: sid, incarnation: s.agentIncarnation,
-		profile: q.Profile, parent: parent,
+		profile: q.Profile, parent: parent, revision: revision,
 	}
 	if hash := s.agentAgreementHashLocked(); hash != "" && epoch != 0 && s.agentEpoch == epoch {
 		n.epoch, n.agreementVersion, n.agreementHash = epoch, s.Agreement.Version, hash
@@ -369,13 +376,16 @@ func (r *AgentRuns) bindLocked(ctx context.Context, j *agentJob, q RegisterReque
 		j.nodes = []*agentNode{&j.agentNode}
 	}
 	s.agentAttached = true
+	jobID, nodeID := j.id, n.nodeID
+	s.agentClose = func(reason string) { r.closeBranch(jobID, nodeID, reason) }
+	r.record(j, &n, "registered", "")
 	return n.view(q.JobID, j.nodeID), nil, nil
 }
 
 // Root recovers a lost registration reply. A reference is never a grant.
 func (r *AgentRuns) Root(runner, id string) (AgentRoot, bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	j := r.runnerJobLocked(runner, id)
 	if j == nil || j.nodeID == "" || r.refresh(j) == 0 {
 		return AgentRoot{}, false

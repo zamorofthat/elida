@@ -649,7 +649,7 @@ func (s *SQLiteStore) migrate() error {
 	CREATE INDEX IF NOT EXISTS idx_sdr_integrity_created_at ON sdr_integrity(created_at);
 	`
 
-	_, err := s.db.Exec(schema)
+	_, err := s.db.Exec(schema + agentEventSchema)
 	if err != nil {
 		return err
 	}

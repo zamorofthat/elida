@@ -101,7 +101,13 @@ func (m *Manager) PreflightTerms(s *Session, offer, permitted Terms) []LiveEvent
 func (m *Manager) checkTerms(s *Session, offer, permitted Terms, enforce, commit bool) []LiveEvent {
 	lock := m.termsLock(s.ID)
 	lock.Lock()
-	defer lock.Unlock()
+	var revoke func(string)
+	defer func() {
+		lock.Unlock()
+		if revoke != nil {
+			revoke("agreement_revoked")
+		}
+	}()
 	cur, ok := m.store.Get(s.ID)
 	if !ok || !cur.StartTime.Equal(s.StartTime) || !cur.IsActive() {
 		ev := LiveEvent{Type: "out_of_terms_call", Finding: "session_unavailable", Action: "audit"}
@@ -138,6 +144,9 @@ func (m *Manager) checkTerms(s *Session, offer, permitted Terms, enforce, commit
 		if fresh && commit && enforce && cur == s && s.State == Active && s.resumeCount == 0 && s.RequestCount <= 1 {
 			s.enforcedAgreement = a.Hash
 		} else if !enforce {
+			if s.enforcedAgreement != "" {
+				revoke = s.retireAgentLocked()
+			}
 			s.enforcedAgreement = ""
 		}
 		s.Agreement = a

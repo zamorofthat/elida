@@ -594,6 +594,8 @@ type Engine struct {
 	maxCaptureSize    int  // Max bytes to capture per request
 	auditMode         bool // If true, log but don't enforce (dry-run)
 	auditTransitions  uint64
+	agentRevision     uint64
+	onAgentReload     func()
 	observeRules      map[string]bool     // rule name -> observe-only (excluded from risk scoring)
 	ruleFrameworks    map[string][]string // rule name -> framework tags
 
@@ -967,8 +969,12 @@ func (e *Engine) ReloadConfig(cfg Config) {
 	// Compile tool call rules outside the lock
 	newToolRules := compileToolRules(cfg.Rules)
 
-	// Swap all state under the write lock
+	// Publish a new revision under the same lock used for local reservations.
 	e.mu.Lock()
+	e.agentRevision++
+	if notify := e.onAgentReload; notify != nil {
+		defer notify() // Release the policy lock before calling back into sessions.
+	}
 	defer e.mu.Unlock()
 
 	// Correlation is restart-only (Plan B D4): the control API's settings
@@ -1665,6 +1671,25 @@ func (e *Engine) ResponseScanRequirements() (blocking, buffer bool) {
 func (e *Engine) EnforcementEpoch() uint64 {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	return e.enforcementEpochLocked()
+}
+
+// SetAgentPolicyListener installs the process-local revocation hook at startup.
+func (e *Engine) SetAgentPolicyListener(notify func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onAgentReload = notify
+}
+
+// WithAgentPolicy pins both the enforcement epoch and the configuration
+// revision for a short, memory-only operation. Never call the engine inside it.
+func (e *Engine) WithAgentPolicy(visit func(epoch, revision uint64) error) error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return visit(e.enforcementEpochLocked(), e.agentRevision)
+}
+
+func (e *Engine) enforcementEpochLocked() uint64 {
 	if e.auditMode {
 		return 0
 	}

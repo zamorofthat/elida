@@ -44,6 +44,10 @@ func TestAgentRunEndToEnd(t *testing.T) {
 	}}
 	operator := enterpriseToken(t, a, "alice", "operator")
 	a.initSessionStore()
+	a.cfg.Storage.Enabled = true
+	a.cfg.Storage.Path = filepath.Join(dir, "runs.db")
+	a.initSQLiteStorage()
+	defer func() { _ = a.sqliteStore.Close() }()
 	a.policyEngine = policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce"})
 	defer a.shutdownToolLane(t.Context())
 	a.initProxy()
@@ -174,4 +178,15 @@ func TestAgentRunEndToEnd(t *testing.T) {
 	a.policyEngine.ReloadConfig(policy.Config{Enabled: true, Mode: "audit"})
 	a.policyEngine.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})
 	register("runner-token", childBody, 404)
+	var kinds string
+	if err := a.sqliteStore.DB().QueryRow(`SELECT group_concat(kind, ',' ORDER BY sequence)
+		FROM agent_events WHERE job_id=? AND root_id=? AND node_id=? AND parent_id=?`,
+		grant.JobID, root, child, root).Scan(&kinds); err != nil || kinds != "registered,closed" {
+		t.Fatal("expected one child registration and one revocation in history", err)
+	}
+	var reason string
+	if err := a.sqliteStore.DB().QueryRow(`SELECT reason FROM agent_events
+		WHERE job_id=? AND node_id=? AND kind='closed'`, grant.JobID, root).Scan(&reason); err != nil || reason != "policy_downgrade" {
+		t.Fatal("root policy downgrade absent from history", err)
+	}
 }

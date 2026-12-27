@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	"elida/internal/session"
 )
 
 // RetentionBatchSize is the most rows one retention statement deletes. The
@@ -19,8 +21,8 @@ const DefaultRetentionInterval = time.Hour
 // RetentionPolicy says how long stored records are kept. A period of zero or
 // less keeps that class of record forever.
 type RetentionPolicy struct {
-	// HistoryDays covers session records, voice session records, experiments and TTS
-	// request records.
+	// HistoryDays covers session records, voice sessions, agent runs,
+	// experiments and TTS requests.
 	HistoryDays int
 	// EventDays covers the event log, and with it the integrity roots
 	// computed over the events it removes.
@@ -34,6 +36,7 @@ func (p RetentionPolicy) Enabled() bool {
 
 // RetentionResult counts the rows one sweep removed.
 type RetentionResult struct {
+	AgentEvents    int64
 	Experiments    int64
 	Sessions       int64
 	VoiceSessions  int64
@@ -44,7 +47,7 @@ type RetentionResult struct {
 
 // Total is the number of rows removed across all tables.
 func (r RetentionResult) Total() int64 {
-	return r.Experiments + r.Sessions + r.VoiceSessions + r.TTSRequests + r.Events + r.IntegrityRoots
+	return r.AgentEvents + r.Experiments + r.Sessions + r.VoiceSessions + r.TTSRequests + r.Events + r.IntegrityRoots
 }
 
 // SweepRetention deletes every record older than the policy allows and
@@ -60,6 +63,14 @@ func (s *SQLiteStore) SweepRetention(ctx context.Context, policy RetentionPolicy
 	if policy.HistoryDays > 0 {
 		cutoff := now.AddDate(0, 0, -policy.HistoryDays)
 		var err error
+		// Limit by whole runs. Each node records one registration and at
+		// most one close, even when a runner retries or a branch is revoked.
+		const runsPerBatch = max(1, RetentionBatchSize/session.MaxAgentEventsPerRun)
+		if result.AgentEvents, err = s.deleteLimited(ctx,
+			`DELETE FROM agent_events WHERE job_id IN (
+				SELECT job_id FROM agent_events GROUP BY job_id HAVING MAX(occurred_at) < ? LIMIT ?)`, cutoff.UTC(), runsPerBatch); err != nil {
+			return result, fmt.Errorf("failed to sweep agent runs: %w", err)
+		}
 		if result.Experiments, err = s.deleteInBatches(ctx,
 			`DELETE FROM experiments WHERE seq IN (
 				SELECT seq FROM experiments WHERE recorded_at < ? LIMIT ?)`, cutoff.UTC()); err != nil {
@@ -97,9 +108,15 @@ func (s *SQLiteStore) SweepRetention(ctx context.Context, policy RetentionPolicy
 // deleteInBatches runs a delete whose two parameters are the cutoff and a row
 // limit until it has nothing left to remove.
 func (s *SQLiteStore) deleteInBatches(ctx context.Context, query string, cutoff time.Time) (int64, error) {
+	return s.deleteLimited(ctx, query, cutoff, RetentionBatchSize)
+}
+
+// A batch of fewer than limit deleted rows also contains fewer than
+// limit jobs, so the same termination check works for both units.
+func (s *SQLiteStore) deleteLimited(ctx context.Context, query string, cutoff time.Time, limit int64) (int64, error) {
 	var total int64
 	for {
-		res, err := s.db.ExecContext(ctx, query, cutoff, RetentionBatchSize)
+		res, err := s.db.ExecContext(ctx, query, cutoff, limit)
 		if err != nil {
 			return total, err
 		}
@@ -108,7 +125,7 @@ func (s *SQLiteStore) deleteInBatches(ctx context.Context, query string, cutoff 
 			return total, err
 		}
 		total += n
-		if n < RetentionBatchSize {
+		if n < limit {
 			return total, nil
 		}
 	}
@@ -201,6 +218,7 @@ func (s *SQLiteStore) RunRetention(ctx context.Context, policy RetentionPolicy, 
 func (s *SQLiteStore) sweepAndLog(ctx context.Context, policy RetentionPolicy) {
 	result, err := s.SweepRetention(ctx, policy)
 	attrs := []any{
+		"agent_events", result.AgentEvents,
 		"experiments", result.Experiments,
 		"sessions", result.Sessions,
 		"voice_sessions", result.VoiceSessions,

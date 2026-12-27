@@ -36,6 +36,17 @@ func storeError(id string, err error) error {
 	return fmt.Errorf("%w: %w", ErrSessionStore, err)
 }
 
+// Memory transitions already changed the stored pointer. Writing it again
+// after a revocation notice could overwrite a newer incarnation.
+func (m *Manager) persistTransition(s *Session) bool {
+	if store, ok := m.store.(*MemoryStore); ok {
+		cur, _ := store.Get(s.ID)
+		return cur == s
+	}
+	m.store.Put(s)
+	return true
+}
+
 // Apply the command to the latest committed copy, including accounting
 // updates. A WATCH retry must never act on a different lifetime or reverse
 // a competing lifecycle change. Only the committed attempt can signal live
@@ -44,7 +55,9 @@ func (m *Manager) changeSession(original *Session, apply func(*Session)) (*Sessi
 	store, ok := m.store.(dataPutter)
 	if !ok {
 		apply(original)
-		m.store.Put(original)
+		if !m.persistTransition(original) {
+			return nil, ErrSessionChanged
+		}
 		return original, nil
 	}
 

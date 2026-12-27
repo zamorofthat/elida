@@ -80,3 +80,17 @@ The root has depth 0. Maximum depth is 4, with up to 16 direct children per node
 Use `GET /control/agent-runs/{job_id}` with the initiating operator's OIDC identity or a site OIDC administrator. The static control key cannot read trees. Another operator receives the same 404 as for an unknown job.
 
 The response includes the job expiry and an array of nodes in registration order, parents first. Each node shows opaque node, root and parent references, profile, depth, lifecycle, permissions and counts. `children_allowed` counts distinct child attachments. `children_denied` counts refused registrations attributed to that parent. Neither count measures tool calls. Closed nodes lose their permissions. Session IDs, tickets, arguments and agreement hashes stay out of this view. An unredeemed job has an empty tree. Expired jobs disappear, and a fully closed tree can be reclaimed at capacity.
+
+## Revocation and recovery
+
+ELIDA rechecks the worker and every ancestor before accepting a delegation or committing a local policy decision. Killing, terminating, completing, timing out, removing or replacing a session closes its branch. Changing the named client, switching to WebSocket or losing an enforced agreement also retires the binding. Job expiry closes the entire tree. Eligibility ends at the deadline even if the periodic cleanup has yet to run.
+
+A parent kill leaves sibling branches and other jobs alone. It revokes descendants' delegated permissions without killing their separate inference streams or stopping external processes. An ordinary session resume can continue inference. To delegate again, start a fresh session with a new runner-generated ID under a live parent. A closed root needs a new job.
+
+Each policy reload invalidates pending decisions. If enforcement stays on, a live worker can request a fresh check. Switching through audit permanently invalidates earlier enforced bindings. No external tool runs in observe mode.
+
+## Lineage history
+
+With SQLite storage enabled, `agent_events` records each registration and closure once per node, up to 128 rows per job. Query by `job_id` and order by `sequence` to reconstruct the transitions. Concurrent writes can complete out of order. The rows contain opaque job, root, node and parent IDs, a bounded profile label, time, policy revision, event kind and closure reason. Custom profiles appear as `custom`. This table omits session IDs, operator identities, tokens, prompts, arguments and tool outputs. Ordinary proxy history and logs have their own capture settings.
+
+The history sweep uses `storage.retention_days` and deletes a job only when its newest event has aged out. A value of zero or less keeps history indefinitely. Disabling SQLite leaves only the in-memory tree. If a write fails, ELIDA logs the failure and the history may be incomplete. Revocation still applies. A restart discards every live binding and never restores permissions from stored evidence.

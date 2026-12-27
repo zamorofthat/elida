@@ -84,3 +84,31 @@ func TestStoreRefusesADatabaseFromANewerRelease(t *testing.T) {
 		t.Errorf("the refused database's schema version was changed to %d", got)
 	}
 }
+
+func TestLegacySchemaAddsAgentEvents(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a version 1 database with no lineage feature.
+	if _, err = db.DB().Exec("DROP TABLE IF EXISTS agent_events"); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	setUserVersion(t, path, 1)
+	reopened, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var count int
+	if err = reopened.DB().QueryRow("SELECT COUNT(*) FROM agent_events").Scan(&count); err != nil || count != 0 {
+		t.Fatal("expected empty agent history without enabling agent controls", err)
+	}
+	if userVersion(t, path) != SchemaVersion {
+		t.Fatal("wrong version after additive migration")
+	}
+}
