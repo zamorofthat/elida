@@ -198,3 +198,99 @@ func TestClaimSessionFindingsAcrossResume(t *testing.T) {
 		t.Fatal("an ending claimed the same finding twice")
 	}
 }
+
+func TestResumedCorrelationBelongsToNewEnding(t *testing.T) {
+	for _, source := range []string{"policy", "tools"} {
+		t.Run(source, func(t *testing.T) {
+			start := time.Now()
+			const id = "resumed-match"
+			var e *Engine
+			resumes := uint64(1)
+			resume := func(string) (time.Time, uint64) { return start, resumes }
+			if source == "policy" {
+				e = lockTestEngine(t, 1)
+				e.activeResume = resume
+				e.recordViolations(id, []Violation{lockInput("ev_a", start)})
+				e.recordViolations(id, []Violation{lockInput("ev_b", start.Add(time.Millisecond))})
+			} else {
+				cfg := toolLaneConfig(0, 64)
+				cfg.ActiveResume = resume
+				e = NewEngine(cfg)
+				defer func() {
+					if err := e.CloseToolLane(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}()
+				// Resume again before the worker can process either batch.
+				ready := make(chan struct{})
+				e.tools.beforeCategorize = func() { <-ready }
+				e.EvaluateToolCalls(id, credCall)
+				e.EvaluateToolCalls(id, credCall)
+				resumes++
+				close(ready)
+				flushLane(t, e)
+			}
+			matches := func(ending uint64) int {
+				t.Helper()
+				n := 0
+				if fs := e.ClaimSessionFindings(id, start, ending); fs != nil {
+					for _, v := range fs.Violations {
+						if v.Correlation != nil {
+							n++
+						}
+					}
+				}
+				return n
+			}
+			if matches(0) != 0 {
+				t.Error("kill claimed a correlation match from after resume")
+			}
+			e.ReleaseSession(id, start, 0)
+			if matches(1) != 1 || matches(1) != 0 {
+				t.Error("resumed match must be claimed once by the new ending")
+			}
+		})
+	}
+}
+
+func TestResumedSemanticDecisionAfterRetainedBlock(t *testing.T) {
+	for _, probability := range []float64{0.9, 0.6, 0.95} {
+		t.Run(fmt.Sprint(probability), func(t *testing.T) {
+			start := time.Now()
+			const id = "semantic-block"
+			var resumes uint64
+			e := NewEngine(Config{Enabled: true, Mode: "enforce",
+				ActiveResume: func(string) (time.Time, uint64) { return start, resumes },
+				RiskLadder:   RiskLadderConfig{Enabled: true, Thresholds: []RiskThreshold{{Score: 1, Action: ActionBlock}}},
+			})
+			record := func(decision string, p float64) {
+				e.RecordSemanticViolation(id, Violation{RuleName: "semantic_injection", SourceRole: "user",
+					Severity: SeverityWarning, Semantic: &SemanticEvidence{DecisionID: decision, Probability: p}})
+			}
+			record("first", 0.9)
+			before := e.ClaimSessionFindings(id, start, 0)
+			if before == nil || len(before.Violations) != 1 || !e.ReleaseSession(id, start, 0) {
+				t.Fatal("expected a retained block")
+			}
+			resumes++
+			record("weak", 0.4)
+			record("second", probability)
+			after := e.ClaimSessionFindings(id, start, resumes)
+			if after == nil || len(after.Violations) != 1 || after.Violations[0].Semantic.DecisionID != "second" ||
+				after.Violations[0].EventID == before.Violations[0].EventID || after.CurrentAction != string(ActionBlock) {
+				t.Fatal("missing fresh decision after a retained block")
+			}
+			live := e.GetFlaggedSession(id)
+			want := "first"
+			if probability > 0.9 {
+				want = "second"
+			}
+			if live.Violations[0].Semantic.DecisionID != want {
+				t.Fatal("claiming the resumed finding changed the strongest display decision")
+			}
+			if len(e.ClaimSessionFindings(id, start, resumes).Violations) != 0 {
+				t.Fatal("semantic event claimed twice")
+			}
+		})
+	}
+}

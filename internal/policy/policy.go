@@ -308,7 +308,10 @@ func (v Violation) ForSessionSave(start time.Time) bool {
 
 // FlaggedSession tracks a session that has policy violations
 type FlaggedSession struct {
-	generation      sessionGeneration // latest findings, including rules without a detector
+	generation sessionGeneration // latest findings, including rules without a detector
+	// A retained display decision can outrank every new decision after
+	// resume. Keep at most one unreported representative per such rule.
+	pendingSemantic map[string]Violation
 	SessionID       string            `json:"session_id"`
 	Violations      []Violation       `json:"violations"`
 	MaxSeverity     Severity          `json:"max_severity"`
@@ -533,16 +536,24 @@ func semanticOutranks(a, b Violation) bool {
 // describes a decision (severity, effective severity, description, source
 // role, message index, event ID, evidence flag, would-contribute points,
 // Semantic) taken from that decision together. Only Timestamp is not a
-// decision field: it stays "when the rule last fired", which the
-// session-end path relies on (enrichRecordFromPolicy). The full history is
-// FlaggedSession.SemanticDecisions.
-func mergeSemanticViolation(existing *Violation, v Violation) {
+// decision field: it records when the rule last fired. A resumed ending
+// claims its own representative even when the retained decision wins.
+func (fs *FlaggedSession) mergeSemanticViolation(existing *Violation, v Violation) {
 	lastFired := existing.Timestamp
 	if v.Timestamp.After(lastFired) {
 		lastFired = v.Timestamp
 	}
 	if semanticOutranks(v, *existing) {
+		delete(fs.pendingSemantic, v.RuleName)
 		*existing = v
+	} else if existing.EventID != v.EventID && (existing.reportedAtEnd ||
+		v.generation.newerThan(existing.generation.startedAt, existing.generation.resumeCount)) {
+		if fs.pendingSemantic == nil {
+			fs.pendingSemantic = make(map[string]Violation)
+		}
+		if pending, ok := fs.pendingSemantic[v.RuleName]; !ok || semanticOutranks(v, pending) {
+			fs.pendingSemantic[v.RuleName] = v
+		}
 	}
 	existing.Timestamp = lastFired
 }
@@ -1926,9 +1937,16 @@ func (e *Engine) recordViolations(sessionID string, violations []Violation) {
 		e.correlationDiscarded.Add(uint64(len(matches)))
 		return
 	}
+	e.recordMatchesLocked(sessionID, matches, violations[0].generation)
+}
+
+// recordMatchesLocked attributes a match to the batch that completed it,
+// even if the session resumed again while the correlator was running.
+func (e *Engine) recordMatchesLocked(sessionID string, matches []correlation.Match, generation sessionGeneration) {
 	matchViolations := make([]Violation, len(matches))
 	for i, m := range matches {
 		matchViolations[i] = e.matchViolationLocked(m)
+		matchViolations[i].generation = generation
 	}
 	e.recordViolationsLocked(sessionID, matchViolations, nil)
 }
@@ -2174,7 +2192,7 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 					if v.Semantic != nil {
 						// A semantic entry describes one decision, never a
 						// mix of two (see mergeSemanticViolation).
-						mergeSemanticViolation(existing, v)
+						flagged.mergeSemanticViolation(existing, v)
 						break
 					}
 					if v.Anomaly != nil || existing.Anomaly != nil || existing.reportedAtEnd {
@@ -2492,15 +2510,24 @@ func (e *Engine) ClaimSessionFindings(id string, start time.Time, resumes uint64
 		return nil
 	}
 	snapshot := fs.clone()
+	eligible := func(v Violation) bool {
+		return !v.generation.newerThan(start, resumes) && v.ForSessionSave(start)
+	}
 	keep := snapshot.Violations[:0]
 	for i, v := range snapshot.Violations {
-		if !v.generation.newerThan(start, resumes) && v.ForSessionSave(start) {
+		if eligible(v) {
 			keep = append(keep, v)
 			fs.Violations[i].reportedAtEnd = true
 		}
 	}
 	clear(snapshot.Violations[len(keep):])
 	snapshot.Violations = keep
+	for rule, v := range fs.pendingSemantic {
+		if eligible(v) {
+			snapshot.Violations = append(snapshot.Violations, v)
+			delete(fs.pendingSemantic, rule)
+		}
+	}
 	return snapshot
 }
 
@@ -2511,6 +2538,7 @@ func (e *Engine) ClaimSessionFindings(id string, start time.Time, resumes uint64
 // capture methods keep appending to and updating in place.
 func (fs *FlaggedSession) clone() *FlaggedSession {
 	c := *fs
+	c.pendingSemantic = nil // private to the engine until claimed
 	if fs.Violations != nil {
 		c.Violations = make([]Violation, len(fs.Violations))
 		copy(c.Violations, fs.Violations)
@@ -2728,6 +2756,7 @@ func (e *Engine) slimRetainedLocked(sessionID string, flagged *FlaggedSession) {
 	flagged.CapturedContent = nil
 	flagged.ViolationEvents = nil
 	flagged.SemanticDecisions = nil
+	flagged.pendingSemantic = nil
 	flagged.SemanticDecisionsDropped = 0
 	delete(e.seenSemanticEvents, sessionID)
 	delete(e.seenMatchEvents, sessionID)
