@@ -247,6 +247,10 @@ type SessionMetrics struct {
 	StartTime    time.Time
 	RequestTimes []time.Time // For rate calculation
 
+	// A late response can be evaluated after a kill has released the detector.
+	// Checked only when creating a detector. Nil for standalone evaluations.
+	IsActive func() bool `json:"-"`
+
 	// Token metrics
 	TokensIn  int64
 	TokensOut int64
@@ -1271,15 +1275,33 @@ func (e *Engine) evaluateCompoundAnomaly(rule Rule, metrics SessionMetrics) *Vio
 	// Get or create per-session detector
 	e.mu.Lock()
 	det, ok := e.detectors[metrics.SessionID]
-	if !ok {
+	if ok && det.startedAt.After(metrics.StartTime) {
+		e.mu.Unlock()
+		return nil // A newer session has already claimed this ID.
+	}
+	created := !ok || !det.startedAt.Equal(metrics.StartTime)
+	if created {
 		cfg := CompoundAnomalyConfig{}
 		if rule.ThresholdFloat > 0 {
 			cfg.CompoundThreshold = rule.ThresholdFloat
 		}
 		det = NewSessionDetector(cfg)
+		det.startedAt = metrics.StartTime
 		e.detectors[metrics.SessionID] = det
 	}
 	e.mu.Unlock()
+
+	// Check after publishing so a concurrent end either sees this entry or
+	// has already made the session inactive. Never call into a session while
+	// holding the policy lock, and only remove the detector we installed.
+	if created && metrics.IsActive != nil && !metrics.IsActive() {
+		e.mu.Lock()
+		if e.detectors[metrics.SessionID] == det {
+			delete(e.detectors, metrics.SessionID)
+		}
+		e.mu.Unlock()
+		return nil
+	}
 
 	// Feed the latest request time (content bytes handled separately via content path)
 	latest := metrics.RequestTimes[len(metrics.RequestTimes)-1]
@@ -2465,10 +2487,11 @@ func (e *Engine) RemoveFlaggedSession(sessionID string) {
 	}
 	// Tool batches still queued for this session instance are discarded.
 	e.endToolSessionLocked(sessionID)
+	delete(e.detectors, sessionID)
 	e.removeFlaggedLocked(sessionID)
 }
 
-// removeFlaggedLocked drops every per-session record. The caller holds mu.
+// removeFlaggedLocked drops flag and dedup state. The caller holds mu.
 func (e *Engine) removeFlaggedLocked(sessionID string) {
 	delete(e.flaggedSessions, sessionID)
 	delete(e.seenSemanticEvents, sessionID)
@@ -2501,8 +2524,18 @@ const MaxRetainedFlaggedSessions = 4096
 // It reports whether the entry was retained; false also covers a session
 // that was never flagged.
 func (e *Engine) ReleaseFlaggedSession(sessionID string) bool {
+	return e.ReleaseSession(sessionID, time.Time{})
+}
+
+// ReleaseSession applies the same retention rule as ReleaseFlaggedSession.
+// Detector state is disposable even for retained blocks and unflagged sessions.
+// A delayed export must not discard a replacement session's detector.
+func (e *Engine) ReleaseSession(sessionID string, start time.Time) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if det := e.detectors[sessionID]; det != nil && (start.IsZero() || det.startedAt.Equal(start)) {
+		delete(e.detectors, sessionID)
+	}
 	if e.correlation != nil {
 		e.correlation.Forget(sessionID)
 	}

@@ -41,6 +41,9 @@ type BurstSummary struct {
 // SessionDetector tracks per-session state for adaptive CUSUM + compound scoring.
 // All updates are O(1) time. Total state is ~2KB per session.
 type SessionDetector struct {
+	// Immutable instance identity. A session ID may be reused before export ends.
+	startedAt time.Time
+
 	// Rate tracking (adaptive CUSUM)
 	emaRate     float64
 	cusumHigh   float64

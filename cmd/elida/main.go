@@ -455,11 +455,22 @@ func (a *app) initPanel() {
 }
 
 func (a *app) initSessionEndCallback() {
-	if !a.cfg.Storage.Enabled && !a.cfg.Telemetry.Enabled && !a.cfg.OCSF.Enabled && a.fingerprinter == nil && !a.cfg.Decision.Enabled {
+	export := a.cfg.Storage.Enabled || a.cfg.Telemetry.Enabled || a.cfg.OCSF.Enabled || a.fingerprinter != nil || a.cfg.Decision.Enabled
+	// Startup wires this callback before it constructs the policy engine.
+	if !export && !a.cfg.Policy.Enabled {
 		return
 	}
 
 	a.manager.SetSessionEndCallback(func(sess *session.Session) {
+		// Release even when history and telemetry are off. With exports enabled,
+		// keep evidence available until persistence and export have finished.
+		if a.policyEngine != nil {
+			defer a.policyEngine.ReleaseSession(sess.ID, sess.StartTime)
+		}
+		if !export {
+			return
+		}
+
 		// Release the session from the semantic runner first, so a late
 		// async result is dropped rather than recorded onto a session whose
 		// record is being built below.
@@ -520,16 +531,6 @@ func (a *app) initSessionEndCallback() {
 		}
 		integrity := a.persistToSQLite(&record, &snap)
 		a.exportToTelemetry(&record, &snap, endTime, integrity)
-
-		// Persistence and export have taken their snapshots. Let go
-		// of the session: its flagged entry, events and semantic dedup set
-		// would otherwise live for the whole process (alongside Unbind
-		// above, which releases the runner's side). A session at block or
-		// terminate is retained (bounded), so a client reusing its ID still
-		// meets that action; see policy.Engine.ReleaseFlaggedSession.
-		if a.policyEngine != nil {
-			a.policyEngine.ReleaseFlaggedSession(sess.ID)
-		}
 	})
 }
 

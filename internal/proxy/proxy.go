@@ -1072,6 +1072,15 @@ func (p *Proxy) evaluatePolicy(sess *session.Session, method, path string, reque
 		Duration:     sess.Duration(),
 		IdleTime:     sess.IdleTime(),
 		StartTime:    snap.StartTime,
+		IsActive: func() bool {
+			// A Redis-backed request can hold a still-active copy after a kill.
+			select {
+			case <-sess.KillChan():
+				return false
+			default:
+				return sess.IsActive()
+			}
+		},
 		RequestTimes: sess.GetRequestTimes(),
 		// Token ceilings limit what the provider processes anew. Prompt
 		// tokens served from its cache are re-sent on every request of an
