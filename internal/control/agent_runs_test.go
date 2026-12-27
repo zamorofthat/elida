@@ -91,9 +91,11 @@ func TestAgentRunVisibility(t *testing.T) {
 	}
 	s.TouchAndRecord(1, "test")
 	s.BeginAgentChat()(true)
-	root, ok := runs.Register(t.Context(), "local", grant.JobID, grant.Ticket, raw)
-	if !ok {
-		t.Fatal("root")
+	root, err := runs.RegisterNode(t.Context(), session.RunnerPrincipal{Runner: "local"}, session.RegisterRequest{
+		JobID: grant.JobID, Ticket: grant.Ticket, SessionID: raw,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	for _, token := range []string{"unassigned", "viewer", "approver", "admin-key", "expired", ""} {
 		w := opRequest(h, token, "GET", path, "", "")
@@ -105,7 +107,7 @@ func TestAgentRunVisibility(t *testing.T) {
 	for _, token := range []string{"operator", "admin"} {
 		w := opRequest(h, token, "GET", path, "", "")
 		body := w.Body.String()
-		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(body, root.NodeID) || !strings.Contains(body, "supervisor") {
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(body, string(root.NodeID)) || !strings.Contains(body, "supervisor") {
 			t.Errorf("no tree for %s: %d", token, w.Code)
 		}
 		for _, sensitive := range []string{grant.Ticket, raw, "session_id", "agreement", "arguments", "person-operator", "sensitive"} {
@@ -116,6 +118,17 @@ func TestAgentRunVisibility(t *testing.T) {
 		if opRequest(h, token, "POST", path, "", "").Code != 403 {
 			t.Fatal("accepted write")
 		}
+	}
+	if !m.Kill(s.ID) {
+		t.Fatal("kill root")
+	}
+	closed := opRequest(h, "operator", "GET", path, "", "")
+	var tree session.RunView
+	if closed.Code != 200 || json.Unmarshal(closed.Body.Bytes(), &tree) != nil || len(tree.Nodes) != 1 || tree.Nodes[0].Lifecycle != "closed" {
+		t.Fatal("missing closed node")
+	}
+	if permissions := tree.Nodes[0].Permissions; permissions == nil || len(permissions) != 0 {
+		t.Fatal("closed node must return an empty permissions array")
 	}
 	otherIssuer := New(store, m, WithOIDC(jobLogin{}), WithAgentRuns(runs, "other", runners))
 	defer otherIssuer.StopStreams()

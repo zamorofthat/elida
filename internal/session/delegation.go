@@ -60,6 +60,7 @@ func (n *agentNode) view(job string, root NodeID) NodeView {
 	v := NodeView{
 		JobID: job, NodeID: n.nodeID, RootID: root, Profile: n.profile,
 		Depth: n.depth, Lifecycle: "active", Allowed: n.children, Denied: n.denied,
+		Permissions: []NodePermission{},
 	}
 	if n.parent != nil {
 		v.ParentID = n.parent.nodeID

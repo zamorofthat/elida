@@ -109,6 +109,16 @@ func TestRunnerIsolation(t *testing.T) {
 		call("POST", "/v1/nodes", token, body, 401)
 	}
 	call("POST", "/v1/nodes", "secret", strings.Replace(body, "{", `{"parent":"x",`, 1), 400)
+	for _, invalid := range []string{
+		`{"job_id":"job","session_id":"job.chat"}`,
+		`{"job_id":"job","session_id":"job.chat","parent_id":"p"}`,
+		`{"job_id":"job","ticket":"t"}`,
+		`{"session_id":"job.chat","ticket":"t"}`,
+		`{"job_id":"job","session_id":"job.chat","ticket":"t","parent_id":"p","profile":"reader"}`,
+		`{"job_id":"job","session_id":"job.chat","ticket":"t","parent_id":null}`,
+	} {
+		call("POST", "/v1/nodes", "secret", invalid, 400)
+	}
 	call("POST", "/v1/nodes", "another", body, 404)
 	got := call("POST", "/v1/nodes", "secret", body, 201)
 	call("POST", "/v1/nodes", "secret", body, 404)
