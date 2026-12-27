@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"elida/internal/policy"
@@ -43,84 +44,50 @@ func TestLineageCannotRebind(t *testing.T) {
 	}
 }
 
-func liveBinding(t *testing.T, m *Manager, node NodeView) Binding {
-	t.Helper()
-	b, err := m.AgentBinding(RunnerPrincipal{Runner: "local"}, node.JobID, node.NodeID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
-
-func checkCommit(t *testing.T, m *Manager, b Binding, allowed bool) {
-	t.Helper()
-	calls := 0
-	err := m.CommitIfLive(b, func() error { calls++; return nil })
-	if (err == nil) != allowed || (calls == 1) != allowed || calls > 1 {
-		t.Fatalf("allowed=%t, error=%v calls=%d", allowed, err, calls)
-	}
-}
-
-func requireCanceled(t *testing.T, b Binding) {
-	t.Helper()
-	select {
-	case <-b.Done():
-	default:
-		t.Fatal("revocation notice missing")
-	}
-}
-
 func TestLineageRevokeBranch(t *testing.T) {
 	m, r, _ := newTestRuns(t)
 	root := supervisor(t, m, workerTerms())
 	researcher := attachWorker(t, m, childRequest(t, m, root, "research", "researcher"))
-	reader := attachWorker(t, m, childRequest(t, m, researcher, "read", "reader"))
-	writer := attachWorker(t, m, childRequest(t, m, root, "draft", "writer"))
+	readerReq := childRequest(t, m, researcher, "read", "reader")
+	reader := attachWorker(t, m, readerReq)
+	writerReq := childRequest(t, m, root, "draft", "writer")
+	writer := attachWorker(t, m, writerReq)
 	other := supervisor(t, m, workerTerms())
-	parent, child, sibling, unrelated := liveBinding(t, m, researcher), liveBinding(t, m, reader), liveBinding(t, m, writer), liveBinding(t, m, other)
-	if _, err := m.AgentBinding(RunnerPrincipal{Runner: "other"}, reader.JobID, reader.NodeID); err == nil {
-		t.Fatal("wrong runner")
-	}
-	if scope := child.Permissions(); len(scope) != 1 || scope[0].Tool != "catalog.read" {
-		t.Fatal("reader scope")
-	}
-	checkCommit(t, m, child, true)
+	pending := childRequest(t, m, reader, "subreader", "reader")
 	id := NamedSessionID("dev", root.JobID+".research", "")
 	if !m.Kill(id) {
 		t.Fatal("kill")
 	}
-	for _, b := range []Binding{parent, child} {
-		requireCanceled(t, b)
-		checkCommit(t, m, b, false)
-	}
-	for _, b := range []Binding{sibling, unrelated} {
-		checkCommit(t, m, b, true)
-	}
+	denyWorker(t, m, pending)
+	denyWorker(t, m, readerReq)
 	if !m.Resume(id) {
 		t.Fatal("resume failed")
 	}
-	checkCommit(t, m, child, false)
-	if _, err := m.AgentBinding(RunnerPrincipal{Runner: "local"}, reader.JobID, reader.NodeID); err == nil {
-		t.Fatal("restored descendant")
+	denyWorker(t, m, pending)
+	denyWorker(t, m, readerReq)
+	if attachWorker(t, m, writerReq).NodeID != writer.NodeID {
+		t.Fatal("sibling lost registration")
 	}
-	active, _ := m.store.Get(NamedSessionID("dev", root.JobID+".read", ""))
+	attachWorker(t, m, childRequest(t, m, other, "independent", "reader"))
+	active, _ := m.store.Get(NamedSessionID("dev", readerReq.SessionID, ""))
 	if !active.IsActive() {
 		t.Fatal("revocation killed a separate inference session")
 	}
 	view, _ := r.Inspect(root.JobID, "issuer", "operator", false)
-	if len(view.Nodes) != 4 || view.Nodes[2].Lifecycle != "closed" || len(view.Nodes[2].Permissions) != 0 || view.Nodes[3].Lifecycle != "active" {
+	if len(view.Nodes) != 4 || view.Nodes[1].Lifecycle != "closed" || view.Nodes[2].Lifecycle != "closed" || len(view.Nodes[2].Permissions) != 0 || view.Nodes[3].Lifecycle != "active" {
 		t.Fatal("wrong subtree")
 	}
 }
 
 func TestLineageLifetime(t *testing.T) {
-	for _, action := range []string{"direct-kill", "terminate", "manager-terminate", "complete", "timeout", "delete", "replace", "expired", "sweep", "restart", "agreement", "websocket", "client", "invalid"} {
+	for _, action := range []string{"direct-kill", "terminate", "manager-terminate", "complete", "timeout", "delete", "replace", "expired", "sweep", "restart", "agreement", "websocket", "client"} {
 		t.Run(action, func(t *testing.T) {
 			m, r, now := newTestRuns(t)
 			root := supervisor(t, m, workerTerms())
-			b := liveBinding(t, m, root)
+			req := childRequest(t, m, root, "next", "reader")
 			id := NamedSessionID("dev", root.JobID+".root", "")
 			s, _ := m.store.Get(id)
+			incarnation := s.agentIncarnation
 			switch action {
 			case "direct-kill":
 				s.Kill()
@@ -141,37 +108,28 @@ func TestLineageLifetime(t *testing.T) {
 			case "replace":
 				m.store.Delete(id)
 				next := workerChat(t, m, root.JobID+".root", "dev", workerTerms(), "enforce")
-				if next.agentIncarnation == "" || next.agentIncarnation == b.incarnation {
+				if next.agentIncarnation == "" || next.agentIncarnation == incarnation {
 					t.Fatal("reused incarnation")
 				}
 			case "websocket":
 				s.SetWebSocket()
-				requireCanceled(t, b)
 			case "client":
 				s.SetMetadata("client", "other")
 				s.SetMetadata("client", "dev")
-				requireCanceled(t, b)
 			case "sweep":
 				*now = now.Add(time.Hour)
 				r.expireJobs()
-				requireCanceled(t, b)
 			case "expired":
 				*now = now.Add(time.Hour)
 			case "restart":
 				restarted, _, _ := newTestRuns(t)
-				checkCommit(t, restarted, b, false)
-				checkCommit(t, m, b, true)
+				denyWorker(t, restarted, req)
+				attachWorker(t, m, req)
 				return
 			case "agreement":
 				m.ObserveTerms(s, s.Agreement.Terms, s.Agreement.Terms)
-			case "invalid":
-				checkCommit(t, m, Binding{}, false)
-				b.revision++
-				checkCommit(t, m, b, false)
-				return
 			}
-			checkCommit(t, m, b, false)
-			requireCanceled(t, b)
+			denyWorker(t, m, req)
 			if _, ok := r.Root("local", root.JobID); ok {
 				t.Fatal("root recovered")
 			}
@@ -194,7 +152,6 @@ func TestLineageKillRacesRegistration(t *testing.T) {
 				return nil
 			})
 			root := supervisor(t, m, workerTerms())
-			b := liveBinding(t, m, root)
 			req := childRequest(t, m, root, "child", "reader")
 			id := NamedSessionID("dev", root.JobID+".root", "")
 			killed := make(chan bool, 1)
@@ -207,7 +164,6 @@ func TestLineageKillRacesRegistration(t *testing.T) {
 			if first == "kill" {
 				go kill()
 				<-entered
-				requireCanceled(t, b)
 				register()
 			} else {
 				go register()
@@ -218,8 +174,6 @@ func TestLineageKillRacesRegistration(t *testing.T) {
 			if !<-killed || (<-registered == nil) != (first == "registration") {
 				t.Fatal("transition order")
 			}
-			requireCanceled(t, b)
-			checkCommit(t, m, b, false)
 			denyWorker(t, m, req)
 			view, ok := r.Inspect(root.JobID, "issuer", "operator", false)
 			if !ok || len(view.Nodes) == 0 {
@@ -234,24 +188,16 @@ func TestLineageKillRacesRegistration(t *testing.T) {
 	}
 }
 
-func TestLineageCommitBoundary(t *testing.T) {
+func TestLineageHistoryFailureCannotRestoreBranch(t *testing.T) {
 	m, r, _ := newTestRuns(t)
 	root := supervisor(t, m, workerTerms())
-	child := attachWorker(t, m, childRequest(t, m, root, "child", "reader"))
-	b := liveBinding(t, m, child)
-	scope := b.Permissions()
-	scope[0].Tool = "draft.create"
-	if b.Permissions()[0].Tool != "catalog.read" {
-		t.Fatal("mutable binding")
+	req := childRequest(t, m, root, "child", "reader")
+	attachWorker(t, m, req)
+	r.SetEventSink(func([]AgentEvent) error { return errors.New("write failed") })
+	if !m.Kill(NamedSessionID("dev", root.JobID+".root", "")) {
+		t.Fatal("kill failed")
 	}
-	var failed = errors.New("reservation failed")
-	if err := m.CommitIfLive(b, func() error { return failed }); !errors.Is(err, failed) {
-		t.Fatal("lost callback error")
-	}
-	r.SetEventSink(func([]AgentEvent) error { return failed })
-	holdCommit(t, m, b, func() { m.Kill(NamedSessionID("dev", root.JobID+".root", "")) })
-	requireCanceled(t, b)
-	checkCommit(t, m, b, false)
+	denyWorker(t, m, req)
 }
 
 func TestLineageStaleControlCannotReplaceSuccessor(t *testing.T) {
@@ -271,83 +217,92 @@ func TestLineageStaleControlCannotReplaceSuccessor(t *testing.T) {
 	}
 }
 
-// Pause only this test callback to place a competing transition inside the reservation.
-func holdCommit(t *testing.T, m *Manager, b Binding, change func()) {
-	t.Helper()
-	entered, release, transition := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	result := make(chan error, 1)
-	go func() { result <- m.CommitIfLive(b, func() error { close(entered); <-release; return nil }) }()
-	select {
-	case <-entered:
-	case err := <-result:
-		t.Fatalf("commit never entered: %v", err)
+func TestLineageStaleEndCannotReportSuccessor(t *testing.T) {
+	for _, action := range []string{"complete", "timeout", "drain"} {
+		t.Run(action, func(t *testing.T) {
+			m, r, _ := newTestRuns(t)
+			root := supervisor(t, m, workerTerms())
+			id := NamedSessionID("dev", root.JobID+".root", "")
+			next := NewSession(id, "successor", "")
+			reported := 0
+			m.SetSessionEndCallback(func(*Session) { reported++ })
+			// A write can finish after a newer lifetime has taken this ID.
+			r.SetEventSink(func([]AgentEvent) error { m.store.Put(next); return nil })
+			switch action {
+			case "complete":
+				m.Complete(id)
+			case "timeout":
+				m.timeout = -time.Second
+				m.checkTimeouts()
+			case "drain":
+				if got := m.DrainActiveSessions(); got != 0 {
+					t.Errorf("counted %d stale sessions", got)
+				}
+			}
+			if cur, _ := m.store.Get(id); cur != next || !cur.IsActive() || reported != 0 {
+				t.Fatal("stale transition overwrote or reported a reused ID")
+			}
+			m.Complete(id)
+			if reported != 1 {
+				t.Fatal("lost actual successor end")
+			}
+		})
 	}
-	started := make(chan struct{})
-	go func() { close(started); change(); close(transition) }()
-	<-started
-	select {
-	case <-transition:
-		close(release)
-		t.Fatal("transition overtook the reservation")
-	default:
-	}
-	close(release)
-	if err := <-result; err != nil {
-		t.Fatal(err)
-	}
-	<-transition
 }
 
-func TestLineageAgreementRevocation(t *testing.T) {
-	for _, mode := range []string{"audit", "enforce"} {
-		for _, first := range []string{"reload", "commit"} {
-			t.Run(mode+"/"+first, func(t *testing.T) {
+func TestLineagePendingParentRevocation(t *testing.T) {
+	for _, action := range []string{"kill", "reload", "audit", "before-notice"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
 				m, r, _ := newTestRuns(t)
 				engine := policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce"})
 				r.TrackPolicy(engine)
 				root := supervisor(t, m, workerTerms())
-				b := liveBinding(t, m, root)
-				reload := func() { engine.ReloadConfig(policy.Config{Enabled: true, Mode: mode}) }
-				if first == "reload" {
-					reload()
-				} else {
-					holdCommit(t, m, b, reload)
+				parent := attachWorker(t, m, childRequest(t, m, root, "research", "researcher"))
+				req := RegisterRequest{JobID: root.JobID, SessionID: root.JobID + ".pending", ParentID: parent.NodeID, Profile: "reader"}
+				s, err := m.AcquireWithClient(NamedSessionID("dev", req.SessionID, ""), "small", "", "dev")
+				if err != nil {
+					t.Fatal(err)
 				}
-				requireCanceled(t, b)
-				engine.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})
-				checkCommit(t, m, b, false)
-				if mode == "audit" {
-					if _, ok := r.Root("local", root.JobID); ok {
-						t.Fatal("audit restored root")
-					}
+				s.TouchAndRecord(1, "small")
+				m.CheckTerms(s, workerTerms(), workerTerms(), true)
+				finish := s.BeginAgentChat()
+				result := make(chan error, 1)
+				go func() {
+					_, attachErr := m.RegisterNode(t.Context(), RunnerPrincipal{Runner: "local"}, req)
+					result <- attachErr
+				}()
+				synctest.Wait()
+				if len(result) != 0 {
+					t.Fatal("child did not wait for delivery")
+				}
+				switch action {
+				case "kill":
+					m.Kill(NamedSessionID("dev", root.JobID+".root", ""))
+				case "before-notice":
+					// Delay the listener until after the delivery completes. The
+					// final check must reject a stale revision on its own.
+					engine.SetAgentPolicyListener(nil)
+					engine.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})
+				case "reload":
+					engine.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})
+				case "audit":
+					engine.ReloadConfig(policy.Config{Enabled: true, Mode: "audit"})
+				}
+				synctest.Wait()
+				if action != "before-notice" && len(result) == 0 {
+					t.Error("pending child still waiting after parent revocation")
+				}
+				finish(true)
+				if err = <-result; err == nil {
+					t.Fatal("stale registration succeeded")
+				}
+				if action == "reload" || action == "before-notice" {
+					attachWorker(t, m, req)
 				} else {
-					checkCommit(t, m, liveBinding(t, m, root), true)
+					denyWorker(t, m, req)
 				}
 			})
-		}
+		})
 	}
-}
-
-// A reload publishes its revision before asynchronous work can observe
-// cancellation. Even in that window a stale reservation must fail.
-func TestLineageReloadBeforeNotice(t *testing.T) {
-	m, r, _ := newTestRuns(t)
-	engine := policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce"})
-	r.TrackPolicy(engine)
-	root := supervisor(t, m, workerTerms())
-	old := liveBinding(t, m, root)
-	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	engine.SetAgentPolicyListener(func() {
-		close(entered)
-		<-release
-	})
-	go func() {
-		engine.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})
-		close(finished)
-	}()
-	<-entered
-	defer func() { close(release); <-finished }()
-	checkCommit(t, m, old, false)
-	requireCanceled(t, old)
-	checkCommit(t, m, liveBinding(t, m, root), true)
 }

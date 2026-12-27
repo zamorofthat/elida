@@ -1,8 +1,6 @@
 package storage
 
 import (
-	"context"
-
 	"elida/internal/session"
 )
 
@@ -23,6 +21,7 @@ CREATE TABLE IF NOT EXISTS agent_events (
 	PRIMARY KEY (job_id, sequence)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS agent_events_by_job_time ON agent_events(job_id, occurred_at);
+CREATE INDEX IF NOT EXISTS agent_events_by_time ON agent_events(occurred_at, job_id);
 `
 
 // AppendAgentEvents writes the transitions from one registry operation together.
@@ -47,10 +46,4 @@ func (s *SQLiteStore) AppendAgentEvents(events []session.AgentEvent) error {
 		}
 	}
 	return tx.Commit()
-}
-
-// DeleteAgentRun removes a whole historical run without affecting live sessions.
-func (s *SQLiteStore) DeleteAgentRun(ctx context.Context, jobID string) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM agent_events WHERE job_id = ?", jobID)
-	return err
 }

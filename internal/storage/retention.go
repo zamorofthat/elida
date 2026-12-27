@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
-
-	"elida/internal/session"
 )
 
 // RetentionBatchSize is the most rows one retention statement deletes. The
@@ -63,12 +61,7 @@ func (s *SQLiteStore) SweepRetention(ctx context.Context, policy RetentionPolicy
 	if policy.HistoryDays > 0 {
 		cutoff := now.AddDate(0, 0, -policy.HistoryDays)
 		var err error
-		// Limit by whole runs. Each node records one registration and at
-		// most one close, even when a runner retries or a branch is revoked.
-		const runsPerBatch = max(1, RetentionBatchSize/session.MaxAgentEventsPerRun)
-		if result.AgentEvents, err = s.deleteLimited(ctx,
-			`DELETE FROM agent_events WHERE job_id IN (
-				SELECT job_id FROM agent_events GROUP BY job_id HAVING MAX(occurred_at) < ? LIMIT ?)`, cutoff.UTC(), runsPerBatch); err != nil {
+		if result.AgentEvents, err = s.sweepAgentEvents(ctx, cutoff.UTC()); err != nil {
 			return result, fmt.Errorf("failed to sweep agent runs: %w", err)
 		}
 		if result.Experiments, err = s.deleteInBatches(ctx,
@@ -108,15 +101,9 @@ func (s *SQLiteStore) SweepRetention(ctx context.Context, policy RetentionPolicy
 // deleteInBatches runs a delete whose two parameters are the cutoff and a row
 // limit until it has nothing left to remove.
 func (s *SQLiteStore) deleteInBatches(ctx context.Context, query string, cutoff time.Time) (int64, error) {
-	return s.deleteLimited(ctx, query, cutoff, RetentionBatchSize)
-}
-
-// A batch of fewer than limit deleted rows also contains fewer than
-// limit jobs, so the same termination check works for both units.
-func (s *SQLiteStore) deleteLimited(ctx context.Context, query string, cutoff time.Time, limit int64) (int64, error) {
 	var total int64
 	for {
-		res, err := s.db.ExecContext(ctx, query, cutoff, limit)
+		res, err := s.db.ExecContext(ctx, query, cutoff, RetentionBatchSize)
 		if err != nil {
 			return total, err
 		}
@@ -125,7 +112,7 @@ func (s *SQLiteStore) deleteLimited(ctx context.Context, query string, cutoff ti
 			return total, err
 		}
 		total += n
-		if n < limit {
+		if n < RetentionBatchSize {
 			return total, nil
 		}
 	}
@@ -235,5 +222,56 @@ func (s *SQLiteStore) sweepAndLog(ctx context.Context, policy RetentionPolicy) {
 		slog.Error("retention sweep failed; it will run again at the next interval", append(attrs, "error", err)...)
 	case result.Total() > 0:
 		slog.Info("retention sweep removed expired records", attrs...)
+	}
+}
+
+// Retain the exact database timestamp as the cursor. An entire job is
+// checked at once, so equal (time, job) pairs can straddle a page safely.
+const agentEventPage = `SELECT CAST(occurred_at AS TEXT), job_id FROM agent_events
+	WHERE (occurred_at, job_id) > (?, ?) AND occurred_at < ?
+	ORDER BY occurred_at, job_id LIMIT ?`
+
+// Each page visits only older rows, including those of still-live runs.
+// Advance past them even if no deletion was possible. Release the store's
+// single connection between the page read and each atomic job deletion.
+func (s *SQLiteStore) sweepAgentEvents(ctx context.Context, cutoff time.Time) (int64, error) {
+	var total int64
+	var stamp, job string
+	for {
+		rows, err := s.db.QueryContext(ctx, agentEventPage, stamp, job, cutoff, RetentionBatchSize)
+		if err != nil {
+			return total, err
+		}
+		candidates := make(map[string]struct{})
+		count := 0
+		for rows.Next() {
+			if err = rows.Scan(&stamp, &job); err != nil {
+				_ = rows.Close()
+				return total, err
+			}
+			candidates[job] = struct{}{}
+			count++
+		}
+		if err = rows.Err(); err != nil {
+			return total, err
+		}
+		for id := range candidates {
+			// Recheck under the same statement that deletes the run. A
+			// newer event may have arrived since the candidate was read.
+			res, deleteErr := s.db.ExecContext(ctx, `DELETE FROM agent_events
+				WHERE job_id = ?1 AND NOT EXISTS (
+					SELECT 1 FROM agent_events WHERE job_id = ?1 AND occurred_at >= ?2)`, id, cutoff)
+			if deleteErr != nil {
+				return total, deleteErr
+			}
+			n, affectedErr := res.RowsAffected()
+			if affectedErr != nil {
+				return total, affectedErr
+			}
+			total += n
+		}
+		if count < RetentionBatchSize {
+			return total, nil
+		}
 	}
 }

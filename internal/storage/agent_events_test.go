@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -116,12 +117,9 @@ func TestAgentEventRedactionAndRetention(t *testing.T) {
 	if err != nil || res.AgentEvents != 2 || res.Total() != 2 {
 		t.Fatalf("retention: %+v %v", res, err)
 	}
-	if err = store.DeleteAgentRun(t.Context(), second.JobID); err != nil {
-		t.Fatal(err)
-	}
 	var left int
-	if err = store.db.QueryRow("SELECT COUNT(*) FROM agent_events").Scan(&left); err != nil || left != 0 {
-		t.Fatal("partial deletion", err)
+	if err = store.db.QueryRow("SELECT COUNT(*) FROM agent_events WHERE job_id=?", second.JobID).Scan(&left); err != nil || left != 2 {
+		t.Fatal("recent run lost history", err)
 	}
 }
 
@@ -138,5 +136,70 @@ func TestAgentEventBatchRollback(t *testing.T) {
 	var total int
 	if err = store.db.QueryRow("SELECT COUNT(*) FROM agent_events").Scan(&total); err != nil || total != 0 {
 		t.Fatal("partial batch committed", err)
+	}
+}
+
+func TestAgentEventRetentionPages(t *testing.T) {
+	store, err := NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Now().UTC()
+	old := now.AddDate(0, 0, -5)
+	var events []session.AgentEvent
+	// Cross a page boundary with identical event times. Some jobs span
+	// the cutoff and arrive out of order, while the rest age out together.
+	for i := 0; i < RetentionBatchSize+7; i++ {
+		ev := session.AgentEvent{JobID: fmt.Sprintf("ar_%04d", i), RootID: "root", NodeID: "root", Profile: "reader", Kind: "closed", Sequence: 2, At: old}
+		if i%2 == 0 {
+			ev.At = now
+		}
+		events = append(events, ev)
+		ev.Sequence, ev.Kind, ev.At = 1, "registered", old
+		events = append(events, ev)
+	}
+	if err = store.AppendAgentEvents(events); err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.SweepRetention(t.Context(), RetentionPolicy{HistoryDays: 2})
+	if err != nil || res.AgentEvents != int64(2*((RetentionBatchSize+7)/2)) {
+		t.Fatalf("whole-job retention: %+v %v", res, err)
+	}
+	var retained, partial int
+	if err = store.DB().QueryRow(`SELECT count(*),sum(n!=2) FROM (SELECT count(*) AS n FROM agent_events GROUP BY job_id)`).Scan(&retained, &partial); err != nil || partial != 0 || retained != (RetentionBatchSize+8)/2 {
+		t.Fatalf("retained %d partial %d: %v", retained, partial, err)
+	}
+	res, err = store.SweepRetention(t.Context(), RetentionPolicy{HistoryDays: 2})
+	if err != nil || res.AgentEvents != 0 {
+		t.Fatal("repeat sweep deleted live events", err)
+	}
+}
+
+func TestAgentEventRetentionSeek(t *testing.T) {
+	store, err := NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	rows, err := store.db.Query("EXPLAIN QUERY PLAN "+agentEventPage, "", "", time.Now().UTC(), RetentionBatchSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err = rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan += detail + "\n"
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "SEARCH agent_events") || !strings.Contains(plan, "agent_events_by_time") || strings.Contains(plan, "TEMP B-TREE") {
+		t.Fatalf("expected an indexed time range without a sort, got %s", plan)
 	}
 }

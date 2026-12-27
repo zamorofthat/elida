@@ -87,23 +87,47 @@ func TestStoreRefusesADatabaseFromANewerRelease(t *testing.T) {
 
 func TestLegacySchemaAddsAgentEvents(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.db")
-	db, err := NewSQLiteStore(path)
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate a version 1 database with no lineage feature.
-	if _, err = db.DB().Exec("DROP TABLE IF EXISTS agent_events"); err != nil {
+	// Seed the sessions table independently of today's migration, using
+	// the version 1 layout from before agent history was introduced.
+	_, err = db.Exec(`
+		PRAGMA user_version = 1;
+		CREATE TABLE sessions (
+			id TEXT PRIMARY KEY, state TEXT NOT NULL,
+			start_time DATETIME NOT NULL, end_time DATETIME NOT NULL, duration_ms INTEGER NOT NULL,
+			request_count INTEGER NOT NULL DEFAULT 0, bytes_in INTEGER NOT NULL DEFAULT 0,
+			bytes_out INTEGER NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0,
+			tokens_out INTEGER NOT NULL DEFAULT 0, tokens_cached INTEGER NOT NULL DEFAULT 0,
+			cache_by_backend TEXT, backend TEXT NOT NULL, client_addr TEXT NOT NULL,
+			metadata TEXT, captured_content TEXT, violations TEXT,
+			fingerprint_distance REAL DEFAULT 0, fingerprint_bucket TEXT DEFAULT '',
+			fingerprint_class TEXT DEFAULT '', semantic_shadow TEXT DEFAULT '',
+			semantic_decisions TEXT DEFAULT '', correlation_shadow TEXT DEFAULT '',
+			panel_opinions TEXT DEFAULT '', created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			instruction_hash TEXT, instruction_file_type TEXT, prior_history TEXT DEFAULT '', failover TEXT DEFAULT ''
+		);
+		INSERT INTO sessions (id,state,start_time,end_time,duration_ms,backend,client_addr,request_count,tokens_cached)
+		VALUES ('pre-lineage','completed','2026-01-01 00:00:00','2026-01-01 00:00:01',1000,'legacy','localhost',3,42);
+	`)
+	if err != nil {
+		_ = db.Close()
 		t.Fatal(err)
 	}
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	setUserVersion(t, path, 1)
 	reopened, err := NewSQLiteStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
+	record, err := reopened.GetSession("pre-lineage")
+	if err != nil || record == nil || record.Backend != "legacy" || record.RequestCount != 3 || record.TokensCached != 42 {
+		t.Fatal("existing session history did not survive migration", err)
+	}
 	var count int
 	if err = reopened.DB().QueryRow("SELECT COUNT(*) FROM agent_events").Scan(&count); err != nil || count != 0 {
 		t.Fatal("expected empty agent history without enabling agent controls", err)

@@ -103,7 +103,6 @@ type AgentRuns struct {
 	jobs       map[string]*agentJob
 	slots      int
 	epoch      func() uint64
-	process    string
 	withPolicy func(func(uint64, uint64) error) error
 	sink       func([]AgentEvent) error
 	events     []AgentEvent
@@ -117,7 +116,7 @@ func (m *Manager) EnableAgentRuns() (*AgentRuns, error) {
 		return nil, errors.New("agent registration requires a fresh memory manager")
 	}
 	m.agentRuns = &AgentRuns{
-		process: rand.Text(), store: store, now: time.Now,
+		store: store, now: time.Now,
 		epoch: func() uint64 { return 1 }, jobs: make(map[string]*agentJob),
 	}
 	return m.agentRuns, nil
@@ -186,6 +185,8 @@ func (r *AgentRuns) created(s *Session, client string) {
 type agentDelivery struct {
 	done        chan struct{}
 	incarnation string
+	revoked     <-chan struct{}
+	revision    uint64
 }
 
 // BeginAgentChat marks the first explicit chat response as in flight.
@@ -226,6 +227,8 @@ func (r *AgentRuns) RegisterNode(ctx context.Context, p RunnerPrincipal, q Regis
 	v, pending, err := r.tryRegister(ctx, p, q, nil)
 	if pending != nil {
 		select {
+		case <-pending.revoked:
+			err = errRegistration
 		case <-pending.done:
 			v, _, err = r.tryRegister(ctx, p, q, pending)
 		case <-ctx.Done():
@@ -337,25 +340,54 @@ func (r *AgentRuns) bindLocked(ctx context.Context, j *agentJob, q RegisterReque
 			return NodeView{}, nil, errRegistration
 		}
 	}
-	current, revision := r.policySnapshot()
-	if ctx.Err() != nil || j.expired(r.now()) || epoch != current || !matchesWorker(s, j.initiator.Client) {
-		return NodeView{}, nil, errRegistration
-	}
-	if bound != nil {
-		if !bound.valid(s, j.initiator.Client, epoch) {
-			return NodeView{}, nil, errRegistration
+	var result NodeView
+	var pending *agentDelivery
+	// A reload can publish a new revision before its cancellation callback
+	// reaches the registry. Check it again under the policy read lock and
+	// hold that lock until the attachment commits.
+	err := r.guard(func(current, revision uint64) error {
+		if ctx.Err() != nil || j.expired(r.now()) || epoch != current || !matchesWorker(s, j.initiator.Client) {
+			return errRegistration
 		}
-		return bound.view(q.JobID, j.nodeID), nil, nil
-	}
-	if s.RequestCount != 1 || s.agentAttached || parent == nil && j.incarnation != s.agentIncarnation {
-		return NodeView{}, nil, errRegistration
-	}
-	if !s.agentChat {
-		return NodeView{}, s.agentPending, errRegistration
-	}
+		if expected != nil && expected.revision != revision {
+			return errRegistration
+		}
+		if bound != nil {
+			if !bound.valid(s, j.initiator.Client, epoch) {
+				return errRegistration
+			}
+			result = bound.view(q.JobID, j.nodeID)
+			return nil
+		}
+		if s.RequestCount != 1 || s.agentAttached || parent == nil && j.incarnation != s.agentIncarnation {
+			return errRegistration
+		}
+		if !s.agentChat {
+			if s.agentPending != nil {
+				// Concurrent submissions for this delivery can name different parents.
+				wait := *s.agentPending
+				wait.revision = revision
+				if parent != nil {
+					r.updateRevision(parent, revision)
+					if parent.done == nil {
+						parent.done = make(chan struct{})
+					}
+					wait.revoked = parent.done
+				}
+				pending = &wait
+			}
+			return errRegistration
+		}
+		var attachErr error
+		result, attachErr = r.attachLocked(j, q, s, parent, requested, epoch, revision)
+		return attachErr
+	})
+	return result, pending, err
+}
 
+func (r *AgentRuns) attachLocked(j *agentJob, q RegisterRequest, s *Session, parent *agentNode, requested capabilities, epoch, revision uint64) (NodeView, error) {
 	n := agentNode{
-		nodeID: NodeID(rand.Text()), index: len(j.nodes), sessionID: sid, incarnation: s.agentIncarnation,
+		nodeID: NodeID(rand.Text()), index: len(j.nodes), sessionID: s.ID, incarnation: s.agentIncarnation,
 		profile: q.Profile, parent: parent, revision: revision,
 	}
 	if hash := s.agentAgreementHashLocked(); hash != "" && epoch != 0 && s.agentEpoch == epoch {
@@ -364,7 +396,7 @@ func (r *AgentRuns) bindLocked(ctx context.Context, j *agentJob, q RegisterReque
 	}
 	if parent != nil {
 		if n.scope != requested {
-			return NodeView{}, nil, errRegistration
+			return NodeView{}, errRegistration
 		}
 		n.depth = parent.depth + 1
 		parent.children++
@@ -379,7 +411,7 @@ func (r *AgentRuns) bindLocked(ctx context.Context, j *agentJob, q RegisterReque
 	jobID, nodeID := j.id, n.nodeID
 	s.agentClose = func(reason string) { r.closeBranch(jobID, nodeID, reason) }
 	r.record(j, &n, "registered", "")
-	return n.view(q.JobID, j.nodeID), nil, nil
+	return n.view(q.JobID, j.nodeID), nil
 }
 
 // Root recovers a lost registration reply. A reference is never a grant.

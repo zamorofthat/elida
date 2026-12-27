@@ -83,11 +83,11 @@ The response includes the job expiry and an array of nodes in registration order
 
 ## Revocation and recovery
 
-ELIDA rechecks the worker and every ancestor before accepting a delegation or committing a local policy decision. Killing, terminating, completing, timing out, removing or replacing a session closes its branch. Changing the named client, switching to WebSocket or losing an enforced agreement also retires the binding. Job expiry closes the entire tree. Eligibility ends at the deadline even if the periodic cleanup has yet to run.
+ELIDA rechecks the worker and every ancestor before accepting a delegation. If a parent loses eligibility while a child waits for its first response, ELIDA cancels that registration. Killing, terminating, completing, timing out, removing or replacing a session closes its branch. Changing the named client, switching to WebSocket or losing an enforced agreement also retires the binding. Job expiry closes the entire tree. Eligibility ends at the deadline even if the periodic cleanup has yet to run.
 
 A parent kill leaves sibling branches and other jobs alone. It revokes descendants' delegated permissions without killing their separate inference streams or stopping external processes. An ordinary session resume can continue inference. To delegate again, start a fresh session with a new runner-generated ID under a live parent. A closed root needs a new job.
 
-Each policy reload invalidates pending decisions. If enforcement stays on, a live worker can request a fresh check. Switching through audit permanently invalidates earlier enforced bindings. No external tool runs in observe mode.
+A policy reload invalidates registrations waiting for delivery. If enforcement stays on, the runner can retry registration after delivery. Switching through audit permanently invalidates earlier enforced bindings. No external tool runs in observe mode.
 
 ## Lineage history
 
