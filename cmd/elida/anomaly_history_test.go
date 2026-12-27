@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -243,6 +244,77 @@ func TestResumePreservesAnomalyHistory(t *testing.T) {
 			events, err := a.sqliteStore.ListEvents(storage.ListEventsOptions{SessionID: s.ID, Type: storage.EventViolationDetected})
 			if err != nil || len(events) != 1 {
 				t.Fatalf("got %d audit findings after resume, want one: %v", len(events), err)
+			}
+		})
+	}
+}
+
+// Deliver the notification synchronously to force a resume between the
+// committed kill and its report, before the exporter even starts.
+type killNotificationStore struct {
+	*session.MemoryStore
+	notify func() error
+}
+
+func (s *killNotificationStore) PublishKill(*session.Session) error {
+	return s.notify()
+}
+
+func TestKillNotificationResume(t *testing.T) {
+	quietLogs(t)
+	for _, name := range []string{"metric", "instruction", "anomaly"} {
+		t.Run(name, func(t *testing.T) {
+			history := name == "anomaly"
+			a := detectorApp(t, history)
+			store := &killNotificationStore{MemoryStore: session.NewMemoryStore()}
+			a.manager = session.NewManager(store, time.Minute)
+			a.initSessionEndCallback()
+			s := a.manager.GetOrCreate("resume-before-export", "backend", "client")
+			if history {
+				triggerCompoundFinding(t, a, s)
+			}
+			var risk float64
+			var detector *policy.SessionDetector
+			store.notify = func() error {
+				if !a.manager.Resume(s.ID) {
+					return errors.New("resume failed")
+				}
+				if history {
+					for range 5 {
+						detectorTurn(a, s)
+					}
+					detector = a.policyEngine.GetDetector(s.ID)
+					if detector == nil {
+						return errors.New("missing resumed detector")
+					}
+					return nil
+				}
+				if name == "instruction" {
+					a.policyEngine.RecordInstructionViolation(s.ID, policy.Violation{RuleName: "after_resume", Severity: policy.SeverityWarning})
+				} else {
+					a.policyEngine.Evaluate(policy.SessionMetrics{SessionID: s.ID, StartTime: s.StartTime, ResumeCount: s.ResumeCount(), RequestCount: 10000})
+				}
+				risk, _, _ = a.policyEngine.GetFlaggedSessionRisk(s.ID)
+				if risk <= 0 || a.policyEngine.GetDetector(s.ID) != nil {
+					return errors.New("expected risk without a detector")
+				}
+				return nil
+			}
+			if !a.manager.Kill(s.ID) || !s.IsActive() {
+				t.Fatal("expected kill and resume")
+			}
+			if got, _, ok := a.policyEngine.GetFlaggedSessionRisk(s.ID); !history && (!ok || got != risk) {
+				t.Errorf("delayed kill changed resumed risk from %v to %v", risk, got)
+			}
+			if a.policyEngine.GetDetector(s.ID) != detector {
+				t.Error("lost resumed detector")
+			}
+			a.manager.Complete(s.ID)
+			if history {
+				checkCompoundHistory(t, a.sqliteStore, s.ID)
+			}
+			if a.policyEngine.GetDetector(s.ID) != nil || a.policyEngine.IsFlagged(s.ID) {
+				t.Error("completed session leaked live policy state")
 			}
 		})
 	}

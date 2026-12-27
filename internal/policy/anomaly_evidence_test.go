@@ -44,7 +44,7 @@ func TestAnomalyEvidenceSnapshots(t *testing.T) {
 	e := NewEngine(cfg)
 	now := time.Now()
 	m := SessionMetrics{SessionID: "burst", RequestTimes: []time.Time{now, now.Add(time.Second), now.Add(2 * time.Second), now.Add(2*time.Second + time.Millisecond)}}
-	e.SetAnomalyCallback(func(_ string, v Violation, _ *SessionDetector) {
+	e.SetAnomalyCallback(func(_ string, v Violation) {
 		v.Anomaly.Score = 100
 	})
 	first := e.Evaluate(m)
@@ -109,6 +109,27 @@ func TestAnomalyEvidenceNonFiniteThresholds(t *testing.T) {
 		}
 		if _, err := json.Marshal(saved.Violations); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestAnomalyEvidenceInvalidNumbersKeepFinding(t *testing.T) {
+	for _, invalid := range []float64{math.NaN(), math.Inf(-1), math.Inf(1)} {
+		for _, evidence := range []AnomalyEvidence{
+			{Score: invalid}, {Threshold: invalid}, {RateScore: invalid}, {EntropyScore: invalid}, {ExpectedRequests: invalid},
+		} {
+			e := NewEngine(Config{Enabled: true, RiskLadder: RiskLadderConfig{Enabled: true}})
+			e.RecordInstructionViolation("invalid", Violation{RuleName: "example", Severity: SeverityWarning, Anomaly: &evidence})
+			saved := e.GetFlaggedSession("invalid")
+			if saved == nil || len(saved.Violations) != 1 || saved.Violations[0].RuleName != "example" || saved.Violations[0].EventID == "" || saved.RiskScore <= 0 {
+				t.Fatal("lost finding or risk")
+			}
+			if _, err := json.Marshal(saved); err != nil {
+				t.Fatalf("invalid numeric snapshot blocked session persistence: %v", err)
+			}
+			if saved.Violations[0].Anomaly != nil {
+				t.Fatal("invalid score presented as a real measurement")
+			}
 		}
 	}
 }

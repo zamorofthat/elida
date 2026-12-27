@@ -34,7 +34,7 @@ func TestSessionEndRecordKeepsSourceWeightedSeverity(t *testing.T) {
 
 	a := &app{policyEngine: engine}
 	record := storage.SessionRecord{ID: sessionID}
-	a.enrichRecordFromPolicy(&record, sessionID, time.Time{})
+	a.enrichRecordFromPolicy(&record, sessionID, time.Time{}, 0)
 
 	if len(record.Violations) != 1 {
 		t.Fatalf("expected one violation on the record, got %d", len(record.Violations))

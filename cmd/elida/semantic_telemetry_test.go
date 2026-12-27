@@ -83,7 +83,7 @@ func TestTelemetryRecord_CarriesSemanticMetadataAndNoContent(t *testing.T) {
 	}
 	snap := sess.Snapshot()
 	record := storage.SessionRecord{ID: id, StartTime: snap.StartTime}
-	a.enrichRecordFromPolicy(&record, id, snap.StartTime)
+	a.enrichRecordFromPolicy(&record, id, snap.StartTime, snap.ResumeCount())
 
 	tr := telemetryRecordFrom(&record, &snap, time.Now(), nil)
 	var sem *telemetry.Violation
@@ -112,7 +112,7 @@ func TestTelemetryRecord_CarriesStoredDecisions(t *testing.T) {
 	sess, _ := a.manager.Get(id)
 	snap := sess.Snapshot()
 	record := storage.SessionRecord{ID: id, StartTime: snap.StartTime}
-	a.enrichRecordFromPolicy(&record, id, snap.StartTime)
+	a.enrichRecordFromPolicy(&record, id, snap.StartTime, snap.ResumeCount())
 
 	tr := telemetryRecordFrom(&record, &snap, time.Now(), nil)
 	if len(tr.SemanticDecisions) == 0 || tr.SemanticDecisions[0].Metadata.DecisionID == "" || tr.SemanticDecisions[0].EventID == "" {

@@ -623,3 +623,71 @@ func TestCorrelationShadowLifecycle_AcceptanceAfterUnbindIsRejected(t *testing.T
 	r.Unbind(old)
 	r.Unbind(next)
 }
+
+type shadowNotificationStore struct {
+	*session.MemoryStore
+	notify func()
+}
+
+func (s *shadowNotificationStore) PublishKill(*session.Session) error {
+	s.notify()
+	return nil
+}
+
+func TestCorrelationShadowLifecycle_KillSnapshot(t *testing.T) {
+	r, _ := lifecycleRunner(t)
+	store := &shadowNotificationStore{MemoryStore: session.NewMemoryStore()}
+	m := session.NewManager(store, time.Minute)
+	live := m.GetOrCreate("shadow-kill", "backend", "client")
+	r.Bind(live)
+	store.notify = func() {
+		in, v := elevated(0)
+		r.correlateShadow(live, in, v)
+		if r.ShadowMatchesDropped() != 0 || len(live.GetCorrelationShadow()) != 1 {
+			t.Fatal("runner did not accept the match")
+		}
+	}
+	m.SetSessionEndCallback(func(ended *session.Session) {
+		r.Unbind(ended)
+		snap := ended.Snapshot()
+		if snap.State != session.Killed || snap.EndTime == nil || len(snap.CorrelationShadow) != 1 || snap.CorrelationShadow[0].MatchID != "cm_dec_0" {
+			t.Errorf("kill snapshot omitted an accepted match: %+v", snap.CorrelationShadow)
+		}
+	})
+	if !m.Kill(live.ID) {
+		t.Fatal("kill failed")
+	}
+}
+
+func TestCorrelationShadowLifecycle_KillAfterRebind(t *testing.T) {
+	r, _ := lifecycleRunner(t)
+	store := &shadowNotificationStore{MemoryStore: session.NewMemoryStore()}
+	m := session.NewManager(store, time.Minute)
+	live := m.GetOrCreate("shadow-resume", "backend", "client")
+	r.Bind(live)
+	prev, _ := r.shadowBindingKey(live)
+	store.notify = func() {
+		in, v := elevated(0)
+		r.correlateShadow(live, in, v)
+		if !m.Resume(live.ID) {
+			t.Fatal("resume failed")
+		}
+		r.Bind(live)
+		in, v = elevated(1)
+		r.correlateShadow(live, in, v)
+	}
+	m.SetSessionEndCallback(func(ended *session.Session) {
+		r.Unbind(ended)
+		snap := ended.Snapshot()
+		if snap.ResumeCount() != 0 || len(snap.CorrelationShadow) != 1 || snap.CorrelationShadow[0].MatchID != "cm_dec_0" {
+			t.Fatalf("kill snapshot crossed lifetimes: %+v", snap.CorrelationShadow)
+		}
+	})
+	if !m.Kill(live.ID) {
+		t.Fatal("kill failed")
+	}
+	if key, ok := r.shadowBindingKey(live); !ok || key == prev {
+		t.Error("old kill removed or reused the resumed binding")
+	}
+	r.Unbind(live)
+}

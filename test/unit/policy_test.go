@@ -1893,7 +1893,7 @@ func TestAnomalyCallback_FiresOnRateAnomaly(t *testing.T) {
 	var callbackFired bool
 	var callbackSessionID string
 	var callbackViolation policy.Violation
-	engine.SetAnomalyCallback(func(sessionID string, v policy.Violation, det *policy.SessionDetector) {
+	engine.SetAnomalyCallback(func(sessionID string, v policy.Violation) {
 		callbackFired = true
 		callbackSessionID = sessionID
 		callbackViolation = v
@@ -1942,7 +1942,7 @@ func TestAnomalyCallback_NotFiredWhenNoAnomaly(t *testing.T) {
 	engine := newTestPolicyEngine(rules)
 
 	callbackFired := false
-	engine.SetAnomalyCallback(func(sessionID string, v policy.Violation, det *policy.SessionDetector) {
+	engine.SetAnomalyCallback(func(sessionID string, v policy.Violation) {
 		callbackFired = true
 	})
 

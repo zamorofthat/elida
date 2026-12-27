@@ -789,11 +789,21 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 }
 
 func saveSession(tx *sql.Tx, record SessionRecord) error {
-	prior, err := loadPriorHistory(tx, &record)
+	prior, findingsOnly, err := loadPriorHistory(tx, &record)
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
 	}
-	record, prior = mergeHistory(record, prior)
+	if !findingsOnly {
+		record, prior = mergeHistory(record, prior)
+	}
+	violations, err := json.Marshal(record.Violations)
+	if err != nil {
+		return fmt.Errorf("encoding session violations: %w", err)
+	}
+	if findingsOnly {
+		_, err = tx.Exec("UPDATE sessions SET violations = ? WHERE id = ?", string(violations), record.ID)
+		return err
+	}
 	priorJSON, err := json.Marshal(prior)
 	if err != nil {
 		return fmt.Errorf("encoding prior history: %w", err)
@@ -811,11 +821,6 @@ func saveSession(tx *sql.Tx, record SessionRecord) error {
 	capturedContent, err := json.Marshal(record.CapturedContent)
 	if err != nil {
 		capturedContent = []byte("[]")
-	}
-
-	violations, err := json.Marshal(record.Violations)
-	if err != nil {
-		return fmt.Errorf("encoding session violations: %w", err)
 	}
 
 	semanticShadow, err := json.Marshal(record.SemanticShadow)

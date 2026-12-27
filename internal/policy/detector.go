@@ -45,8 +45,7 @@ type SessionDetector struct {
 	mu sync.Mutex
 
 	// Immutable instance identity. A session ID may be reused before export ends.
-	startedAt   time.Time
-	resumeCount uint64
+	sessionGeneration
 
 	// Rate tracking (adaptive CUSUM)
 	emaRate     float64
@@ -70,7 +69,12 @@ type SessionDetector struct {
 }
 
 // A resume keeps the start time but advances the counter.
-func (d *SessionDetector) newerThan(start time.Time, resumes uint64) bool {
+type sessionGeneration struct {
+	startedAt   time.Time
+	resumeCount uint64
+}
+
+func (d sessionGeneration) newerThan(start time.Time, resumes uint64) bool {
 	return d.startedAt.After(start) || (d.startedAt.Equal(start) && d.resumeCount > resumes)
 }
 

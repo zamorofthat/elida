@@ -109,8 +109,9 @@ type Session struct {
 
 	// For kill signaling
 	killChan    chan struct{}
-	stopKill    func() // idempotent closer when Redis shares the signal across copies
-	resumeCount uint64 // each resume invalidates approvals for the previous kill
+	stopKill    func()   // idempotent closer when Redis shares the signal across copies
+	resumeCount uint64   // each resume invalidates approvals for the previous kill
+	killReport  *Session // only while a memory-backed kill is being reported
 
 	// Token tracking (for LLM API usage)
 	TokensIn  int64 `json:"tokens_in"`
@@ -526,6 +527,7 @@ func (s *Session) RecordSemanticShadow(sh SemanticShadow) {
 	out[0] = sh
 	copy(out[1:], s.SemanticShadow)
 	s.SemanticShadow = out
+	s.updateReportShadowsLocked()
 }
 
 // GetSemanticShadow returns a copy of the shadow list, newest first.
@@ -556,6 +558,7 @@ func (s *Session) RecordCorrelationShadow(cs CorrelationShadow) {
 	out[0] = cs.clone()
 	copy(out[1:], s.CorrelationShadow)
 	s.CorrelationShadow = out
+	s.updateReportShadowsLocked()
 }
 
 // GetCorrelationShadow returns a deep copy of the shadow correlation list,
@@ -777,7 +780,28 @@ func (s *Session) killForReport(kb *KillBlockConfig) *Session {
 	defer s.unlockLifecycle("killed")
 	s.killLocked(kb)
 	ended := s.snapshotLocked()
+	s.killReport = &ended
 	return &ended
+}
+
+// The runner can still accept shadow decisions before Unbind. Both shadow
+// lists are copy-on-write. Publish their latest versions to the frozen end
+// report under its own lock so the post-Unbind snapshot sees them.
+func (s *Session) updateReportShadowsLocked() {
+	if report := s.killReport; report != nil {
+		report.mu.Lock()
+		report.CorrelationShadow, report.CorrelationShadowDropped = s.CorrelationShadow, s.CorrelationShadowDropped
+		report.SemanticShadow, report.SemanticShadowDropped = s.SemanticShadow, s.SemanticShadowDropped
+		report.mu.Unlock()
+	}
+}
+
+func (s *Session) finishKillReport(report *Session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.killReport == report {
+		s.killReport = nil
+	}
 }
 
 func (s *Session) killLocked(kb *KillBlockConfig) {
@@ -861,6 +885,7 @@ func (s *Session) resumeLocked() bool {
 			s.Metadata = make(map[string]string)
 		}
 		s.Metadata["resumed"] = "true"
+		s.killReport = nil
 		s.resumeCount++
 		s.State = Active
 		s.EndTime = nil

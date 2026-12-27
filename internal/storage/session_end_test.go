@@ -213,3 +213,33 @@ func TestResumedHistoryCarriesOnlyLatestAnomalyPerRule(t *testing.T) {
 	record.Violations = nil
 	check("new")
 }
+
+func TestLateKillPreservesResumedCompletion(t *testing.T) {
+	db, err := NewSQLiteStore(filepath.Join(t.TempDir(), "endings.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	start := time.Now().UTC()
+	completed := SessionRecord{ID: "late", State: "completed", StartTime: start, EndTime: start.Add(3 * time.Second), RequestCount: 9, Metadata: map[string]string{"resumed": "true"}, Violations: []Violation{{RuleName: "resumed", EventID: "after", Timestamp: start.Add(2 * time.Second)}}}
+	if _, err = db.SaveSessionEnd(completed, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	killed := SessionRecord{ID: completed.ID, State: "killed", StartTime: start, EndTime: start.Add(time.Second), RequestCount: 2, Violations: []Violation{{RuleName: "burst", EventID: "before", Timestamp: start.Add(time.Millisecond), Anomaly: &policy.AnomalyEvidence{Score: 0.7}}}}
+	if _, err = db.SaveSessionEnd(killed, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.GetSession(completed.ID)
+	if err != nil || row == nil || row.State != completed.State || row.RequestCount != completed.RequestCount || !row.EndTime.Equal(completed.EndTime) {
+		t.Fatalf("late kill replaced completion: %+v, %v", row, err)
+	}
+	if len(row.Violations) != 2 || row.Violations[0].EventID != "before" || row.Violations[1].EventID != "after" {
+		t.Fatalf("missing findings: %+v", row.Violations)
+	}
+	for _, kind := range []EventType{EventSessionEnded, EventViolationDetected} {
+		events, err := db.ListEvents(ListEventsOptions{SessionID: completed.ID, Type: kind})
+		if err != nil || len(events) != 2 {
+			t.Fatalf("got %d %s events, want two: %v", len(events), kind, err)
+		}
+	}
+}

@@ -192,6 +192,8 @@ resumed session does not generate a second audit event for the old finding.
 Both store `detected_at`, `metric`, `score`, `comparison`, `threshold`,
 `samples` and `min_samples`. A score of zero is a measured value. The
 snapshot contains no request text, response text or byte frequencies.
+If a producer supplies a non-finite measurement, ELIDA logs a warning
+and keeps the finding and risk score without the numeric snapshot.
 [Capture settings](#capture-modes) govern stored content separately.
 
 For evidence that must survive a history outage and restart, enable

@@ -52,23 +52,26 @@ type priorHistory struct {
 }
 
 // loadPriorHistory returns the history the session being saved must carry.
+// The boolean is true when only findings should be updated on a newer row.
 //   - No stored row: none.
 //   - A stored row from the same session (equal start_time): the prior
 //     history that row already carried.
 //   - A stored row from an earlier session: everything that row holds,
 //     which already includes its own prior history.
-func loadPriorHistory(tx *sql.Tx, record *SessionRecord) (priorHistory, error) {
+func loadPriorHistory(tx *sql.Tx, record *SessionRecord) (priorHistory, bool, error) {
 	id, start := record.ID, record.StartTime
 	var storedStart time.Time
+	var storedEnd sql.NullTime
+	var state sql.NullString
 	var captured, violations, shadow, decisions, cshadow, prior, resumed sql.NullString
-	err := tx.QueryRow(`SELECT start_time, captured_content, violations, semantic_shadow, semantic_decisions, correlation_shadow, prior_history,
+	err := tx.QueryRow(`SELECT start_time, end_time, state, captured_content, violations, semantic_shadow, semantic_decisions, correlation_shadow, prior_history,
 		CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.resumed') END FROM sessions WHERE id = ?`, id).
-		Scan(&storedStart, &captured, &violations, &shadow, &decisions, &cshadow, &prior, &resumed)
+		Scan(&storedStart, &storedEnd, &state, &captured, &violations, &shadow, &decisions, &cshadow, &prior, &resumed)
 	if err == sql.ErrNoRows {
-		return priorHistory{}, nil
+		return priorHistory{}, false, nil
 	}
 	if err != nil {
-		return priorHistory{}, fmt.Errorf("read stored session: %w", err)
+		return priorHistory{}, false, fmt.Errorf("read stored session: %w", err)
 	}
 	var p priorHistory
 	if storedStart.Equal(start) {
@@ -81,20 +84,31 @@ func loadPriorHistory(tx *sql.Tx, record *SessionRecord) (priorHistory, error) {
 			record.Metadata["resumed"] = "true"
 		}
 		unmarshalJSON(prior, &p, "prior_history", id)
-		if record.Metadata["resumed"] == "true" && violations.Valid && violations.String != "" {
+		if record.Metadata["resumed"] == "true" {
 			var saved []Violation
-			if err := json.Unmarshal([]byte(violations.String), &saved); err != nil {
-				return p, fmt.Errorf("read resumed session evidence: %w", err)
+			if violations.Valid && violations.String != "" {
+				if err := json.Unmarshal([]byte(violations.String), &saved); err != nil {
+					return p, false, fmt.Errorf("read resumed session evidence: %w", err)
+				}
+			}
+			// A kill can arrive after the resumed completion. Retain the
+			// later row, adding any earlier evidence the kill alone claimed.
+			if resumed.String == "true" && record.State == "killed" &&
+				(state.String == "completed" || state.String == "timeout" || storedEnd.Time.After(record.EndTime)) {
+				incoming := record.Violations
+				record.Violations = saved
+				restoreResumedAnomalies(record, incoming)
+				return p, true, nil
 			}
 			restoreResumedAnomalies(record, saved)
 		}
-		return p, nil
+		return p, false, nil
 	}
 	// A reused ID starts with no evaluator verdicts. Compare instants in
 	// Go above because the same session can be saved with a new UTC offset.
 	// This delete rolls back with the session write if saving fails.
 	if _, err := tx.Exec("DELETE FROM session_outcomes WHERE session_id=?", id); err != nil {
-		return priorHistory{}, fmt.Errorf("reset session outcomes: %w", err)
+		return priorHistory{}, false, fmt.Errorf("reset session outcomes: %w", err)
 	}
 	unmarshalJSON(violations, &p.Violations, "violations", id)
 	unmarshalJSON(captured, &p.CapturedContent, "captured_content", id)
@@ -104,7 +118,7 @@ func loadPriorHistory(tx *sql.Tx, record *SessionRecord) (priorHistory, error) {
 	p.SemanticDecisions = sd.Decisions
 	p.SemanticDecisionsDropped = sd.Dropped
 	unmarshalJSON(cshadow, &p.CorrelationShadow, "correlation_shadow", id)
-	return p, nil
+	return p, false, nil
 }
 
 // A resume preserves StartTime, but the kill already released the live

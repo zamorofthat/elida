@@ -516,7 +516,7 @@ func (a *app) initSessionEndCallback() {
 			TranslationDropped: snap.TranslationDropped,
 		}
 
-		a.enrichRecordFromPolicy(&record, snap.ID, snap.StartTime)
+		a.enrichRecordFromPolicy(&record, snap.ID, snap.StartTime, resumes)
 		a.enrichRecordFromCaptureBuffer(&record, snap.ID)
 		a.redactRecord(&record)
 		res := a.scoreFingerprint(&snap)
@@ -551,11 +551,11 @@ func (a *app) initSessionEndCallback() {
 // export (which are built from this record) report it again for a session
 // whose requests were all refused. SQLite history still holds it:
 // SaveSession carries it from the stored row.
-func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID string, start time.Time) {
+func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID string, start time.Time, resumes uint64) {
 	if a.policyEngine == nil {
 		return
 	}
-	flagged := a.policyEngine.GetFlaggedSession(sessionID)
+	flagged := a.policyEngine.ClaimSessionFindings(sessionID, start, resumes)
 	if flagged == nil {
 		return
 	}
@@ -571,9 +571,6 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 		})
 	}
 	for _, v := range flagged.Violations {
-		if !v.ForSessionSave(start) {
-			continue
-		}
 		record.Violations = append(record.Violations, storage.Violation{
 			RuleName:      v.RuleName,
 			Description:   v.Description,
@@ -1043,6 +1040,12 @@ func (a *app) setupPolicyEngine() error {
 	}
 
 	a.policyEngine = policy.NewEngine(policy.Config{
+		ActiveResume: func(id string) (time.Time, uint64) {
+			if a.manager == nil {
+				return time.Time{}, 0
+			}
+			return a.manager.ActiveResume(id)
+		},
 		Enabled:        a.cfg.Policy.Enabled,
 		Mode:           a.cfg.Policy.Mode,
 		CaptureContent: a.cfg.Policy.CaptureContent,
@@ -1061,7 +1064,7 @@ func (a *app) setupPolicyEngine() error {
 	})
 
 	// Wire anomaly callback for real-time OCSF 2004 emission
-	a.policyEngine.SetAnomalyCallback(func(sessionID string, v policy.Violation, _ *policy.SessionDetector) {
+	a.policyEngine.SetAnomalyCallback(func(sessionID string, v policy.Violation) {
 		if a.ocsfEmitter == nil {
 			return
 		}

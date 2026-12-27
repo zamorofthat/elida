@@ -436,6 +436,7 @@ type Runner struct {
 // boundSession is one registry entry.
 type boundSession struct {
 	sess      *session.Session
+	resumes   uint64 // a memory-backed session can resume on the same pointer
 	shadowKey string
 	assessed  *assessedSet
 	// pending tracks claimed messages whose assessment is not settled yet:
@@ -977,6 +978,10 @@ func sameInstance(a, b *session.Session) bool {
 	return a == b || (a.ID == b.ID && a.StartTime.Equal(b.StartTime))
 }
 
+func (b *boundSession) matches(sess *session.Session) bool {
+	return sameInstance(b.sess, sess) && b.resumes == sess.ResumeCount()
+}
+
 // Bind registers a session so an async completion and the assessed-message
 // set can find it. A live binding is never evicted. At MaxBoundSessions live
 // bindings a new session is not bound: it is counted, logged at WARN at most
@@ -1011,7 +1016,7 @@ func (r *Runner) Bind(sess *session.Session) {
 		return
 	}
 	if b, ok := r.bound[sess.ID]; ok {
-		if !sameInstance(b.sess, sess) {
+		if !b.matches(sess) {
 			forgetKey = b.shadowKey
 			r.bound[sess.ID] = r.newBoundSession(sess)
 		} else {
@@ -1054,6 +1059,7 @@ func (r *Runner) newBoundSession(sess *session.Session) *boundSession {
 	r.shadowGeneration++
 	return &boundSession{
 		sess:      sess,
+		resumes:   sess.ResumeCount(),
 		shadowKey: shadowKey(sess) + "#" + strconv.FormatUint(r.shadowGeneration, 10),
 		assessed:  newAssessedSet(),
 		pending:   make(map[msgKey]*pendingMsg),
@@ -1123,7 +1129,7 @@ func (r *Runner) Unbind(sess *session.Session) {
 	}
 	r.boundMu.Lock()
 	b, ok := r.bound[sess.ID]
-	if !ok || !sameInstance(b.sess, sess) {
+	if !ok || !b.matches(sess) {
 		// Not bound, or a newer session now owns this ID.
 		r.boundMu.Unlock()
 		return
@@ -1149,7 +1155,7 @@ func (r *Runner) shadowBindingKey(sess *session.Session) (string, bool) {
 	r.boundMu.Lock()
 	defer r.boundMu.Unlock()
 	b, ok := r.bound[sess.ID]
-	if !ok || !sameInstance(b.sess, sess) {
+	if !ok || !b.matches(sess) {
 		return "", false
 	}
 	return b.shadowKey, true
@@ -1865,7 +1871,7 @@ func (r *Runner) recordShadowMatches(sess *session.Session, key string, now time
 	r.boundMu.Lock()
 	defer r.boundMu.Unlock()
 	b, ok := r.bound[sess.ID]
-	if !ok || !sameInstance(b.sess, sess) || b.shadowKey != key {
+	if !ok || !b.matches(sess) || b.shadowKey != key {
 		return false
 	}
 	for _, m := range matches {

@@ -22,7 +22,7 @@ func TestTelemetryRecord_CarriesCorrelationEvidenceAndNoContent(t *testing.T) {
 	}
 	snap := sess.Snapshot()
 	record := storage.SessionRecord{ID: "sess-corr-telem", StartTime: snap.StartTime}
-	a.enrichRecordFromPolicy(&record, "sess-corr-telem", snap.StartTime)
+	a.enrichRecordFromPolicy(&record, "sess-corr-telem", snap.StartTime, snap.ResumeCount())
 	tr := telemetryRecordFrom(&record, &snap, time.Now(), nil)
 	var corr *telemetry.Violation
 	for i := range tr.Violations {
