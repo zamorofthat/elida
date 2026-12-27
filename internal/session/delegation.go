@@ -54,6 +54,8 @@ type agentNode struct {
 	index, depth, children int
 	denied                 uint64
 	closed                 bool
+	revision               uint64
+	done                   chan struct{}
 }
 
 func (n *agentNode) view(job string, root NodeID) NodeView {
@@ -69,13 +71,19 @@ func (n *agentNode) view(job string, root NodeID) NodeView {
 		v.Lifecycle = "closed"
 		return v
 	}
-	if n.scope&readCatalog != 0 {
-		v.Permissions = append(v.Permissions, NodePermission{Tool: "catalog.read", Target: "dependency-01"})
-	}
-	if n.scope&reviewDraft != 0 {
-		v.Permissions = append(v.Permissions, NodePermission{Tool: "draft.create", Target: "local-drafts", ReviewRequired: true})
-	}
+	v.Permissions = n.scope.permissions()
 	return v
+}
+
+func (scope capabilities) permissions() []NodePermission {
+	permissions := []NodePermission{}
+	if scope&readCatalog != 0 {
+		permissions = append(permissions, NodePermission{Tool: "catalog.read", Target: "dependency-01"})
+	}
+	if scope&reviewDraft != 0 {
+		permissions = append(permissions, NodePermission{Tool: "draft.create", Target: "local-drafts", ReviewRequired: true})
+	}
+	return permissions
 }
 
 // Only fresh, unresumed sessions qualify. The incarnation is never persisted.
@@ -101,20 +109,33 @@ func (n *agentNode) valid(s *Session, client string, epoch uint64) bool {
 func (r *AgentRuns) refresh(j *agentJob) int {
 	r.store.mu.RLock()
 	defer r.store.mu.RUnlock()
-	epoch := r.epoch()
+	epoch, revision := r.policySnapshot()
 	live := 0
 	for _, n := range j.nodes {
 		s := r.store.sessions[n.sessionID]
-		if n.closed || s == nil || n.parent != nil && n.parent.closed {
-			n.closed = true
+		if n.closed {
 			continue
 		}
-		s.mu.RLock()
-		n.closed = !n.valid(s, j.initiator.Client, epoch)
-		s.mu.RUnlock()
-		if !n.closed {
-			live++
+		if n.parent != nil && n.parent.closed {
+			r.retireNode(j, n, "ancestor_closed")
+			continue
 		}
+		if n.epoch != 0 && n.epoch != epoch {
+			r.retireNode(j, n, "policy_downgrade")
+			continue
+		}
+		valid := false
+		if s != nil {
+			s.mu.RLock()
+			valid = n.valid(s, j.initiator.Client, epoch)
+			s.mu.RUnlock()
+		}
+		if !valid {
+			r.retireNode(j, n, "binding_invalid")
+			continue
+		}
+		r.updateRevision(n, revision)
+		live++
 	}
 	return live
 }
@@ -128,7 +149,7 @@ func (r *AgentRuns) hasSpace(now time.Time) bool {
 	r.slots = 0
 	for id, j := range r.jobs {
 		if j.expired(now) {
-			delete(r.jobs, id)
+			r.expireLocked(j)
 			continue
 		}
 		if j.nodeID == "" {
@@ -152,9 +173,9 @@ func (j *agentJob) expired(now time.Time) bool {
 // or an explicitly authorized administrator of this issuer.
 func (r *AgentRuns) Inspect(id, issuer, subject string, admin bool) (RunView, bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	j := r.jobs[id]
-	if j == nil || j.initiator.Issuer != issuer || subject == "" || (!admin && j.initiator.Subject != subject) || j.expired(r.now()) {
+	if j == nil || j.initiator.Issuer != issuer || subject == "" || (!admin && j.initiator.Subject != subject) || r.expireIfDue(j) {
 		return RunView{}, false
 	}
 	r.refresh(j)

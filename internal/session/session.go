@@ -50,6 +50,7 @@ type Session struct {
 	agentPriorNodes          int
 	agentChat, agentAttached bool
 	agentPending             *agentDelivery
+	agentClose               func(string)
 
 	LastTermsFinding *TermsFinding `json:"last_terms_finding,omitempty"`
 	Agreement        *Agreement    `json:"agreement,omitempty"`
@@ -661,11 +662,15 @@ func (s *Session) AddFrame(frameType FrameType, size int64, direction FrameDirec
 // SetWebSocket marks this session as a WebSocket session
 func (s *Session) SetWebSocket() {
 	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
 	s.webSocketRequest = true
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.IsWebSocket = true
+	revoke := s.retireAgentLocked()
+	s.mu.Unlock()
+	s.persistMu.Unlock()
+	if revoke != nil {
+		revoke("websocket")
+	}
 }
 
 // RecordBackend tracks which backend was used for a request
@@ -694,7 +699,7 @@ func (s *Session) GetBackendsUsed() map[string]int {
 // SetState updates the session state
 func (s *Session) SetState(state State) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockLifecycle(state.String())
 	s.State = state
 	if state != Active {
 		now := time.Now()
@@ -708,7 +713,7 @@ func (s *Session) SetState(state State) {
 // either keeps the session alive or finds it already ended, never both.
 func (s *Session) timeOutIfIdle(timeout time.Duration) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockLifecycle("timeout")
 	if s.State != Active || time.Since(s.LastActivity) <= timeout {
 		return false
 	}
@@ -761,7 +766,7 @@ func (s *Session) Kill() {
 // killed without it.
 func (s *Session) killWith(kb *KillBlockConfig) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockLifecycle("killed")
 	if s.State == Active {
 		s.State = Killed
 		now := time.Now()
@@ -794,7 +799,7 @@ func (s *Session) Terminate() {
 
 func (s *Session) terminateWith(fallback KillBlockConfig) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockLifecycle("terminated")
 	if s.State == Active || s.State == Killed {
 		s.State = Killed
 		s.Terminated = true
@@ -896,8 +901,15 @@ func (s *Session) IdleTime() time.Duration {
 // SetMetadata sets a metadata key-value pair
 func (s *Session) SetMetadata(key, value string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var revoke func(string)
+	if key == "client" && s.Metadata[key] != value {
+		revoke = s.retireAgentLocked()
+	}
 	s.Metadata[key] = value
+	s.mu.Unlock()
+	if revoke != nil {
+		revoke("client_changed")
+	}
 }
 
 // MaxUserAgentLen caps the stored User-Agent: the header is caller-controlled.

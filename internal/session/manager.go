@@ -166,6 +166,9 @@ func (m *Manager) Run(ctx context.Context) {
 			slog.Info("session manager stopping")
 			return
 		case <-ticker.C:
+			if m.agentRuns != nil {
+				m.agentRuns.expireJobs()
+			}
 			m.checkTimeouts()
 			m.cleanup()
 		case <-persistC:
@@ -847,7 +850,9 @@ func (m *Manager) Complete(id string) {
 	sess.SetState(Completed)
 
 	// Persist completed state to store (important for Redis-backed deployments)
-	m.store.Put(sess)
+	if !m.persistTransition(sess) {
+		return
+	}
 	m.reportEnd(sess)
 
 	slog.Info("session completed",
@@ -925,7 +930,9 @@ func (m *Manager) checkTimeouts() {
 		if !ok || !cur.timeOutIfIdle(m.timeout) {
 			continue
 		}
-		m.store.Put(cur)
+		if !m.persistTransition(cur) {
+			continue
+		}
 
 		slog.Warn("session timed out",
 			"session_id", cur.ID,
@@ -960,7 +967,9 @@ func (m *Manager) checkKilledSessionsForTermination() {
 		if sess.EndTime != nil && time.Since(*sess.EndTime) > m.killResumeTimeout {
 			reported := m.endReported(sess)
 			sess.terminateWith(m.killBlockConfig)
-			m.store.Put(sess)
+			if !m.persistTransition(sess) {
+				continue
+			}
 			if reported {
 				m.keepEndReported(sess) // the end time moved
 			}
@@ -1039,7 +1048,9 @@ func (m *Manager) DrainActiveSessions() int {
 
 	for _, sess := range active {
 		sess.SetState(Completed)
-		m.store.Put(sess)
+		if !m.persistTransition(sess) {
+			continue
+		}
 		m.reportEnd(sess)
 
 		slog.Info("drained active session",

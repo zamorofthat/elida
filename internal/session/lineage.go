@@ -85,6 +85,8 @@ type RunView struct {
 }
 
 type agentJob struct {
+	id                  string
+	sequence            uint64
 	initiator           AgentInitiator
 	ticket              [32]byte
 	deadline, expiresAt time.Time
@@ -95,12 +97,16 @@ type agentJob struct {
 // AgentRuns is process-local. No job, ticket or incarnation comes from history.
 // Hold mu before pinning the store entry, then take the session lock.
 type AgentRuns struct {
-	mu    sync.Mutex
-	store *MemoryStore
-	now   func() time.Time
-	jobs  map[string]*agentJob
-	slots int
-	epoch func() uint64
+	mu         sync.Mutex
+	store      *MemoryStore
+	now        func() time.Time
+	jobs       map[string]*agentJob
+	slots      int
+	epoch      func() uint64
+	withPolicy func(func(uint64, uint64) error) error
+	sink       func([]AgentEvent) error
+	events     []AgentEvent
+	notices    []chan struct{}
 }
 
 // EnableAgentRuns runs once before starting the listeners.
@@ -109,25 +115,24 @@ func (m *Manager) EnableAgentRuns() (*AgentRuns, error) {
 	if !ok || m.agentRuns != nil {
 		return nil, errors.New("agent registration requires a fresh memory manager")
 	}
-	m.agentRuns = &AgentRuns{store: store, now: time.Now, epoch: func() uint64 { return 1 }, jobs: make(map[string]*agentJob)}
+	m.agentRuns = &AgentRuns{
+		store: store, now: time.Now,
+		epoch: func() uint64 { return 1 }, jobs: make(map[string]*agentJob),
+	}
 	return m.agentRuns, nil
 }
 
-// TrackEnforcement binds new sessions to the policy engine's current
-// enforcement epoch. Install once before starting any listener.
-func (r *AgentRuns) TrackEnforcement(epoch func() uint64) { r.epoch = epoch }
-
 func (r *AgentRuns) Start(op AgentInitiator, expiry time.Time) (AgentTicket, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	now := r.now()
 	if op.Subject == "" || op.Issuer == "" || op.Client == "" || op.Runner == "" || op.Profile == "" || !now.Before(expiry) {
 		return AgentTicket{}, errors.New("invalid agent initiator")
 	}
 	pending := 0
-	for id, j := range r.jobs {
+	for _, j := range r.jobs {
 		if j.expired(now) {
-			delete(r.jobs, id)
+			r.expireLocked(j)
 			continue
 		}
 		if j.nodeID == "" {
@@ -146,7 +151,7 @@ func (r *AgentRuns) Start(op AgentInitiator, expiry time.Time) (AgentTicket, err
 	}
 	grant := AgentTicket{JobID: AgentJobPrefix + rand.Text(), Ticket: rand.Text(), Deadline: deadline, ExpiresAt: expiry}
 	r.slots++
-	r.jobs[grant.JobID] = &agentJob{initiator: op, ticket: sha256.Sum256([]byte(grant.Ticket)), deadline: deadline, expiresAt: expiry}
+	r.jobs[grant.JobID] = &agentJob{id: grant.JobID, initiator: op, ticket: sha256.Sum256([]byte(grant.Ticket)), deadline: deadline, expiresAt: expiry}
 	return grant, nil
 }
 
@@ -162,7 +167,7 @@ func (r *AgentRuns) created(s *Session, client string) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	j := r.jobs[id]
 	if j == nil || j.initiator.Client != client || j.expired(r.now()) || j.nodeID == "" && j.incarnation != "" {
 		return
@@ -180,6 +185,8 @@ func (r *AgentRuns) created(s *Session, client string) {
 type agentDelivery struct {
 	done        chan struct{}
 	incarnation string
+	revoked     <-chan struct{}
+	revision    uint64
 }
 
 // BeginAgentChat marks the first explicit chat response as in flight.
@@ -220,6 +227,8 @@ func (r *AgentRuns) RegisterNode(ctx context.Context, p RunnerPrincipal, q Regis
 	v, pending, err := r.tryRegister(ctx, p, q, nil)
 	if pending != nil {
 		select {
+		case <-pending.revoked:
+			err = errRegistration
 		case <-pending.done:
 			v, _, err = r.tryRegister(ctx, p, q, pending)
 		case <-ctx.Done():
@@ -237,14 +246,14 @@ func (r *AgentRuns) RegisterNode(ctx context.Context, p RunnerPrincipal, q Regis
 				parent.denied++
 			}
 		}
-		r.mu.Unlock()
+		r.unlock()
 	}
 	return v, err
 }
 
 func (r *AgentRuns) runnerJobLocked(runner, id string) *agentJob {
 	j := r.jobs[id]
-	if j == nil || j.initiator.Runner != runner || j.expired(r.now()) {
+	if j == nil || j.initiator.Runner != runner || r.expireIfDue(j) {
 		return nil
 	}
 	return j
@@ -266,7 +275,7 @@ func (j *agentJob) find(parentID NodeID, sid string) (parent, bound *agentNode) 
 
 func (r *AgentRuns) tryRegister(ctx context.Context, p RunnerPrincipal, q RegisterRequest, expected *agentDelivery) (NodeView, *agentDelivery, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	j := r.runnerJobLocked(p.Runner, q.JobID)
 	if j == nil {
 		return NodeView{}, nil, errRegistration
@@ -331,25 +340,55 @@ func (r *AgentRuns) bindLocked(ctx context.Context, j *agentJob, q RegisterReque
 			return NodeView{}, nil, errRegistration
 		}
 	}
-	if ctx.Err() != nil || j.expired(r.now()) || epoch != r.epoch() || !matchesWorker(s, j.initiator.Client) {
-		return NodeView{}, nil, errRegistration
-	}
-	if bound != nil {
-		if !bound.valid(s, j.initiator.Client, epoch) {
-			return NodeView{}, nil, errRegistration
+	var result NodeView
+	var pending *agentDelivery
+	// A reload can publish a new revision before its cancellation callback
+	// reaches the registry. Check it again under the policy read lock and
+	// hold that lock until the attachment commits.
+	err := r.guard(func(current, revision uint64) error {
+		if ctx.Err() != nil || j.expired(r.now()) || epoch != current || !matchesWorker(s, j.initiator.Client) {
+			return errRegistration
 		}
-		return bound.view(q.JobID, j.nodeID), nil, nil
-	}
-	if s.RequestCount != 1 || s.agentAttached || parent == nil && j.incarnation != s.agentIncarnation {
-		return NodeView{}, nil, errRegistration
-	}
-	if !s.agentChat {
-		return NodeView{}, s.agentPending, errRegistration
-	}
+		if expected != nil && expected.revision != revision {
+			return errRegistration
+		}
+		if bound != nil {
+			if !bound.valid(s, j.initiator.Client, epoch) {
+				return errRegistration
+			}
+			result = bound.view(q.JobID, j.nodeID)
+			return nil
+		}
+		if s.RequestCount != 1 || s.agentAttached || parent == nil && j.incarnation != s.agentIncarnation {
+			return errRegistration
+		}
+		if !s.agentChat {
+			if s.agentPending != nil {
+				// Concurrent submissions for this delivery can name different parents.
+				wait := *s.agentPending
+				wait.revision = revision
+				if parent != nil {
+					r.updateRevision(parent, revision)
+					if parent.done == nil {
+						parent.done = make(chan struct{})
+					}
+					wait.revoked = parent.done
+				}
+				pending = &wait
+			}
+			return errRegistration
+		}
+		var attachErr error
+		result, attachErr = r.attachLocked(j, q, s, parent, requested, epoch, revision)
+		return attachErr
+	})
+	return result, pending, err
+}
 
+func (r *AgentRuns) attachLocked(j *agentJob, q RegisterRequest, s *Session, parent *agentNode, requested capabilities, epoch, revision uint64) (NodeView, error) {
 	n := agentNode{
-		nodeID: NodeID(rand.Text()), index: len(j.nodes), sessionID: sid, incarnation: s.agentIncarnation,
-		profile: q.Profile, parent: parent,
+		nodeID: NodeID(rand.Text()), index: len(j.nodes), sessionID: s.ID, incarnation: s.agentIncarnation,
+		profile: q.Profile, parent: parent, revision: revision,
 	}
 	if hash := s.agentAgreementHashLocked(); hash != "" && epoch != 0 && s.agentEpoch == epoch {
 		n.epoch, n.agreementVersion, n.agreementHash = epoch, s.Agreement.Version, hash
@@ -357,7 +396,7 @@ func (r *AgentRuns) bindLocked(ctx context.Context, j *agentJob, q RegisterReque
 	}
 	if parent != nil {
 		if n.scope != requested {
-			return NodeView{}, nil, errRegistration
+			return NodeView{}, errRegistration
 		}
 		n.depth = parent.depth + 1
 		parent.children++
@@ -369,13 +408,16 @@ func (r *AgentRuns) bindLocked(ctx context.Context, j *agentJob, q RegisterReque
 		j.nodes = []*agentNode{&j.agentNode}
 	}
 	s.agentAttached = true
-	return n.view(q.JobID, j.nodeID), nil, nil
+	jobID, nodeID := j.id, n.nodeID
+	s.agentClose = func(reason string) { r.closeBranch(jobID, nodeID, reason) }
+	r.record(j, &n, "registered", "")
+	return n.view(q.JobID, j.nodeID), nil
 }
 
 // Root recovers a lost registration reply. A reference is never a grant.
 func (r *AgentRuns) Root(runner, id string) (AgentRoot, bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	j := r.runnerJobLocked(runner, id)
 	if j == nil || j.nodeID == "" || r.refresh(j) == 0 {
 		return AgentRoot{}, false

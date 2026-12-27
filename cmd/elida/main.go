@@ -204,9 +204,6 @@ func main() {
 	a.initDecision()
 	a.logCorrelationSummary()
 
-	// Start session manager (handles timeouts, cleanup)
-	go a.manager.Run(ctx)
-
 	// Enforce storage retention: one sweep now, then one per interval.
 	if a.sqliteStore != nil {
 		go a.sqliteStore.RunRetention(ctx, a.retentionPolicy(), storage.DefaultRetentionInterval)
@@ -235,6 +232,8 @@ func main() {
 		os.Exit(1)
 	}
 	a.initControlAPI()
+	// Finish installing agent lifecycle hooks before the first cleanup tick.
+	go a.manager.Run(ctx)
 
 	errChan := a.startServers()
 
@@ -1466,7 +1465,10 @@ func (a *app) initListeners() error {
 		return err
 	}
 	if a.policyEngine != nil {
-		a.agentRuns.TrackEnforcement(a.policyEngine.EnforcementEpoch)
+		a.agentRuns.TrackPolicy(a.policyEngine)
+	}
+	if a.sqliteStore != nil {
+		a.agentRuns.SetEventSink(a.sqliteStore.AppendAgentEvents)
 	}
 	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, a.agentRuns, tokens)
 	return err
