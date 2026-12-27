@@ -33,7 +33,12 @@ func agentBootstrap(t *testing.T, p *Proxy) (*http.Request, func() bool) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Session-ID", raw)
 	req.Header.Set("X-Elida-API-Key", "alice-key")
-	return req, func() bool { _, ok := runs.Register(t.Context(), "local", g.JobID, g.Ticket, raw); return ok }
+	return req, func() bool {
+		_, registerErr := runs.RegisterNode(t.Context(), session.RunnerPrincipal{Runner: "local"}, session.RegisterRequest{
+			JobID: g.JobID, Ticket: g.Ticket, SessionID: raw,
+		})
+		return registerErr == nil
+	}
 }
 
 func TestAgentRunProbeIsolation(t *testing.T) {

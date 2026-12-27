@@ -330,9 +330,11 @@ func TestAgentRunBootstrap(t *testing.T) {
 			if _, ok := runs.Root("local", grant.JobID); ok {
 				t.Fatal("headers registered a node")
 			}
-			_, ok := runs.Register(t.Context(), "local", grant.JobID, grant.Ticket, raw)
-			if ok != (kind == "explicit") {
-				t.Fatalf("registration %v after HTTP %d, retries %d", ok, w.Code, len(sent()))
+			_, registerErr := runs.RegisterNode(t.Context(), session.RunnerPrincipal{Runner: "local"}, session.RegisterRequest{
+				JobID: grant.JobID, Ticket: grant.Ticket, SessionID: raw,
+			})
+			if (registerErr == nil) != (kind == "explicit") {
+				t.Fatalf("registration error %v after HTTP %d, retries %d", registerErr, w.Code, len(sent()))
 			}
 			for _, url := range []string{"/v1/nodes", "/v1/jobs/id/root"} {
 				attempt := termsRequest(t, nil)

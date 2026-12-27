@@ -77,23 +77,25 @@ func (s *Server) Shutdown(ctx context.Context) error { return s.server.Shutdown(
 
 // Decode the flat wire object with presence information. A null or empty
 // field cannot disguise a second credential or override a job's profile.
-func registration(w http.ResponseWriter, r *http.Request) (session.RegisterRequest, bool) {
+func registration(w http.ResponseWriter, r *http.Request) (session.RegisterRequest, error) {
 	var fields map[string]string
 	if json.UnmarshalRead(http.MaxBytesReader(w, r.Body, 4096), &fields) != nil {
-		return session.RegisterRequest{}, false
+		return session.RegisterRequest{}, session.ErrInvalidRegistration
 	}
 	for k, v := range fields {
 		if v == "" {
-			return session.RegisterRequest{}, false
+			return session.RegisterRequest{}, session.ErrInvalidRegistration
 		}
 		switch k {
 		case "job_id", "session_id", "ticket", "parent_id", "profile":
 		default:
-			return session.RegisterRequest{}, false
+			return session.RegisterRequest{}, session.ErrInvalidRegistration
 		}
 	}
-	q := session.RegisterRequest{JobID: fields["job_id"], SessionID: fields["session_id"], Ticket: fields["ticket"], ParentID: session.NodeID(fields["parent_id"]), Profile: session.ProfileID(fields["profile"])}
-	return q, q.JobID != "" && q.SessionID != "" && (q.Ticket == "") != (q.ParentID == "") && (q.ParentID == "" || q.Profile != "")
+	return session.RegisterRequest{
+		JobID: fields["job_id"], SessionID: fields["session_id"], Ticket: fields["ticket"],
+		ParentID: session.NodeID(fields["parent_id"]), Profile: session.ProfileID(fields["profile"]),
+	}, nil
 }
 
 func handle(w http.ResponseWriter, r *http.Request, runs *session.AgentRuns, runner string) {
@@ -106,12 +108,15 @@ func handle(w http.ResponseWriter, r *http.Request, runs *session.AgentRuns, run
 	status := http.StatusOK
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes":
-		req, valid := registration(w, r)
-		if !valid {
+		req, err := registration(w, r)
+		var node session.NodeView
+		if err == nil {
+			node, err = runs.RegisterNode(r.Context(), session.RunnerPrincipal{Runner: runner}, req)
+		}
+		if errors.Is(err, session.ErrInvalidRegistration) {
 			http.Error(w, "invalid registration", http.StatusBadRequest)
 			return
 		}
-		node, err := runs.RegisterNode(r.Context(), session.RunnerPrincipal{Runner: runner}, req)
 		if errors.Is(err, session.ErrAgentCapacity) {
 			http.Error(w, "registration capacity reached", http.StatusTooManyRequests)
 			return

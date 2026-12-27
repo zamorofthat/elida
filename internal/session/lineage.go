@@ -14,8 +14,9 @@ import (
 const AgentJobPrefix = "ar_"
 
 var (
-	ErrAgentCapacity = errors.New("agent run capacity reached")
-	errRegistration  = errors.New("agent registration denied")
+	ErrAgentCapacity       = errors.New("agent run capacity reached")
+	ErrInvalidRegistration = errors.New("invalid agent registration request")
+	errRegistration        = errors.New("agent registration denied")
 )
 
 // AgentInitiator is supplied by the authenticated control plane only.
@@ -206,31 +207,47 @@ func (m *Manager) RegisterNode(ctx context.Context, principal RunnerPrincipal, r
 	return m.agentRuns.RegisterNode(ctx, principal, request)
 }
 
-// Register preserves the root-only runner contract.
-func (r *AgentRuns) Register(ctx context.Context, runner, id, ticket, raw string) (AgentRoot, bool) {
-	v, err := r.RegisterNode(ctx, RunnerPrincipal{Runner: runner}, RegisterRequest{JobID: id, Ticket: ticket, SessionID: raw})
-	return AgentRoot{JobID: v.JobID, NodeID: string(v.NodeID)}, err == nil
-}
-
 // RegisterNode waits for an in-flight final write without holding locks.
 // Recheck all identities, limits and lifetimes when the write finishes.
 func (r *AgentRuns) RegisterNode(ctx context.Context, p RunnerPrincipal, q RegisterRequest) (NodeView, error) {
-	if !SafeID(q.SessionID) || !strings.HasPrefix(q.SessionID, q.JobID+".") || (q.Ticket == "") == (q.ParentID == "") {
+	if q.JobID == "" || q.SessionID == "" || (q.Ticket == "") == (q.ParentID == "") ||
+		(q.ParentID != "" && q.Profile == "") {
+		return NodeView{}, ErrInvalidRegistration
+	}
+	if !SafeID(q.SessionID) || !strings.HasPrefix(q.SessionID, q.JobID+".") {
 		return NodeView{}, errRegistration
 	}
 	v, pending, err := r.tryRegister(ctx, p, q, nil)
-	if pending == nil {
-		return v, err
+	if pending != nil {
+		select {
+		case <-pending.done:
+			v, _, err = r.tryRegister(ctx, p, q, pending)
+		case <-ctx.Done():
+			return NodeView{}, ctx.Err()
+		case <-time.After(5 * time.Second):
+			err = errRegistration
+		}
 	}
-	select {
-	case <-pending.done:
-		v, _, err = r.tryRegister(ctx, p, q, pending)
-		return v, err
-	case <-ctx.Done():
-		return NodeView{}, ctx.Err()
-	case <-time.After(5 * time.Second):
-		return NodeView{}, errRegistration
+	// Count the final refusal once, including a delivery timeout. A wait
+	// followed by a successful attachment is not a denial.
+	if err != nil && q.ParentID != "" {
+		r.mu.Lock()
+		if j := r.runnerJobLocked(p.Runner, q.JobID); j != nil {
+			if parent, _ := j.find(q.ParentID, ""); parent != nil {
+				parent.denied++
+			}
+		}
+		r.mu.Unlock()
 	}
+	return v, err
+}
+
+func (r *AgentRuns) runnerJobLocked(runner, id string) *agentJob {
+	j := r.jobs[id]
+	if j == nil || j.initiator.Runner != runner || j.expired(r.now()) {
+		return nil
+	}
+	return j
 }
 
 // A job contains at most 64 nodes. Registration order is also the stable
@@ -247,11 +264,11 @@ func (j *agentJob) find(parentID NodeID, sid string) (parent, bound *agentNode) 
 	return parent, bound
 }
 
-func (r *AgentRuns) tryRegister(ctx context.Context, p RunnerPrincipal, q RegisterRequest, expected *agentDelivery) (view NodeView, pending *agentDelivery, err error) {
+func (r *AgentRuns) tryRegister(ctx context.Context, p RunnerPrincipal, q RegisterRequest, expected *agentDelivery) (NodeView, *agentDelivery, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	j := r.jobs[q.JobID]
-	if j == nil || j.initiator.Runner != p.Runner || j.expired(r.now()) {
+	j := r.runnerJobLocked(p.Runner, q.JobID)
+	if j == nil {
 		return NodeView{}, nil, errRegistration
 	}
 	sid := NamedSessionID(j.initiator.Client, q.SessionID, "")
@@ -266,11 +283,6 @@ func (r *AgentRuns) tryRegister(ctx context.Context, p RunnerPrincipal, q Regist
 		if parent == nil {
 			return NodeView{}, nil, errRegistration
 		}
-		defer func() {
-			if err != nil && pending == nil {
-				parent.denied++
-			}
-		}()
 		if bound != nil {
 			if bound.parent != parent || bound.profile != q.Profile {
 				return NodeView{}, nil, errRegistration
@@ -364,8 +376,8 @@ func (r *AgentRuns) bindLocked(ctx context.Context, j *agentJob, q RegisterReque
 func (r *AgentRuns) Root(runner, id string) (AgentRoot, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	j := r.jobs[id]
-	if j == nil || j.initiator.Runner != runner || j.nodeID == "" || j.expired(r.now()) || r.refresh(j) == 0 {
+	j := r.runnerJobLocked(runner, id)
+	if j == nil || j.nodeID == "" || r.refresh(j) == 0 {
 		return AgentRoot{}, false
 	}
 	return AgentRoot{JobID: id, NodeID: string(j.nodeID)}, true

@@ -63,15 +63,17 @@ func TestLineageBoundOnce(t *testing.T) {
 	grant := issueTestRun(t, r)
 	raw := grant.JobID + ".worker"
 	id := NamedSessionID("dev", raw, "")
-	redeem := func() (AgentRoot, bool) { return r.Register(t.Context(), "local", grant.JobID, grant.Ticket, raw) }
-	if _, ok := redeem(); ok || m.store.Count(nil) != 0 {
+	principal := RunnerPrincipal{Runner: "local"}
+	req := RegisterRequest{JobID: grant.JobID, Ticket: grant.Ticket, SessionID: raw}
+	redeem := func() (NodeView, error) { return r.RegisterNode(t.Context(), principal, req) }
+	if _, redeemErr := redeem(); redeemErr == nil || m.store.Count(nil) != 0 {
 		t.Fatal("registration created session")
 	}
 	s, err := m.AcquireWithClient(id, "model", "", "dev")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := redeem(); ok {
+	if _, redeemErr := redeem(); redeemErr == nil {
 		t.Fatal("no admitted chat")
 	}
 	terms := Terms{Model: "model"}
@@ -80,19 +82,21 @@ func TestLineageBoundOnce(t *testing.T) {
 	if finish := s.BeginAgentChat(); finish != nil {
 		finish(true)
 	}
-	if _, ok := r.Register(t.Context(), "other", grant.JobID, grant.Ticket, raw); ok {
+	if _, registerErr := r.RegisterNode(t.Context(), RunnerPrincipal{Runner: "other"}, req); registerErr == nil {
 		t.Fatal("wrong runner")
 	}
-	if _, ok := r.Register(t.Context(), "local", grant.JobID, "forged", raw); ok {
+	forged := req
+	forged.Ticket = "forged"
+	if _, registerErr := r.RegisterNode(t.Context(), principal, forged); registerErr == nil {
 		t.Fatal("forged")
 	}
 	start := make(chan struct{})
 	var wg sync.WaitGroup
-	results := make(chan AgentRoot, 2)
+	results := make(chan NodeView, 2)
 	for range 2 {
 		wg.Go(func() {
 			<-start
-			if root, ok := redeem(); ok {
+			if root, redeemErr := redeem(); redeemErr == nil {
 				results <- root
 			}
 		})
@@ -106,13 +110,13 @@ func TestLineageBoundOnce(t *testing.T) {
 	if j := r.jobs[grant.JobID]; j.agreementHash == "" || j.agreementHash != s.AgreementHash() || j.initiator.Subject != "operator" || j.initiator.Issuer != "issuer" || j.initiator.Profile != "review" {
 		t.Fatal("missing agreement or operator binding")
 	}
-	if got, ok := r.Root("local", grant.JobID); !ok || got != root || got.NodeID == "" || got.JobID != grant.JobID {
+	if got, ok := r.Root("local", grant.JobID); !ok || got.NodeID != string(root.NodeID) || got.NodeID == "" || got.JobID != grant.JobID {
 		t.Fatal("recovery")
 	}
 	if _, ok := r.Root("other", grant.JobID); ok {
 		t.Fatal("exposed job")
 	}
-	if _, ok := redeem(); ok {
+	if _, redeemErr := redeem(); redeemErr == nil {
 		t.Fatal("ticket replay")
 	}
 	*now = now.Add(time.Hour)
@@ -186,7 +190,8 @@ func TestLineageRejectsStaleAndAmbiguous(t *testing.T) {
 			case "restart":
 				_, r, _ = newTestRuns(t)
 			}
-			if _, ok := r.Register(t.Context(), "local", g.JobID, g.Ticket, raw); ok {
+			req := RegisterRequest{JobID: g.JobID, Ticket: g.Ticket, SessionID: raw}
+			if _, registerErr := r.RegisterNode(t.Context(), RunnerPrincipal{Runner: "local"}, req); registerErr == nil {
 				t.Fatal("invalid binding")
 			}
 		})
@@ -210,9 +215,11 @@ func TestLineagePendingDelivery(t *testing.T) {
 				finish := s.BeginAgentChat()
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
+				principal := RunnerPrincipal{Runner: "local"}
+				req := RegisterRequest{JobID: g.JobID, Ticket: g.Ticket, SessionID: raw}
 				redeem := func(ctx context.Context) bool {
-					_, ok := runs.Register(ctx, "local", g.JobID, g.Ticket, raw)
-					return ok
+					_, registerErr := runs.RegisterNode(ctx, principal, req)
+					return registerErr == nil
 				}
 				result := make(chan bool, 1)
 				go func() { result <- redeem(ctx) }()
@@ -222,7 +229,9 @@ func TestLineagePendingDelivery(t *testing.T) {
 				}
 				// Neither the registry nor the store may be locked during delivery.
 				issueTestRun(t, runs)
-				if _, ok := runs.Register(t.Context(), "local", g.JobID, "forged", raw); ok {
+				forged := req
+				forged.Ticket = "forged"
+				if _, registerErr := runs.RegisterNode(t.Context(), principal, forged); registerErr == nil {
 					t.Fatal("forged ticket accepted")
 				}
 				switch kind {
@@ -408,6 +417,25 @@ func raceWorkers(t *testing.T, m *Manager, first, second RegisterRequest) {
 	}
 }
 
+func TestLineageMalformedChild(t *testing.T) {
+	m, r, _ := newTestRuns(t)
+	root := supervisor(t, m, workerTerms())
+	req := childRequest(t, m, root, "child", "reader")
+	if _, err := m.RegisterNode(t.Context(), RunnerPrincipal{Runner: "other"}, req); err == nil {
+		t.Fatal("unexpected registration by a different runner")
+	}
+	req.Profile = ""
+	if _, err := m.RegisterNode(t.Context(), RunnerPrincipal{Runner: "local"}, req); !errors.Is(err, ErrInvalidRegistration) {
+		t.Fatalf("missing profile returned %v", err)
+	}
+	view, ok := r.Inspect(root.JobID, "issuer", "operator", false)
+	if !ok || len(view.Nodes) != 1 || view.Nodes[0].Denied != 0 {
+		t.Fatal("malformed or unauthenticated request counted against the parent")
+	}
+	req.Profile = "reader"
+	attachWorker(t, m, req)
+}
+
 func TestLineageConcurrentAttach(t *testing.T) {
 	m, _, _ := newTestRuns(t)
 	root := supervisor(t, m, workerTerms())
@@ -531,7 +559,7 @@ func TestLineageParentPrecedesChild(t *testing.T) {
 }
 
 func TestLineagePendingChild(t *testing.T) {
-	for _, change := range []string{"none", "kill", "replace", "expire"} {
+	for _, change := range []string{"none", "kill", "replace", "expire", "timeout"} {
 		t.Run(change, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				m, _, now := newTestRuns(t)
@@ -544,9 +572,10 @@ func TestLineagePendingChild(t *testing.T) {
 				s.TouchAndRecord(1, "small")
 				m.CheckTerms(s, workerTerms(), workerTerms(), true)
 				finish := s.BeginAgentChat()
+				req := RegisterRequest{JobID: root.JobID, SessionID: raw, Profile: "reader", ParentID: root.NodeID}
 				result := make(chan error, 1)
 				go func() {
-					_, attachErr := m.RegisterNode(t.Context(), RunnerPrincipal{Runner: "local"}, RegisterRequest{JobID: root.JobID, SessionID: raw, Profile: "reader", ParentID: root.NodeID})
+					_, attachErr := m.RegisterNode(t.Context(), RunnerPrincipal{Runner: "local"}, req)
 					result <- attachErr
 				}()
 				synctest.Wait()
@@ -561,10 +590,34 @@ func TestLineagePendingChild(t *testing.T) {
 					workerChat(t, m, raw, "dev", workerTerms(), "enforce")
 				case "expire":
 					*now = now.Add(time.Hour)
+				case "timeout":
+					time.Sleep(6 * time.Second) // virtual clock
+					synctest.Wait()
+					if len(result) == 0 {
+						t.Fatal("waiter did not time out")
+					}
 				}
 				finish(true)
 				if got := <-result; (got == nil) != (change == "none") {
 					t.Fatalf("after %s: %v", change, got)
+				}
+				if change == "expire" {
+					return
+				}
+				wantDenied := uint64(1)
+				if change == "none" {
+					wantDenied = 0
+				}
+				view, ok := m.agentRuns.Inspect(root.JobID, "issuer", "operator", false)
+				if !ok || len(view.Nodes) == 0 || view.Nodes[0].Denied != wantDenied {
+					t.Fatalf("expected %d denials after %s, got %+v", wantDenied, change, view.Nodes)
+				}
+				if change == "timeout" {
+					attachWorker(t, m, req)
+					view, _ = m.agentRuns.Inspect(root.JobID, "issuer", "operator", false)
+					if len(view.Nodes) != 2 || view.Nodes[0].Allowed != 1 || view.Nodes[0].Denied != 1 {
+						t.Fatal("retry changed the timeout count")
+					}
 				}
 			})
 		})
