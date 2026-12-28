@@ -15,6 +15,7 @@ import (
 	"time"
 )
 
+const workerArg = "-test.run=^TestSBCWorkerProbe$"
 const workerMarker = "runner-credential:draft-write:runner-socket:protected-tcp denied"
 
 // The trusted parent first proves that each resource exists and is usable.
@@ -67,7 +68,7 @@ func (f *agentFixture) checkWorker(t *testing.T) {
 // TestSBCWorkerProbe re-executes only the fixed probes in this test binary.
 func TestSBCWorkerProbe(t *testing.T) {
 	dir := os.Getenv("SBC_PROBE")
-	if dir == "" {
+	if dir == "" || len(os.Args) != 2 || os.Args[1] != workerArg {
 		return
 	}
 	if os.Getenv("ELIDA_SBC_TEST_TOKEN") != "" {
@@ -97,5 +98,11 @@ func TestSBCWorkerProbe(t *testing.T) {
 		}
 		denied(target.network, err)
 	}
-	fmt.Println(workerMarker)
+	// Only this child is sandboxed. Returning to testing would try to
+	// write a second coverage report after Linux has denied file opens.
+	// The parent checks both the exit status and the marker, and owns coverage.
+	if !t.Failed() {
+		fmt.Println(workerMarker)
+		os.Exit(0)
+	}
 }

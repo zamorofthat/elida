@@ -10,7 +10,7 @@ import (
 )
 
 func workerCommand(ctx context.Context, exe, _ string) *exec.Cmd {
-	return exec.CommandContext(ctx, exe, "-test.run=^TestSBCWorkerProbe$")
+	return exec.CommandContext(ctx, exe, workerArg)
 }
 
 // Restrict the fixed Go probe on every thread. Fail if the kernel cannot

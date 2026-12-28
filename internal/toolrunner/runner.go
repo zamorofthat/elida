@@ -112,9 +112,12 @@ func (r *Runner) Reserve(ctx context.Context, path string, body []byte) (session
 	return grant, nil
 }
 
-// Dispatch sends one fresh authorization immediately before the fixed adapter.
-// No retries, including after a lost receipt or an uncertain effect.
+// Dispatch accepts a new operation without a review handle. A challenge
+// captures the validated operation by value so only Retry can resubmit it.
 func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.Receipt, error) {
+	if !op.Valid() {
+		return toolauth.Receipt{}, session.ErrToolDenied
+	}
 	return r.dispatch(ctx, op, "")
 }
 
@@ -128,12 +131,15 @@ type PendingReview struct {
 
 func (*PendingReview) Error() string { return "approval required" }
 func (p *PendingReview) Retry(ctx context.Context) (toolauth.Receipt, error) {
+	if p == nil || p.runner == nil || !toolauth.ValidReviewID(p.id) || !p.operation.Valid() {
+		return toolauth.Receipt{}, session.ErrToolDenied
+	}
 	return p.runner.dispatch(ctx, p.operation, p.id)
 }
 
 func (r *Runner) dispatch(ctx context.Context, op toolauth.Operation, id string) (toolauth.Receipt, error) {
 	draft := op.Tool == "draft.create"
-	if !op.Valid() || op.JobID != r.job || op.NodeID != r.node || draft && r.drafts == nil || !draft && r.read == nil {
+	if op.JobID != r.job || op.NodeID != r.node || draft && r.drafts == nil || !draft && r.read == nil {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	q := toolauth.Request{Operation: op, Nonce: rand.Text()}

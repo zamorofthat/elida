@@ -132,10 +132,6 @@ func (q *Queue) List() []Record {
 	return items
 }
 
-func (q *Queue) Review(id, reviewer string, approve bool) bool {
-	return q.ReviewAs(id, "", reviewer, approve)
-}
-
 // ReviewAs receives an issuer only from the authenticated control handler.
 // The pilot has one issuer. An unverified or differently scoped reviewer
 // cannot decide a tool request, even if their subject string differs.
@@ -158,7 +154,12 @@ func (q *Queue) ReviewAs(id, issuer, reviewer string, approve bool) bool {
 	}
 	q.entries[id] = item
 	q.mu.Unlock()
-	slog.Info("human approval reviewed", "reviewer", reviewer, "decision", item.State, "action", item.Action)
+	correlation := slog.String("approval_id", item.ID)
+	if item.Action == ToolAction {
+		// The operation links to the receipt. Its retry handle stays private.
+		correlation = slog.String("operation_id", item.OperationID)
+	}
+	slog.Info("human approval reviewed", correlation, "reviewer", reviewer, "decision", item.State, "action", item.Action)
 	return true
 }
 

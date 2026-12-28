@@ -192,7 +192,7 @@ func TestFleetChangeNeedsHumanReview(t *testing.T) {
 	var retry struct {
 		ID string `json:"approval_id"`
 	}
-	if json.Unmarshal(pending.Body.Bytes(), &retry) != nil || !q.Review(retry.ID, "oidc:other", true) {
+	if json.Unmarshal(pending.Body.Bytes(), &retry) != nil || !q.ReviewAs(retry.ID, "", "oidc:other", true) {
 		t.Fatal("approval failed")
 	}
 	if opRequest(h, "admin", "PUT", "fleet", strings.ReplaceAll(policy, "local", "remote"), retry.ID).Code != 403 {

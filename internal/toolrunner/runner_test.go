@@ -120,6 +120,20 @@ func (u unexpectedRequest) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, nil
 }
 
+func TestIncompleteReviewCannotDispatch(t *testing.T) {
+	job, node := "ar_"+rand.Text(), session.NodeID(rand.Text())
+	r := New("unused", "secret", job, node, func(context.Context, string) error { t.Fatal("unapproved read"); return nil })
+	r.client.Transport = unexpectedRequest{t}
+	op := toolauth.NewRead(job, node, rand.Text(), "call")
+	bad := op
+	bad.Arguments.ID = "other"
+	for _, pending := range []*PendingReview{nil, {}, {runner: r, operation: op}, {runner: r, operation: bad, id: rand.Text()}} {
+		if _, err := pending.Retry(t.Context()); !errors.Is(err, session.ErrToolDenied) {
+			t.Fatal("incomplete review did not fail closed", err)
+		}
+	}
+}
+
 func TestToolReviewPrivateRetry(t *testing.T) {
 	job := "ar_" + rand.Text()
 	node := session.NodeID(rand.Text())
