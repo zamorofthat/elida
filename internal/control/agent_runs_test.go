@@ -10,6 +10,7 @@ import (
 
 	"elida/internal/config"
 	"elida/internal/identity"
+	"elida/internal/mcpcatalog"
 	"elida/internal/session"
 )
 
@@ -134,5 +135,25 @@ func TestAgentRunVisibility(t *testing.T) {
 	defer otherIssuer.StopStreams()
 	if w := opRequest(otherIssuer, "operator", "GET", path, "", ""); w.Code != 404 {
 		t.Fatal("issuer mismatch", w.Code)
+	}
+}
+func TestMCPCatalogCannotStartLocalJob(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := session.NewManager(store, time.Minute)
+	runs, err := m.EnableAgentRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := config.AgentRunner{Name: "local", Client: "dev", Operators: []string{"person-operator"}, Profiles: []string{"reader"}}
+	managed := local
+	managed.Name, managed.Client = "managed", "catalog"
+	managed.MCPCatalog = &mcpcatalog.Registration{ServerID: mcpcatalog.ServerID}
+	h := New(store, m, WithAuth("admin-key"), WithOIDC(jobLogin{}), WithAgentRuns(runs, "https://issuer.example", []config.AgentRunner{local, managed}))
+	defer h.StopStreams()
+	for runner, want := range map[string]int{"managed": 403, "local": 201} {
+		w := opRequest(h, "operator", "POST", "agent-runs", `{"runner":"`+runner+`","profile":"reader"}`, "")
+		if w.Code != want {
+			t.Errorf("runner %s status %d, want %d", runner, w.Code, want)
+		}
 	}
 }

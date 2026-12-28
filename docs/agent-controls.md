@@ -91,6 +91,26 @@ SQLite `agent_events` records `read_intent` before authorization, `read_authoriz
 
 To stop the pilot, suspend the runner, reconcile any missing receipts, switch to `observe` or `off` and restart. Keep the adapter isolated. To run the synthetic Unix socket fixture without provider keys, use `go test -race ./internal/proxy -run 'TestToolTurn'`.
 
+### Reserve a runner for MCP discovery
+
+**Experimental and off by default.** Leave `mcp_catalog` unset for existing adapters. Adding it reserves one dedicated runner with `profiles: [reader]` in enforce mode. ELIDA validates the registration and refuses job tickets for this runner until execution support is available. Starting ELIDA does not launch a server. The discovery client is internal to the runner on Linux and macOS.
+
+Place this mapping under the dedicated `agent_controls.runners[]` entry. Replace both placeholders with lowercase SHA-256 digests of the approved files. Use a new positive revision for each change.
+
+```yaml
+mcp_catalog:
+  server_id: catalog-local
+  revision: 1
+  protocol_version: "2026-07-28"
+  schema_sha256: ec1e27d9de301dd632a401f1ec8d2fca2bd00286642d9ec55f72223569f3c2cb
+  binary_sha256: "<server binary digest>"
+  resource_sha256: "<synthetic catalog digest>"
+```
+
+The trusted runner supplies absolute paths to read-only files owned by root or the runner. It checks private copies of the executable (up to 128 MiB) and catalog (up to 1 MiB) against the registration. The child receives the catalog on read-only file descriptor 3 and an empty environment. Keep the files and runner outside worker access. The operator must independently trust and isolate the executable.
+
+Discovery accepts only `catalog-local` version `1.0.0` advertising one `catalog_read` tool for `dependency-01`. The output schema permits only a required `status` of `available` or `unavailable`. The runner sends `server/discover` and `tools/list` once each, with a five-second deadline and a 64 KiB frame limit. Unexpected messages, catalog changes and process loss invalidate the binding. A restart gets a new generation.
+
 ## Review a tool operation
 
 In enforce mode, configure a second OIDC identity with the `approver` role and enable `approvals`. This example requires review of every pilot operation, including reads. Add `tool_policy` under the existing `agent_controls` block only if you want external decisions.
