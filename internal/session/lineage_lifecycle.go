@@ -145,6 +145,7 @@ type AgentEvent struct {
 	At                       time.Time
 	Kind, Reason             string
 	OperationID              string
+	RunnerRef                string
 }
 
 // SetEventSink installs the optional history writer before startup.

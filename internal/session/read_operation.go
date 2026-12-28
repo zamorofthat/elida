@@ -29,6 +29,9 @@ func (r *AgentRuns) toolEvent(j *agentJob, op *toolOperation, id, kind string) A
 	}
 	e := r.newEvent(j, op.node, prefix+kind, op.tool)
 	e.OperationID = id
+	if op.tool == "draft.create" {
+		e.RunnerRef = RunnerScope(j.initiator.Runner, j.initiator.Client)
+	}
 	return e
 }
 
@@ -228,13 +231,39 @@ func (r *AgentRuns) toolOperation(p RunnerPrincipal, id string) (*agentJob, *too
 	return j, j.operations[id]
 }
 
-// ToolState never returns authority. Without a terminal receipt the actual
-// result remains unknown, including after a lost authorization response.
+// RunnerScope binds durable receipts to a runner and its configured client
+// without storing either name or the rotating socket credential.
+func RunnerScope(runner, client string) string {
+	return digest([]byte(runner + "\x00" + client))
+}
+
+// DraftSequence orders a late receipt with any live lifecycle events. The
+// history writer must independently verify the persisted authorization.
+// A forgotten job has no further live sequence allocations.
+func (r *AgentRuns) DraftSequence(p RunnerPrincipal, id, scope string) (uint64, error) {
+	r.mu.Lock()
+	defer r.unlock()
+	j, op := r.toolOperation(p, id)
+	if j == nil {
+		return 0, nil
+	}
+	if op == nil || op.tool != "draft.create" || scope != RunnerScope(p.Runner, j.initiator.Client) {
+		return 0, ErrToolDenied
+	}
+	if op.state != "authorized" {
+		return 0, ErrToolConflict
+	}
+	j.sequence++
+	return j.sequence, nil
+}
+
+// ToolState serves volatile reads and pending reviews. Once a draft
+// leaves review, only durable history can attest to its outcome.
 func (r *AgentRuns) ToolState(p RunnerPrincipal, id string) (string, bool) {
 	r.mu.Lock()
 	defer r.unlock()
 	_, op := r.toolOperation(p, id)
-	if op == nil {
+	if op == nil || op.tool == "draft.create" && op.state != "review" {
 		return "", false
 	}
 	if op.state == "review" || op.state == "authorized" || op.state == "pending" || op.state == "committing" {

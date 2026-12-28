@@ -24,6 +24,7 @@ type Runner struct {
 	base, token, job string
 	node             session.NodeID
 	read             func(context.Context, string) error
+	drafts           *DraftStore
 }
 
 // New binds a worker channel to a registered node. The callback owns the
@@ -99,7 +100,7 @@ func (r *Runner) Reserve(ctx context.Context, path string, body []byte) (session
 	return grant, nil
 }
 
-// Dispatch sends one fresh authorization immediately before the fixed read.
+// Dispatch sends one fresh authorization immediately before the fixed adapter.
 // No retries, including after a lost receipt or an uncertain effect.
 func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.Receipt, error) {
 	return r.dispatch(ctx, op, "")
@@ -119,7 +120,8 @@ func (p *PendingReview) Retry(ctx context.Context) (toolauth.Receipt, error) {
 }
 
 func (r *Runner) dispatch(ctx context.Context, op toolauth.Operation, id string) (toolauth.Receipt, error) {
-	if !op.Valid() || op.Tool != "catalog.read" || op.JobID != r.job || op.NodeID != r.node || r.read == nil {
+	draft := op.Tool == "draft.create"
+	if !op.Valid() || op.JobID != r.job || op.NodeID != r.node || draft && r.drafts == nil || !draft && r.read == nil {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	q := toolauth.Request{Operation: op, Nonce: rand.Text()}
@@ -130,7 +132,16 @@ func (r *Runner) dispatch(ctx context.Context, op toolauth.Operation, id string)
 	}
 	now := time.Now()
 	if d.Decision != "allow" || d.OperationID != op.OperationID || d.NodeID != r.node || d.Binding != q.Binding() ||
-		ctx.Err() != nil || !now.Before(deadline) || !now.Before(d.ExpiresAt) || d.ExpiresAt.After(now.Add(2*time.Second)) {
+		!now.Before(deadline) || !now.Before(d.ExpiresAt) || d.ExpiresAt.After(now.Add(2*time.Second)) || draft && !toolauth.ValidReviewID(id) {
+		return toolauth.Receipt{}, session.ErrToolDenied
+	}
+	if d.ExpiresAt.Before(deadline) {
+		deadline = d.ExpiresAt
+	}
+	if draft {
+		return r.createDraft(ctx, op, deadline)
+	}
+	if ctx.Err() != nil {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	err := r.read(ctx, op.Arguments.ID)
@@ -145,6 +156,17 @@ func (r *Runner) Record(ctx context.Context, receipt toolauth.Receipt) error {
 	if !toolauth.BelongsTo(receipt.OperationID, r.job) {
 		return session.ErrToolDenied
 	}
+	if r.drafts != nil {
+		if !receipt.ValidDraft() {
+			return session.ErrToolDenied
+		}
+		evidence, err := r.observed(ctx, receipt.OperationID)
+		if err != nil || (receipt.Outcome == "succeeded" || evidence.Outcome == "succeeded") && evidence != receipt {
+			return session.ErrToolConflict
+		}
+	} else if !receipt.ValidRead() {
+		return session.ErrToolDenied
+	}
 	return r.request(ctx, "/v1/tool-operations/receipt", receipt, nil, "")
 }
 
@@ -153,5 +175,9 @@ func (r *Runner) Lookup(ctx context.Context, id string) (toolauth.Receipt, error
 	if !toolauth.BelongsTo(id, r.job) || r.request(ctx, "/v1/tool-operations/"+id, nil, &receipt, "") != nil || receipt.OperationID != id {
 		return toolauth.Receipt{}, errUnavailable
 	}
-	return receipt, nil
+	if (receipt.Outcome == "unknown" || receipt.Outcome == "denied") && receipt.RecordRef == "" ||
+		r.drafts != nil && receipt.ValidDraft() || r.drafts == nil && receipt.ValidRead() {
+		return receipt, nil
+	}
+	return toolauth.Receipt{}, errUnavailable
 }

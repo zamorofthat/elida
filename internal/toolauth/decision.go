@@ -93,6 +93,7 @@ func (q Request) Binding() string {
 type Receipt struct {
 	OperationID string `json:"operation_id"`
 	Outcome     string `json:"outcome"`
+	RecordRef   string `json:"record_ref,omitempty"`
 }
 
 // Reject extra members even when their value is empty or null. The two

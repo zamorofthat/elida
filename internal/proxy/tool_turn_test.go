@@ -85,3 +85,25 @@ func TestToolTurnDebugPrivacy(t *testing.T) {
 		t.Fatal("incorrect debug preview scope")
 	}
 }
+
+func TestToolTurnPrivateMetadata(t *testing.T) {
+	p, _, _ := stickyPair(t)
+	p.config.AgentControls.Mode = "enforce"
+	s := session.NewSession("alice:ar_job.worker", "model", "")
+	call := ToolCallInfo{Name: "name-marker", Type: "type-marker", ID: "id-marker", Arguments: `{"secret":"private-marker"}`}
+	p.recordToolCall(s, call)
+	p.recordToolCall(s, call)
+	call.Name = "draft_create"
+	call.Type = "function"
+	call.ID = "second-marker"
+	p.recordToolCall(s, call)
+	snap := s.Snapshot()
+	if snap.ToolCalls != 2 || snap.ToolCallCounts["draft_create"] != 1 || snap.ToolCallCounts["unknown"] != 1 {
+		t.Fatal("unexpected private counts")
+	}
+	for _, tc := range snap.ToolCallHistory {
+		if strings.Contains(tc.ToolType+tc.ToolName+tc.RequestID, "marker") || tc.RequestID == "" || len(tc.Arguments) > 0 {
+			t.Fatal("untrusted tool metadata in history")
+		}
+	}
+}

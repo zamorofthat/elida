@@ -3119,11 +3119,15 @@ func (e *Engine) evaluateToolCalls(sessionID string, toolCalls []ToolCall, corre
 						continue
 					}
 					if matched {
+						name := tc.Name
+						if private {
+							name = RedactedMatch
+						}
 						violation := Violation{
 							RuleName:       cr.Name,
 							Description:    cr.Description,
 							Severity:       cr.Severity,
-							MatchedText:    tc.Name,
+							MatchedText:    name,
 							MatchedPattern: pattern,
 							Action:         cr.Action,
 							Timestamp:      time.Now(),
@@ -3138,7 +3142,7 @@ func (e *Engine) evaluateToolCalls(sessionID string, toolCalls []ToolCall, corre
 								result.ShouldBlock = true
 							}
 						}
-						logToolViolation(sessionID, cr, tc.Name, pattern, auditMode)
+						logToolViolation(sessionID, cr, name, pattern, auditMode)
 						e.recordViolations(sessionID, []Violation{violation})
 						break // One match per tool per rule is enough
 					}
@@ -3170,7 +3174,11 @@ func (e *Engine) evaluateToolCalls(sessionID string, toolCalls []ToolCall, corre
 								result.ShouldBlock = true
 							}
 						}
-						logToolViolation(sessionID, cr, tc.Name+"(args)", cr.Patterns[i], auditMode)
+						name := tc.Name
+						if private {
+							name = RedactedMatch
+						}
+						logToolViolation(sessionID, cr, name+"(args)", cr.Patterns[i], auditMode)
 						e.recordViolations(sessionID, []Violation{violation})
 						break // One match per tool per rule is enough
 					}

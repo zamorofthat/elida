@@ -16,6 +16,8 @@ type Service struct {
 	Queue     *approval.Queue
 	Policy    *pdp.Client
 	ReviewAll bool
+	Drafts    DraftHistory
+	Clients   map[string]string
 }
 
 func (s *Service) Authorize(ctx context.Context, p session.RunnerPrincipal, op Operation, id string) (Decision, error) {
@@ -37,6 +39,14 @@ func (s *Service) Authorize(ctx context.Context, p session.RunnerPrincipal, op O
 
 func (s *Service) review(ctx context.Context, f session.ToolFacts, op Operation, id string) (session.ToolGate, error) {
 	actor := f.Initiator
+	if op.Tool == "draft.create" {
+		if s.Drafts == nil {
+			return session.ToolGate{}, session.ErrToolUnavailable
+		}
+		if actor.Client == "" || s.Clients[actor.Runner] != actor.Client {
+			return session.ToolGate{}, session.ErrToolDenied
+		}
+	}
 	result := pdp.ToolResult{Decision: pdp.Allow}
 	if s.Policy != nil {
 		var err error

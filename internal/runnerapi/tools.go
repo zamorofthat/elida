@@ -47,23 +47,22 @@ func tools(w http.ResponseWriter, r *http.Request, service toolauth.Service, run
 		}
 	case r.Method == "POST" && r.URL.Path == "/v1/tool-operations/receipt":
 		var receipt toolauth.Receipt
-		if !decode(&receipt) || !toolauth.ValidOperationID(receipt.OperationID) || (receipt.Outcome != "succeeded" && receipt.Outcome != "failed") {
+		if !decode(&receipt) || !receipt.ValidRead() && !receipt.ValidDraft() {
 			http.Error(w, "invalid receipt", 400)
 			return
 		}
-		err = runs.RecordRead(p, receipt.OperationID, receipt.Outcome)
+		err = service.Record(r.Context(), p, receipt)
 		if err == nil {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 	case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/v1/tool-operations/"):
 		id := strings.TrimPrefix(r.URL.Path, "/v1/tool-operations/")
-		state, ok := runs.ToolState(p, id)
-		if !ok {
+		reply, err = service.Lookup(r.Context(), p, id)
+		if errors.Is(err, session.ErrToolDenied) {
 			http.NotFound(w, r)
 			return
 		}
-		reply = toolauth.Receipt{OperationID: id, Outcome: state}
 	default:
 		http.NotFound(w, r)
 		return

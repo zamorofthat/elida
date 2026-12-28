@@ -4,12 +4,23 @@ import (
 	"bytes"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"reflect"
 	"strings"
 )
 
 type ToolCall struct {
 	ID   string
 	Name string
+}
+
+// The policy extractor also recognizes case-insensitive field names.
+// Require both interpretations to agree, including duplicate detection,
+// while allowing provider metadata outside the proposal schema.
+func decodeProposal[T any](data []byte, dst *T) bool {
+	var folded T
+	return json.Unmarshal(data, dst) == nil &&
+		json.Unmarshal(data, &folded, json.MatchCaseInsensitiveNames(true)) == nil &&
+		reflect.DeepEqual(*dst, folded)
 }
 
 // ProposedCall returns the one complete, supported proposal in a delivered
@@ -21,7 +32,7 @@ func ProposedCall(raw []byte, anthropic, stream bool) ToolCall {
 			return messageCall(raw)
 		}
 		var reply catalogCompletion
-		if json.Unmarshal(raw, &reply) != nil || reply.Error != nil || len(reply.Choices) != 1 {
+		if !decodeProposal(raw, &reply) || reply.Error != nil || len(reply.Choices) != 1 {
 			return ToolCall{}
 		}
 		c := reply.Choices[0]
@@ -103,7 +114,7 @@ func completionStreamCall(events []sseEvent) ToolCall {
 			return ToolCall{}
 		}
 		var msg catalogCompletion
-		if json.Unmarshal(ev.data, &msg) != nil || msg.Error != nil {
+		if !decodeProposal(ev.data, &msg) || msg.Error != nil {
 			return ToolCall{}
 		}
 		if i == 0 {
@@ -163,7 +174,7 @@ func messageCall(raw []byte) ToolCall {
 		Content []catalogBlock `json:"content"`
 		Error   jsontext.Value `json:"error"`
 	}
-	if json.Unmarshal(raw, &msg) != nil || msg.Error != nil || msg.Type != "message" || msg.Role != "assistant" || msg.Stop != "tool_use" {
+	if !decodeProposal(raw, &msg) || msg.Error != nil || msg.Type != "message" || msg.Role != "assistant" || msg.Stop != "tool_use" {
 		return ToolCall{}
 	}
 	var id, name string
@@ -200,7 +211,7 @@ func messageStreamCall(events []sseEvent) ToolCall {
 			} `json:"message"`
 			Error jsontext.Value `json:"error"`
 		}
-		if json.Unmarshal(ev.data, &e) != nil || e.Error != nil || ev.name != "" && ev.name != e.Type {
+		if !decodeProposal(ev.data, &e) || e.Error != nil || ev.name != "" && ev.name != e.Type {
 			return ToolCall{}
 		}
 		if i == 0 {

@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -1465,6 +1466,9 @@ func (a *app) initListeners() error {
 	if err != nil {
 		return err
 	}
+	if a.cfg.AgentControls.Mode == "enforce" && (a.sqliteStore == nil || !a.sqliteStore.DurableAgentHistory()) {
+		return errors.New("tool authorization requires durable file-backed SQLite history with synchronous FULL or EXTRA")
+	}
 	a.agentRuns, err = a.manager.EnableAgentRuns()
 	if err != nil {
 		return err
@@ -1485,6 +1489,13 @@ func (a *app) initListeners() error {
 		return err
 	}
 	service := toolauth.Service{Runs: a.agentRuns, Queue: a.approvals, Policy: toolPolicy, ReviewAll: a.cfg.Approvals.Requires(approval.ToolAction)}
+	if a.sqliteStore != nil {
+		service.Drafts = a.sqliteStore
+		service.Clients = make(map[string]string)
+		for _, runner := range a.cfg.AgentControls.Runners {
+			service.Clients[runner.Name] = runner.Client
+		}
+	}
 	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, service, tokens)
 	return err
 }

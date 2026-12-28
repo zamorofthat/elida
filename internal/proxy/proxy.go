@@ -2156,11 +2156,20 @@ func (p *Proxy) privateAgent(id string) bool {
 	return p.config != nil && p.config.AgentControls.Mode == "enforce" && governedAgentID(id)
 }
 
-// Keep accounting and duplicate suppression. The original arguments still
-// reach policy evaluation, but never enter a governed session's turn history.
+// Policy still sees the original call. Keep only bounded labels and a
+// session-scoped deduplication ID in a governed session's history.
 func (p *Proxy) recordToolCall(s *session.Session, tc ToolCallInfo) {
 	if p.privateAgent(s.ID) {
 		tc.Arguments = ""
+		if tc.Name != "catalog_read" && tc.Name != "draft_create" {
+			tc.Name = "unknown"
+		}
+		if tc.Type != "function" && tc.Type != "tool_use" {
+			tc.Type = "unknown"
+		}
+		if tc.ID != "" {
+			tc.ID = fmt.Sprintf("%x", sha256.Sum256([]byte(s.ID+"\x00"+tc.ID)))
+		}
 	}
 	s.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
 }

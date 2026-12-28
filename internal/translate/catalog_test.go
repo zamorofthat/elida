@@ -19,6 +19,7 @@ func TestCatalogCall(t *testing.T) {
 		t.Fatal("valid message stream rejected")
 	}
 	for _, bad := range []string{
+		strings.Replace(stream, `"input":{}`, `"input":{},"Input":{"other":true}`, 1),
 		strings.TrimSpace(stream), strings.Replace(stream, `"index":0`, `"index":1`, 1),
 		strings.Replace(stream, "dependency-01", "dependency-02", 1),
 		strings.Replace(stream, `"input":{}`, `"input":{"extra":1}`, 1),
@@ -34,11 +35,35 @@ func TestCatalogCall(t *testing.T) {
 		t.Fatal("valid message rejected")
 	}
 	for _, bad := range []string{
+		strings.Replace(raw, `"name":"catalog_read"`, `"name":"catalog_read","Name":"other"`, 1),
 		strings.Replace(raw, `"id":"dependency-01"`, `"id":"other","id":"dependency-01"`, 1),
 		strings.Replace(raw, `"id":"dependency-01"`, `"id":"dependency-01","path":null`, 1), raw + raw,
 	} {
 		if ProposedCall([]byte(bad), true, false).ID != "" {
 			t.Fatal("accepted invalid parameters")
+		}
+	}
+}
+
+func TestCatalogCallAmbiguousCompletion(t *testing.T) {
+	const call = `{"index":0,"id":"call_1","type":"function","function":{"name":"catalog_read","arguments":"{\"id\":\"dependency-01\"}"}}`
+	for _, stream := range []bool{false, true} {
+		raw := `{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[` + call + `]},"finish_reason":"tool_calls"}]}`
+		if stream {
+			raw = "data: " + strings.Replace(raw, `"message"`, `"delta"`, 1) + "\n\ndata: [DONE]\n\n"
+		}
+		if ProposedCall([]byte(raw), false, stream).ID == "" {
+			t.Fatal("valid proposal rejected")
+		}
+		for _, bad := range []string{
+			strings.Replace(raw, `"arguments":`, `"Arguments":"{}","arguments":`, 1),
+			strings.Replace(raw, `"arguments":`, `"\u0041rguments":"{}","arguments":`, 1),
+			strings.Replace(raw, `"tool_calls":[`, `"FUNCTION_CALL":{},"tool_calls":[`, 1),
+			strings.Replace(raw, `"choices":[`, `"Choices":[],"choices":[`, 1),
+		} {
+			if ProposedCall([]byte(bad), false, stream).ID != "" {
+				t.Errorf("accepted ambiguous proposal, stream %v", stream)
+			}
 		}
 	}
 }

@@ -26,12 +26,16 @@ import (
 )
 
 func TestAgentRunEndToEnd(t *testing.T) {
-	for _, mode := range []string{"observe", "enforce", "review", "both"} {
+	for _, mode := range []string{"observe", "enforce", "review", "both", "memory", "memory-uri", "unsafe-sync"} {
 		t.Run(mode, func(t *testing.T) { agentRunEndToEnd(t, mode) })
 	}
 }
 
 func agentRunEndToEnd(t *testing.T, mode string) {
+	unsafeStore := map[string]string{"memory": ":memory:", "memory-uri": "file:history?mode=memory", "unsafe-sync": "history.db?_pragma=synchronous(OFF)"}[mode]
+	if unsafeStore != "" {
+		mode = "enforce"
+	}
 	both := mode == "both"
 	review := mode == "review" || both
 	if review {
@@ -78,6 +82,12 @@ func agentRunEndToEnd(t *testing.T, mode string) {
 	operator := token("alice")
 	a.initSessionStore()
 	a.cfg.Storage.Path = filepath.Join(dir, "runs.db")
+	if unsafeStore != "" {
+		a.cfg.Storage.Path = unsafeStore
+		if strings.HasPrefix(unsafeStore, "history.db") {
+			a.cfg.Storage.Path = filepath.Join(dir, unsafeStore)
+		}
+	}
 	a.initSQLiteStorage()
 	defer func() { _ = a.sqliteStore.Close() }()
 	a.policyEngine = policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce", RiskLadder: policy.RiskLadderConfig{Enabled: true}})
@@ -91,6 +101,15 @@ func agentRunEndToEnd(t *testing.T, mode string) {
 		t.Fatal("failed startup left a runner socket", err)
 	}
 	a.cfg.TLS.AutoCert = true
+	if unsafeStore != "" {
+		if err := a.initListeners(); err == nil || !strings.Contains(err.Error(), "durable") {
+			t.Fatal("accepted non-durable agent evidence or wrong error", err)
+		}
+		if _, err := os.Lstat(a.cfg.AgentControls.Socket); !os.IsNotExist(err) {
+			t.Fatal("unsafe history exposed the runner socket")
+		}
+		return
+	}
 	if err := a.initListeners(); err != nil {
 		t.Fatal(err)
 	}

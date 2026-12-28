@@ -1,6 +1,11 @@
 package policy
 
-import "testing"
+import (
+	"bytes"
+	"log/slog"
+	"strings"
+	"testing"
+)
 
 func TestToolReadPolicy(t *testing.T) {
 	for _, mode := range []string{"allow", "flag", "blocked", "args", "parent", "worker", "audit"} {
@@ -60,6 +65,28 @@ func TestToolPolicyMetadataOnly(t *testing.T) {
 		flagged := engine.GetFlaggedSession(id)
 		if flagged == nil || (len(flagged.CapturedContent) > 0) != (id == "ordinary") {
 			t.Fatal("unexpected capture", id)
+		}
+	}
+}
+
+func TestToolPolicyPrivateMetadata(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+	engine := NewEngine(Config{Enabled: true, Mode: "enforce", Rules: []Rule{
+		{Name: "blocked", Type: RuleTypeToolBlocked, Patterns: []string{"untrusted*"}, Action: "block"},
+		{Name: "argument", Type: RuleTypeToolArgumentPattern, Patterns: []string{"example"}, Action: "block"},
+	}})
+	engine.SetMetadataOnlySessions(func(id string) bool { return id == "worker" })
+	for _, id := range []string{"worker", "ordinary"} {
+		logs.Reset()
+		result := engine.EvaluateToolCalls(id, []ToolCall{{Name: "untrusted private-marker", Arguments: "example"}})
+		if result == nil || !result.ShouldBlock || len(result.Violations) != 2 {
+			t.Fatal("missing policy findings")
+		}
+		if (strings.Contains(logs.String(), "private-marker") || strings.Contains(result.Violations[0].MatchedText, "private-marker")) != (id == "ordinary") {
+			t.Fatal("wrong tool name exposure", id)
 		}
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"elida/internal/pdp"
 	"elida/internal/policy"
 	"elida/internal/session"
+	"elida/internal/storage"
 	"elida/internal/toolauth"
 )
 
@@ -40,7 +41,12 @@ func reviewFixture(t *testing.T, draft bool) *reviewRun {
 	}
 	e := policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce", RiskLadder: policy.RiskLadderConfig{Enabled: true}})
 	runs.TrackPolicy(e)
-	runs.SetEventSink(func([]session.AgentEvent) error { return nil })
+	history, err := storage.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = history.Close() })
+	runs.SetEventSink(history.AppendAgentEvents)
 	if err = runs.EnableToolAuthorization(5 * time.Minute); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +72,7 @@ func reviewFixture(t *testing.T, draft bool) *reviewRun {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.service = toolauth.Service{Runs: runs, Queue: approval.New(approval.Config{Enabled: true}), Policy: client}
+	f.service = toolauth.Service{Runs: runs, Drafts: history, Clients: map[string]string{"local-runner": "dev"}, Queue: approval.New(approval.Config{Enabled: true}), Policy: client}
 	grant, err := runs.Start(session.AgentInitiator{Issuer: "issuer", Subject: "alice", Runner: "local-runner", Client: "dev", Profile: "supervisor"}, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
@@ -133,6 +139,26 @@ func (f *reviewRun) open(t *testing.T) string {
 		t.Fatalf("missing private challenge %d: %s", w.Code, w.Body)
 	}
 	return reply["approval_id"]
+}
+
+func TestToolReviewRequiresDraftHistory(t *testing.T) {
+	for _, which := range []string{"unconfigured", "different-client"} {
+		t.Run(which, func(t *testing.T) {
+			f := reviewFixture(t, true)
+			id := f.open(t)
+			if !f.service.Queue.ReviewAs(id, "issuer", "oidc:bob", true) {
+				t.Fatal("approval")
+			}
+			if which == "unconfigured" {
+				f.service.Drafts = nil
+			} else {
+				f.service.Clients["local-runner"] = "different"
+			}
+			if w := f.attempt(f.op, id); w.Code == 200 {
+				t.Fatal("authorized without matching receipt destination")
+			}
+		})
+	}
 }
 
 func TestToolReviewStaleTurn(t *testing.T) {
