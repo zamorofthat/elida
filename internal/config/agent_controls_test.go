@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"elida/internal/identity"
+	"elida/internal/pdp"
 )
 
 func TestAgentRunConfiguration(t *testing.T) {
@@ -41,6 +42,30 @@ func TestAgentRunConfiguration(t *testing.T) {
 			t.Errorf("accepted %s", name)
 		}
 	}
+	c.AgentControls.ToolPolicy = pdp.Config{Enabled: true, Endpoint: "http://127.0.0.1:18765/tools", TokenEnv: "TEST_TOOL_POLICY"}
+	t.Setenv("TEST_TOOL_POLICY", "policy-key")
+	if c.ValidateEnterprise() == nil {
+		t.Fatal("tool policy active outside enforce")
+	}
+	c.AgentControls.Mode = "enforce"
+	c.Session.Agreement.Mode = "enforce"
+	c.Policy.Mode = "enforce"
+	c.Policy.Enabled = true
+	c.Storage.Enabled = true
+	c.WebSocket.Enabled = false
+	if err := c.ValidateEnterprise(); err != nil || c.GovernsInference() {
+		t.Fatal("unexpected inference changes", err)
+	}
+	t.Setenv("TEST_TOOL_POLICY", "runner-token")
+	if c.ValidateEnterprise() == nil {
+		t.Fatal("policy service received runner credential")
+	}
+	t.Setenv("TEST_TOOL_POLICY", "policy-key")
+	c.AgentControls.ToolPolicy.Endpoint = "http://example.com"
+	if c.ValidateEnterprise() == nil {
+		t.Fatal("insecure remote endpoint")
+	}
+	c.AgentControls.ToolPolicy = pdp.Config{}
 	for _, value := range []string{"", "bad token", "proxy-token", "control-token"} {
 		t.Setenv("TEST_RUNNER_TOKEN", value)
 		if err := c.ValidateEnterprise(); err == nil || value != "" && strings.Contains(err.Error(), value) {

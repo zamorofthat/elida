@@ -35,7 +35,7 @@ func TestReviewBoundOnce(t *testing.T) {
 		t.Fatal("body stored")
 	}
 	id := list[0].ID
-	if attempt(req, "private", "first", id) || q.Review(id, req.Subject, true) || !q.Review(id, "oidc:pat", true) || q.Review(id, "oidc:amy", false) {
+	if attempt(req, "private", "first", id) || q.ReviewAs(id, "", req.Subject, true) || !q.ReviewAs(id, "", "oidc:pat", true) || q.ReviewAs(id, "", "oidc:amy", false) {
 		t.Fatal("invalid transition")
 	}
 	changed := req
@@ -75,7 +75,7 @@ func TestDenyExpiryAndCapacity(t *testing.T) {
 	}
 	attempt("")
 	id := q.List()[0].ID
-	if !q.Review(id, "oidc:other", false) || attempt(id) != 403 || attempt("") != 429 {
+	if !q.ReviewAs(id, "", "oidc:other", false) || attempt(id) != 403 || attempt("") != 429 {
 		t.Fatal("deny or capacity failed")
 	}
 	now = now.Add(time.Minute)
@@ -83,11 +83,11 @@ func TestDenyExpiryAndCapacity(t *testing.T) {
 		t.Fatal("expired record not cleared")
 	}
 	id = q.List()[0].ID
-	if !q.Review(id, "oidc:other", true) {
+	if !q.ReviewAs(id, "", "oidc:other", true) {
 		t.Fatal("review")
 	}
 	now = now.Add(time.Minute)
-	if attempt(id) != 403 || q.Review(id, "oidc:other", true) {
+	if attempt(id) != 403 || q.ReviewAs(id, "", "oidc:other", true) {
 		t.Fatal("expired approval accepted")
 	}
 }

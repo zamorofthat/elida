@@ -342,7 +342,22 @@ func (s *Session) AddBytes(in, out int64) {
 func (s *Session) TouchAndRecord(bytesIn int64, backend string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.touchAndRecordLocked(bytesIn, backend)
+}
 
+// RecordAgentBootstrap counts only the admitted first chat. Two independent
+// inference challenges may be approved, but only one may start the session.
+func (s *Session) RecordAgentBootstrap(bytesIn int64, backend string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.RequestCount != 0 || s.agentAttached || s.State != Active {
+		return false
+	}
+	s.touchAndRecordLocked(bytesIn, backend)
+	return true
+}
+
+func (s *Session) touchAndRecordLocked(bytesIn int64, backend string) {
 	now := time.Now()
 	s.LastActivity = now
 	s.RequestCount++

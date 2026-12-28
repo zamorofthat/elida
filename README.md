@@ -203,7 +203,7 @@ Session controls, policy, routing, dashboards and history are core capabilities.
 
 | Feature | Scope |
 | --- | --- |
-| [Agent lineage](docs/agent-controls.md) | Observe delegation from a trusted runner. Ending a parent revokes delegated permissions. ELIDA cannot authorize or execute tools. |
+| [Agent lineage](docs/agent-controls.md) | Track delegation and revoke a branch. A trusted local runner can opt into the experimental read-only catalog pilot. |
 | [Enterprise controls](docs/enterprise-controls.md) | OIDC, role-based access, human approvals, site policy sync and external decisions through Open Policy Agent (OPA) or a compatible adapter. |
 | [KV-cache routing and isolation](docs/proposals/kv-cache-aware-routing.md) | Opt into replica affinity and cache isolation independently. |
 | [Task outcomes](docs/eval.md) | Attach a build or test result to an ended session. |

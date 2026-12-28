@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"elida/internal/approval"
 	"elida/internal/config"
 	"elida/internal/instruction"
 	"elida/internal/policy"
@@ -165,6 +166,14 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 
 	if err := p.initGovernance(); err != nil {
 		return nil, err
+	}
+	if cfg.AgentControls.Mode == "enforce" {
+		if p.policy != nil {
+			p.policy.SetMetadataOnlySessions(governedAgentID)
+		}
+		if p.instructionRegistry != nil {
+			p.instructionRegistry.SetMetadataOnlySessions(governedAgentID)
+		}
 	}
 	// Default telemetry to noop if not provided
 	if p.telemetry == nil {
@@ -355,13 +364,19 @@ func parseTTSRequest(provider string, body []byte) *TTSRequestInfo {
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// An existing deployment may use a reserved header for local identity.
 	// Strip that one only from outbound copies.
+	turnRefs := r.Header.Values(turnHeader)
 	for name := range r.Header {
 		if isAgentHeader(name) && !strings.EqualFold(name, p.config.Session.Header) {
 			delete(r.Header, name)
 		}
 	}
-	observeAgents := p.config.AgentControls.Mode == "observe"
-	if observeAgents && (r.URL.Path == "/v1/nodes" || strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/root")) {
+	enforceTools := p.config.AgentControls.Mode == "enforce"
+	agentControlsEnabled := p.config.AgentControls.Mode == "observe" || enforceTools
+	if agentControlsEnabled && (r.URL.Path == "/v1/tool-turns" || strings.HasPrefix(r.URL.Path, "/v1/tool-operations/")) {
+		http.NotFound(w, r)
+		return
+	}
+	if agentControlsEnabled && (r.URL.Path == "/v1/nodes" || strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/root")) {
 		http.NotFound(w, r)
 		return
 	}
@@ -386,6 +401,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Authenticated requests rejected before ClaimToolTurn (for example
+	// ambiguous headers) also revoke the proposal they interrupted.
+	var rejectTurn func()
+	if enforceTools && authClient != "" {
+		if raw := p.resolveSessionID(r, nil); strings.HasPrefix(raw, session.AgentJobPrefix) {
+			rejectTurn = p.manager.OnRejectedToolTurn(authClient, raw)
+			defer func() {
+				if rejectTurn != nil {
+					rejectTurn()
+				}
+			}()
+		}
+	}
 	governed := p.config.GovernsInference()
 	if governed && !p.governedEndpoint(w, r, authClient) {
 		return
@@ -429,7 +457,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r = r.WithContext(session.WithClientIdentity(r.Context(), "", r.Header.Get(p.config.Session.Header), false))
 		}
 		if p.reservedOutcomeID(r.Header.Get(p.config.Session.Header)) ||
-			(observeAgents && authClient == "" && agentSessionID(p.resolveSessionID(r, nil))) {
+			(agentControlsEnabled && authClient == "" && agentSessionID(p.resolveSessionID(r, nil))) {
 			http.Error(w, "Reserved session ID", http.StatusForbidden)
 			return
 		}
@@ -510,7 +538,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// field / configured path; backend-independent so failover doesn't split
 	// a conversation) -> per-(client,backend) IP-hash fallback.
 	sessionID := p.resolveSessionID(r, requestBody)
-	if authClient == "" && (p.reservedOutcomeID(sessionID) || observeAgents && agentSessionID(sessionID)) {
+	if authClient == "" && (p.reservedOutcomeID(sessionID) || agentControlsEnabled && agentSessionID(sessionID)) {
 		http.Error(w, "Named client required", http.StatusForbidden)
 		return
 	}
@@ -519,7 +547,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Session identity required", http.StatusForbidden)
 		return
 	}
-	agentChat := observeAgents && strings.HasPrefix(sessionID, session.AgentJobPrefix) &&
+	agentSession := agentControlsEnabled && strings.HasPrefix(sessionID, session.AgentJobPrefix)
+	agentChat := agentSession &&
 		r.Method == http.MethodPost && r.Header.Get("Upgrade") == "" &&
 		(r.URL.Path == "/v1/messages" && apiFormat(backend.Type) == formatAnthropic ||
 			r.URL.Path == "/v1/chat/completions" && apiFormat(backend.Type) == formatOpenAI) &&
@@ -572,6 +601,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// state, not this live struct; see Manager.Persist. TrackRequest also lets
 	// the manager write it periodically while the request runs.
 	defer p.manager.TrackRequest(sess)()
+	var turn *session.ToolTurn
+	var deliveredOffer session.Terms
+	var serving string
+	var toolCall translate.ToolCall
+	if enforceTools && (agentSession || len(turnRefs) > 0) {
+		var ok bool
+		turn, ok = p.claimTurn(r, sess, turnRefs, originalBody, agentChat)
+		rejectTurn = nil
+		if !ok {
+			http.Error(w, "invalid tool turn", http.StatusForbidden)
+			return
+		}
+		if turn != nil {
+			defer func() { turn.Finish(deliveredOffer, serving, toolCall.ID, toolCall.Name) }()
+		}
+	}
 
 	// A session that failed over stays on its fallback: its requests go
 	// straight there, not to the routed backend first. forwardBody is what
@@ -602,7 +647,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if answeredFor != "" {
 		activityBackend = answeredFor
 	}
-	sess.TouchAndRecord(int64(len(requestBody)), activityBackend)
+	// A governed bootstrap may first return a human review challenge.
+	// Count it only once admission succeeds, before committing the offer.
+	governedBootstrap := governed && enforceTools && agentChat && turn == nil
+	if !governedBootstrap {
+		sess.TouchAndRecord(int64(len(requestBody)), activityBackend)
+	}
 	sess.ObserveUserAgent(r.Header.Get("User-Agent"))
 
 	// Check if session was killed
@@ -860,6 +910,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !p.admitInference(w, r, sess, authClient, clientModel, backend.Name, originalBody, review) {
 			return
 		}
+		if governedBootstrap && !sess.RecordAgentBootstrap(int64(len(requestBody)), activityBackend) {
+			http.Error(w, "bootstrap already admitted", http.StatusForbidden)
+			return
+		}
 		if guard != nil && !p.applyTerms(w, r, sess, guard, true) {
 			return
 		}
@@ -875,11 +929,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if tc.Definition {
 			continue
 		}
-		sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+		p.recordToolCall(sess, tc)
 	}
 
 	// Capture request body for capture-all mode (policy-independent)
-	if p.captureAll && p.captureBuffer != nil && len(requestBody) > 0 {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) && len(requestBody) > 0 {
 		p.captureBuffer.Capture(sess.ID, CapturedRequest{
 			Timestamp:   time.Now(),
 			Method:      r.Method,
@@ -905,7 +959,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if agentChat {
 		ctx = context.WithValue(ctx, agentChatKey{}, agentChatOptions{
-			format: clientFormat, maxEventBytes: p.config.AgentControls.MaxEventBytes,
+			format: clientFormat, maxEventBytes: p.config.AgentControls.MaxEventBytes, toolTurn: turn != nil,
 		})
 	}
 	// Create the backend request with context
@@ -1003,6 +1057,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Evaluate policy rules
 	if p.policy != nil {
 		p.evaluatePolicy(sess, r.Method, r.URL.Path, requestBody, statusCode)
+	}
+	if turn != nil && guard != nil && guard.enforce && target.delivered && statusCode == 200 && r.Context().Err() == nil {
+		deliveredOffer, serving, toolCall = guard.offer, backend.Name, target.toolCall
 	}
 
 	// Track TTS requests
@@ -1197,7 +1254,7 @@ func (p *Proxy) stripProxyCredentials(h http.Header) {
 	}
 	// A runner session header contains the job reference. Keep it inside
 	// ELIDA, including on failover and WebSocket copies.
-	if p.config != nil && p.config.AgentControls.Mode == "observe" {
+	if p.config != nil && (p.config.AgentControls.Mode == "observe" || p.config.AgentControls.Mode == "enforce") {
 		for _, key := range []string{p.config.Session.Header, session.ClaudeCodeSessionHeader} {
 			for _, id := range h.Values(key) {
 				if agentSessionID(id) {
@@ -1208,6 +1265,7 @@ func (p *Proxy) stripProxyCredentials(h http.Header) {
 		}
 	}
 	h.Del("X-Elida-API-Key")
+	h.Del(approval.Header)
 	values := h.Values("Authorization")
 	if len(values) == 0 || p.config == nil || !p.config.Proxy.Auth.Enabled {
 		return
@@ -1293,6 +1351,7 @@ type agentChatKey struct{}
 
 // Each attempt applies the same limit to the provider and client streams.
 type agentChatOptions struct {
+	toolTurn      bool
 	format        string
 	maxEventBytes int
 }
@@ -1305,6 +1364,7 @@ type requestTarget struct {
 	route           *kvRoute
 	// A stream can be blocked or interrupted after a 200 has been sent.
 	delivered bool
+	toolCall  translate.ToolCall
 }
 
 func (t *requestTarget) finishKV(status int) {
@@ -1412,7 +1472,9 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	// Observe the client protocol after translation, across every response
 	// path. A clean transport EOF alone cannot complete an SSE bootstrap.
 	if opts, ok := req.Context().Value(agentChatKey{}).(agentChatOptions); ok && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if finish := sess.BeginAgentChat(); finish != nil {
+		if opts.toolTurn && resp.StatusCode == 200 {
+			defer target.observeTool(resp, opts)()
+		} else if finish := sess.BeginAgentChat(); finish != nil {
 			translated, cross := resp.Body.(*translatedStream)
 			var events *translate.ChatStream
 			// A streaming request can also receive a single JSON reply.
@@ -1498,7 +1560,7 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 	// Extract tool calls from response (when model decides to call tools)
 	if toolCalls := ExtractToolCallsFromResponse(responseBody); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			p.recordToolCall(sess, tc)
 		}
 		// Evaluate tool calls against tool call policy rules
 		if p.policy != nil {
@@ -1515,7 +1577,7 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 	}
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, string(responseBody), resp.StatusCode)
 		p.recordAssistantTurn(sess, string(responseBody), backend.Name)
 	}
@@ -1662,7 +1724,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	if p.policy != nil && len(responseBody) > 0 {
 		if toolCalls := streamedToolCalls(buffer.Bytes(), isSSE); len(toolCalls) > 0 {
 			for _, tc := range toolCalls {
-				sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+				p.recordToolCall(sess, tc)
 			}
 			policyToolCalls := proxyToolCallsToPolicyToolCalls(toolCalls)
 			if result := p.policy.EvaluateToolCalls(sess.ID, policyToolCalls); result != nil {
@@ -1681,7 +1743,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	sess.AddBytes(0, int64(len(responseBody)))
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseBody, resp.StatusCode)
 		p.recordAssistantTurn(sess, responseBody, backend.Name)
 	}
@@ -1850,13 +1912,13 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// evaluated after delivery, once the call fragments are available.
 	if calls := streamedToolCalls([]byte(reconstructed), isSSE); len(calls) > 0 {
 		for _, tc := range calls {
-			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			p.recordToolCall(sess, tc)
 		}
 		p.policy.EvaluateToolCalls(sess.ID, proxyToolCallsToPolicyToolCalls(calls))
 	}
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, reconstructed, resp.StatusCode)
 		p.recordStreamedAssistantTurn(sess, reply, reconstructed, backend.Name)
 	}
@@ -1918,7 +1980,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 			abortContent := joinChunks(chunks)
 			if toolCalls := streamedToolCalls([]byte(abortContent), isSSE); len(toolCalls) > 0 {
 				for _, tc := range toolCalls {
-					sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+					p.recordToolCall(sess, tc)
 				}
 			}
 			abortSnap := sess.Snapshot()
@@ -1976,7 +2038,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	responseContent := joinChunks(chunks)
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseContent, resp.StatusCode)
 		p.recordStreamedAssistantTurn(sess, reply, responseContent, backend.Name)
 	}
@@ -1985,7 +2047,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// to avoid mutating session state from a detached goroutine
 	if toolCalls := streamedToolCalls([]byte(responseContent), isSSE); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			p.recordToolCall(sess, tc)
 		}
 	}
 
@@ -2086,7 +2148,41 @@ func proxyToolCallsToPolicyToolCalls(toolCalls []ToolCallInfo) []policy.ToolCall
 	return result
 }
 
+// Internal session IDs are already client scoped. A client alias may
+// itself begin with ar_ without enrolling all its ordinary traffic.
+func governedAgentID(id string) bool {
+	if _, raw, scoped := strings.Cut(id, ":"); scoped {
+		id = raw
+	}
+	return strings.HasPrefix(id, session.AgentJobPrefix)
+}
+
+func (p *Proxy) privateAgent(id string) bool {
+	return p.config != nil && p.config.AgentControls.Mode == "enforce" && governedAgentID(id)
+}
+
+// Policy still sees the original call. Keep only bounded labels and a
+// session-scoped deduplication ID in a governed session's history.
+func (p *Proxy) recordToolCall(s *session.Session, tc ToolCallInfo) {
+	if p.privateAgent(s.ID) {
+		tc.Arguments = ""
+		if tc.Name != "catalog_read" && tc.Name != "draft_create" {
+			tc.Name = "unknown"
+		}
+		if tc.Type != "function" && tc.Type != "tool_use" {
+			tc.Type = "unknown"
+		}
+		if tc.ID != "" {
+			tc.ID = fmt.Sprintf("%x", sha256.Sum256([]byte(s.ID+"\x00"+tc.ID)))
+		}
+	}
+	s.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+}
+
 func (p *Proxy) logResponse(sessionID string, body []byte) {
+	if p.privateAgent(sessionID) {
+		return
+	}
 	// Truncate for logging if too large
 	logBody := string(body)
 	if len(logBody) > logTruncateLen {
@@ -2102,6 +2198,9 @@ func (p *Proxy) logResponse(sessionID string, body []byte) {
 
 // logStreamingResponse logs an aggregated streaming response
 func (p *Proxy) logStreamingResponse(sessionID string, chunks []string, isSSE bool) {
+	if p.privateAgent(sessionID) {
+		return
+	}
 	// For SSE, extract meaningful content; for NDJSON, use raw data
 	content := joinChunks(chunks)
 	if isSSE {
@@ -2864,7 +2963,7 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 	// In capture-all mode the buffer holds every forwarded request in full;
 	// keep the fuller copy of each. This is a mid-session save, so the buffer
 	// is read, not emptied.
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		var all []storage.CapturedRequest
 		for _, c := range p.captureBuffer.PeekContent(sess.ID) {
 			all = append(all, storage.CapturedRequest{

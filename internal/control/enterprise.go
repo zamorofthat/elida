@@ -154,7 +154,11 @@ func (h *Handler) handleApprovals(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expected approve or deny", http.StatusMethodNotAllowed)
 		return
 	}
-	if !h.approvals.Review(id, p.Subject, decision == "approve") {
+	var issuer string
+	if h.agentRuns != nil && h.oidc != nil {
+		issuer = h.agentRuns.issuer
+	}
+	if !h.approvals.ReviewAs(id, issuer, p.Subject, decision == "approve") {
 		http.Error(w, "approval unavailable", http.StatusConflict)
 		return
 	}

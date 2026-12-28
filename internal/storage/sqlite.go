@@ -656,6 +656,19 @@ func (s *SQLiteStore) migrate() error {
 		return err
 	}
 
+	for _, migration := range []string{
+		"ALTER TABLE agent_events ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE agent_events ADD COLUMN runner_ref TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE agent_events ADD COLUMN record_ref TEXT NOT NULL DEFAULT ''",
+	} {
+		if _, err = s.db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("adding tool operation evidence: %w", err)
+		}
+	}
+	if _, err = s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS agent_draft_result ON agent_events(operation_id)
+		WHERE kind IN ('draft_succeeded','draft_failed','draft_canceled')`); err != nil {
+		return err
+	}
 	// Instruction file integrity table
 	instructionSchema := `
 	CREATE TABLE IF NOT EXISTS instruction_files (

@@ -6,9 +6,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"elida/internal/approval"
+	"elida/internal/pdp"
 )
 
 type AgentControlsConfig struct {
+	ToolPolicy    pdp.Config    `yaml:"tool_policy,omitempty"`
 	MaxEventBytes int           `yaml:"max_event_bytes,omitempty"`
 	Mode          string        `yaml:"mode"`
 	Socket        string        `yaml:"socket"`
@@ -40,12 +44,19 @@ func (c *Config) validateAgentControls(tokens map[string]string) error {
 	if cfg.MaxEventBytes < 0 {
 		return errors.New("agent_controls.max_event_bytes cannot be negative")
 	}
+	if cfg.Mode != "enforce" && (cfg.ToolPolicy.Enabled || c.Approvals.Requires(approval.ToolAction)) {
+		return errors.New("tool policy and tool reviews require agent_controls.mode enforce")
+	}
 	switch cfg.Mode {
 	case "", "off":
 		return nil
 	case "observe":
+	case "enforce":
+		if !c.Policy.Enabled || c.Policy.Mode == "audit" || c.Session.Agreement.EffectiveMode() != "enforce" || !c.Storage.Enabled || c.WebSocket.Enabled || strings.EqualFold(c.Session.Header, "X-Elida-Agent-Turn") || strings.EqualFold(c.Session.Header, approval.Header) {
+			return errors.New("tool authorization requires enforced policy and session agreements, history, a distinct session header and WebSocket disabled")
+		}
 	default:
-		return errors.New("agent_controls.mode must be off or observe")
+		return errors.New("agent_controls.mode must be off, observe or enforce")
 	}
 	auth := c.Proxy.Auth
 	oidc := c.Control.Auth.OIDC

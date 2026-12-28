@@ -68,7 +68,7 @@ func TestGovernedAdmission(t *testing.T) {
 		t.Fatalf("expected review, got %d %s", w.Code, w.Body.String())
 	}
 	id := q.List()[0].ID
-	if !q.Review(id, "oidc:pat", true) {
+	if !q.ReviewAs(id, "", "oidc:pat", true) {
 		t.Fatal("review")
 	}
 	if serve(p, request(route, body+" ", id)).Code != 403 {
@@ -138,7 +138,7 @@ func TestGovernedApprovalBindsSelectedReplica(t *testing.T) {
 		t.Fatalf("pending spill should name b and release it: %d %+v, active %v", w.Code, items, p.kv.active)
 	}
 	id := items[0].ID
-	if !q.Review(id, "oidc:pat", true) {
+	if !q.ReviewAs(id, "", "oidc:pat", true) {
 		t.Fatal("could not approve replica b")
 	}
 	p.kv.active["a"], p.kv.active["b"] = 0, 2

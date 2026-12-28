@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -37,6 +38,7 @@ import (
 	"elida/internal/instruction"
 	"elida/internal/instructionstore"
 	"elida/internal/panel"
+	"elida/internal/pdp"
 	"elida/internal/policy"
 	"elida/internal/proxy"
 	"elida/internal/redaction"
@@ -44,6 +46,7 @@ import (
 	"elida/internal/session"
 	"elida/internal/storage"
 	"elida/internal/telemetry"
+	"elida/internal/toolauth"
 	"elida/internal/websocket"
 )
 
@@ -1456,12 +1459,15 @@ func (a *app) initListeners() error {
 		slog.Info("TLS enabled for proxy server")
 	}
 
-	if a.cfg.AgentControls.Mode != "observe" {
+	if a.cfg.AgentControls.Mode != "observe" && a.cfg.AgentControls.Mode != "enforce" {
 		return nil
 	}
 	tokens, err := a.cfg.ResolveRunnerTokens()
 	if err != nil {
 		return err
+	}
+	if a.cfg.AgentControls.Mode == "enforce" && (a.sqliteStore == nil || !a.sqliteStore.DurableAgentHistory()) {
+		return errors.New("tool authorization requires durable file-backed SQLite history with synchronous FULL or EXTRA")
 	}
 	a.agentRuns, err = a.manager.EnableAgentRuns()
 	if err != nil {
@@ -1473,7 +1479,24 @@ func (a *app) initListeners() error {
 	if a.sqliteStore != nil {
 		a.agentRuns.SetEventSink(a.sqliteStore.AppendAgentEvents)
 	}
-	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, a.agentRuns, tokens)
+	if a.cfg.AgentControls.Mode == "enforce" {
+		if err = a.agentRuns.EnableToolAuthorization(a.cfg.Approvals.EffectiveTTL()); err != nil {
+			return err
+		}
+	}
+	toolPolicy, err := pdp.New(a.cfg.AgentControls.ToolPolicy)
+	if err != nil {
+		return err
+	}
+	service := toolauth.Service{Runs: a.agentRuns, Queue: a.approvals, Policy: toolPolicy, ReviewAll: a.cfg.Approvals.Requires(approval.ToolAction)}
+	if a.sqliteStore != nil {
+		service.Drafts = a.sqliteStore
+		service.Clients = make(map[string]string)
+		for _, runner := range a.cfg.AgentControls.Runners {
+			service.Clients[runner.Name] = runner.Client
+		}
+	}
+	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, service, tokens)
 	return err
 }
 

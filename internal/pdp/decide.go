@@ -40,33 +40,10 @@ func (c *Client) Decide(ctx context.Context, input Input) (Decision, error) {
 	if size > maxPayload || (input.Path != "" && !strings.HasPrefix(input.Path, "/")) || strings.ContainsAny(input.Path, "?#") {
 		return Deny, errors.New("pdp: invalid request metadata")
 	}
-	body, err := json.Marshal(struct {
-		Input Input `json:"input"`
-	}{input})
-	if err != nil || len(body) > maxPayload {
-		return Deny, errors.New("pdp: invalid request payload")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	data, err := c.query(ctx, input)
 	if err != nil {
-		return Deny, errors.New("pdp: invalid request")
+		return Deny, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return Deny, errors.New("pdp: request failed")
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return Deny, fmt.Errorf("pdp: HTTP %d", resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPayload+1))
-	if err != nil || len(data) > maxPayload {
-		return Deny, errors.New("pdp: unreadable or oversized response")
-	}
-
 	// JSON v2 rejects duplicate keys. RejectUnknownMembers also rejects
 	// unexpected fields, including "result" with different capitalization.
 	// OPA can add a decision_id when decision logging is enabled.
@@ -87,4 +64,35 @@ func (c *Client) Decide(ctx context.Context, input Input) (Decision, error) {
 	default:
 		return Deny, errors.New("pdp: missing or unknown decision")
 	}
+}
+
+func (c *Client) query(ctx context.Context, input any) ([]byte, error) {
+	body, err := json.Marshal(struct {
+		Input any `json:"input"`
+	}{input})
+	if err != nil || len(body) > maxPayload {
+		return nil, errors.New("pdp: invalid request payload")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, errors.New("pdp: invalid request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, errors.New("pdp: request failed")
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("pdp: HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPayload+1))
+	if err != nil || len(data) > maxPayload {
+		return nil, errors.New("pdp: unreadable or oversized response")
+	}
+
+	return data, nil
 }

@@ -10,10 +10,12 @@ import (
 func (r *AgentRuns) TrackPolicy(engine interface {
 	EnforcementEpoch() uint64
 	WithAgentPolicy(func(uint64, uint64) error) error
+	WithAgentToolPolicy([]string, string, string, func(uint64, uint64) error) error
 	SetAgentPolicyListener(func())
 }) {
 	r.epoch = engine.EnforcementEpoch
 	r.withPolicy = engine.WithAgentPolicy
+	r.withToolPolicy = engine.WithAgentToolPolicy
 	engine.SetAgentPolicyListener(func() {
 		r.mu.Lock()
 		defer r.unlock()
@@ -83,6 +85,7 @@ func (r *AgentRuns) updateRevision(n *agentNode, revision uint64) {
 }
 
 func (r *AgentRuns) cancel(n *agentNode) {
+	n.invalidateTurn()
 	if n.done != nil {
 		r.notices = append(r.notices, n.done)
 		n.done = nil
@@ -101,6 +104,11 @@ func (r *AgentRuns) expireLocked(j *agentJob) {
 	for _, n := range j.nodes {
 		r.retireNode(j, n, "expired")
 	}
+	r.forgetJob(j)
+}
+
+func (r *AgentRuns) forgetJob(j *agentJob) {
+	r.operationCount -= len(j.operations)
 	delete(r.jobs, j.id)
 }
 
@@ -136,6 +144,8 @@ type AgentEvent struct {
 	Sequence, Revision       uint64
 	At                       time.Time
 	Kind, Reason             string
+	OperationID              string
+	RunnerRef                string
 }
 
 // SetEventSink installs the optional history writer before startup.
@@ -145,6 +155,10 @@ func (r *AgentRuns) record(j *agentJob, n *agentNode, kind, reason string) {
 	if r.sink == nil {
 		return
 	}
+	r.events = append(r.events, r.newEvent(j, n, kind, reason))
+}
+
+func (r *AgentRuns) newEvent(j *agentJob, n *agentNode, kind, reason string) AgentEvent {
 	j.sequence++
 	event := AgentEvent{
 		JobID: j.id, RootID: j.nodeID, NodeID: n.nodeID, Profile: n.profile,
@@ -156,7 +170,7 @@ func (r *AgentRuns) record(j *agentJob, n *agentNode, kind, reason string) {
 	if n.parent != nil {
 		event.ParentID = n.parent.nodeID
 	}
-	r.events = append(r.events, event)
+	return event
 }
 
 // Release the registry before notifying waiters or touching history. A failed

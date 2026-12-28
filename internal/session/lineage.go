@@ -91,22 +91,27 @@ type agentJob struct {
 	ticket              [32]byte
 	deadline, expiresAt time.Time
 	agentNode
-	nodes []*agentNode
+	nodes      []*agentNode
+	operations map[string]*toolOperation
 }
 
 // AgentRuns is process-local. No job, ticket or incarnation comes from history.
 // Hold mu before pinning the store entry, then take the session lock.
 type AgentRuns struct {
-	mu         sync.Mutex
-	store      *MemoryStore
-	now        func() time.Time
-	jobs       map[string]*agentJob
-	slots      int
-	epoch      func() uint64
-	withPolicy func(func(uint64, uint64) error) error
-	sink       func([]AgentEvent) error
-	events     []AgentEvent
-	notices    []chan struct{}
+	mu             sync.Mutex
+	store          *MemoryStore
+	now            func() time.Time
+	jobs           map[string]*agentJob
+	slots          int
+	operationCount int
+	toolsEnabled   bool
+	toolTTL        time.Duration
+	withToolPolicy func([]string, string, string, func(uint64, uint64) error) error
+	epoch          func() uint64
+	withPolicy     func(func(uint64, uint64) error) error
+	sink           func([]AgentEvent) error
+	events         []AgentEvent
+	notices        []chan struct{}
 }
 
 // EnableAgentRuns runs once before starting the listeners.

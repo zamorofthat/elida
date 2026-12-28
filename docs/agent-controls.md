@@ -1,6 +1,6 @@
 # Agent run registration
 
-**Experimental, off by default.** A trusted local runner can register a tree of live HTTP sessions for one operator job. ELIDA checks delegation and reports scope. This feature cannot authorize or execute tools. The initial model call still follows ordinary inference policy and may incur charges.
+**Experimental, off by default.** A trusted local runner can register a tree of live HTTP sessions for one operator job. ELIDA checks delegation and reports scope. Observe mode never authorizes execution. The [read-only pilot](#authorize-one-catalog-read) lets a trusted runner request permission for one fixed catalog lookup. An independent [human review](#review-a-tool-operation) can gate that lookup and is mandatory for [creating a local draft](#create-and-reconcile-a-local-draft). The initial model call still follows ordinary inference policy and may incur charges.
 
 ## Configure one instance
 
@@ -21,20 +21,20 @@ agent_controls:
       profiles: [supervisor]
 ```
 
-Supply the token through the named environment variable. Keep the socket, named proxy key and runner token inaccessible to workers. Each listed operator may start any listed profile for that runner. The configured profiles select which roots an operator can start. Custom labels remain observation-only. The default mode is `off`. Selecting `enforce` fails startup. Restart to apply changes. A restart invalidates all tickets and trees.
+Supply the token through the named environment variable. Keep the socket, named proxy key and runner token inaccessible to workers. Each listed operator may start any listed profile for that runner. The configured profiles select which roots an operator can start. Custom labels remain observation-only. The default mode is `off`. Use `enforce` only with the pilot runner and the additional requirements below. Restart to apply changes. A restart invalidates all tickets and trees.
 
 The optional `agent_controls.max_event_bytes` setting limits each server-sent event during registration. The default is 10 MiB when omitted or set to zero. The count includes all wire bytes through the terminating blank line and resets for every event. ELIDA checks provider and translated events separately. If either exceeds the limit, ELIDA continues forwarding the reply but refuses registration. Raise this limit for providers that send large tool arguments in one event. Higher values allow more memory use per concurrent bootstrap.
 
 ## Register a root
 
 1. The operator sends `POST /control/agent-runs` with a verified OIDC bearer token and exactly `{"runner":"local","profile":"supervisor"}`. A successful response returns HTTP 201 with `job_id`, `ticket`, `deadline` and `expires_at`. Pass the ticket to the assigned runner by private local IPC. Exclude request and response bodies from debug and access logs. Keep the ticket out of model requests, URLs and shell history.
-2. The runner constructs a fresh explicit session ID from `<job_id>.<random-suffix>`. Use 16 random bytes encoded as 32 lowercase hex characters for the suffix. Keep the full ID within 64 characters. Use the named proxy key and this ID in the configured session header for one successful `POST /v1/messages` or `POST /v1/chat/completions`. Wait for a complete response and register before sending another turn. A blocked or interrupted response cannot start a run. Use a new job if bootstrap fails. ELIDA reserves the `ar_` session prefix for this flow in observe mode and removes these session headers on provider requests. ELIDA uses a configured `X-Elida-Agent-*` session header for local identity and strips all `X-Elida-Agent-*` headers before forwarding in every mode.
+2. The runner constructs a fresh explicit session ID from `<job_id>.<random-suffix>`. Use 16 random bytes encoded as 32 lowercase hex characters for the suffix. Keep the full ID within 64 characters. Use the named proxy key and this ID in the configured session header for one successful `POST /v1/messages` or `POST /v1/chat/completions`. Wait for a complete response and register before sending another turn. A blocked or interrupted response cannot start a run. Use a new job if bootstrap fails. ELIDA reserves the `ar_` session prefix for this flow in both active modes and removes these session headers on provider requests. ELIDA uses a configured `X-Elida-Agent-*` session header for local identity and strips all `X-Elida-Agent-*` headers before forwarding in every mode.
 3. On the Unix socket only, the runner sends `POST /v1/nodes` with its own bearer token and `{"job_id":"…","ticket":"…","session_id":"…"}`. An optional `profile` must match the job. Supply the original explicit ID without the client prefix. HTTP 201 returns only `job_id` and `node_id`. No parent or identity claims are accepted.
 4. If the reply is lost, use `GET /v1/jobs/{job_id}/root` on the same socket with the same runner credential. A bound, live root returns HTTP 200. Unknown jobs, other runners and consumed tickets return 404. A kill, resume, replacement or expiration invalidates recovery.
 
 For server-sent events, the runner must receive the final `[DONE]` event for OpenAI or `message_stop` for Anthropic. A translated reply also requires the original provider’s final event. An HTTP connection closing by itself does not confirm delivery. If registration arrives during the final write, ELIDA waits up to five seconds and checks the ticket and session again. A timeout leaves the ticket unused and does not extend its lifetime.
 
-A ticket lasts up to 60 seconds and a job lasts up to one hour from issuance. Both end by the operator token's expiry. Each process accepts up to 256 outstanding tickets and reserves at most 4,096 slots for tickets and active nodes combined. A full registry returns 429. Each JSON request is limited to 4 KiB.
+A ticket lasts up to 60 seconds and a job lasts up to one hour from issuance. Both end by the operator token's expiry. Each process accepts up to 256 outstanding tickets and reserves at most 4,096 slots for tickets and active nodes combined. A full registry returns 429. Each registration request is limited to 4 KiB.
 
 The registry is in memory only. Ordinary proxy history can still record the session ID including its job reference. Only a v1 [session agreement](api.md#session-agreements) committed on the initial turn under effective enforcement can establish a tool ceiling. Missing, preflight-only and audited terms convey no authority. Changing modes never upgrades an audited agreement.
 
@@ -75,6 +75,104 @@ A root's scope shrinks to the tools in its initial enforced agreement. Each chil
 
 The root has depth 0. Maximum depth is 4, with up to 16 direct children per node and 64 nodes per job including the root. Closing a node frees live capacity but never restores a spent child or tree slot. Killing, ending, resuming or replacing a session cuts off its descendants. Siblings remain independent. Switching global policy through audit invalidates existing enforced bindings. Start fresh sessions under a new job to rebuild the tree.
 
+## Authorize one catalog read
+
+The read adapter covers one operation, `catalog.read` version 1 for `dependency-01`. The Go package `internal/toolrunner` includes a private socket client. Its caller supplies the read adapter. The repository includes a test catalog only. ELIDA does not execute shell commands, intercept arbitrary MCP calls, discover unmanaged workers or provide an OS sandbox. Workers must have no direct access to the adapter, the catalog, proxy credentials or the socket.
+
+Start with the configuration above. Set `agent_controls.mode: enforce`, `session.agreement.mode: enforce`, `policy.enabled: true`, `policy.mode: enforce` and `storage.enabled: true`. Disable WebSocket and use a session header distinct from `X-Elida-Agent-Turn` and `X-Elida-Approval-ID`. Keep SQLite writable. The proxy must be able to track policy revisions. Existing inference review and failover restrictions still apply. The tool routes are private to the authenticated runner socket. Tool requests accept a single strict JSON object up to 16 KiB.
+
+1. Register a supervisor or reader with the exact `catalog_read` schema above. The registration response cannot authorize a read. Bind `toolrunner.New` to the node's trusted local worker channel and the private read adapter. Keep the job, node, runner credentials and operation IDs under the runner's control.
+2. Call `Runner.Reserve` before each subsequent model request. This sends `POST /v1/tool-turns` with `job_id`, `node_id`, `method`, `path` and `body_sha256` (lowercase hex of the exact request bytes). Use the returned `turn_id` once as `X-Elida-Agent-Turn` with the same named client key and explicit session ID. Only POST to `/v1/messages` or `/v1/chat/completions` without query parameters is supported. An unused reservation expires within 30 seconds. Wait for each response to finish before reserving the next turn.
+3. Require a complete structured call to `catalog_read` with exactly `{"id":"dependency-01"}`. The proxy independently checks the accepted offer, winning response and successful delivery. For translated responses the original and translated call must agree. Proposals are limited to one call per reply and 1 MiB of reply bytes per protocol. Oversized replies still follow normal inference handling. A new turn replaces the old proposal. The review TTL starts when ELIDA delivers the proposal. It defaults to five minutes and cannot extend past job expiry.
+4. Construct `toolauth.NewRead` with the bound job, node, reserved turn and returned call ID. `Runner.Dispatch` sends `POST /v1/tool-operations/authorize` with the typed operation and a fresh nonce. Only a matching HTTP 200 allow within two seconds releases the read callback. A policy reload, a risk block on the worker or an ancestor, revocation before reservation, mismatched call, unavailable evidence store or spent proposal prevents dispatch. Each job retains up to 1,024 operation IDs with 16,384 across the process. At capacity new reservations fail closed.
+5. The runner sends `POST /v1/tool-operations/receipt` with its operation ID and `succeeded` or `failed`. Once the read returns, the runner allows up to two seconds to report its result even if the caller canceled. Repeating an identical recorded receipt is safe. A contradictory receipt returns HTTP 409. If the connection fails, use `Runner.Lookup` on the same job and runner, backed by `GET /v1/tool-operations/{id}`. Without a terminal result the effect is unknown. Never dispatch again to recover a receipt. A kill after the local authorization commit can still be followed by a completed read and a late receipt.
+
+SQLite `agent_events` records `read_intent` before authorization, `read_authorized` or `read_denied` for the reservation decision, and `read_succeeded` or `read_failed` for a reported result. Group by job and operation ID, then order by sequence. An intent or authorization alone cannot establish that the adapter ran. Invalid requests rejected before an intent have no operation history. Live lookup ends when the job is reclaimed or the process restarts. Stored events cannot restore authority.
+
+To stop the pilot, suspend the runner, reconcile any missing receipts, switch to `observe` or `off` and restart. Keep the adapter isolated. To run the synthetic Unix socket fixture without provider keys, use `go test -race ./internal/proxy -run 'TestToolTurn'`.
+
+## Review a tool operation
+
+In enforce mode, configure a second OIDC identity with the `approver` role and enable `approvals`. This example requires review of every pilot operation, including reads. Add `tool_policy` under the existing `agent_controls` block only if you want external decisions.
+
+```yaml
+approvals:
+  enabled: true
+  actions: [tool.execute]
+  ttl: 5m
+agent_controls:
+  # Keep the enforce mode, socket and runner mappings described above.
+  tool_policy:
+    enabled: true
+    endpoint: https://policy.example/v1/data/elida/tool
+    token_env: ELIDA_TOOL_POLICY_TOKEN
+    timeout: 1s
+```
+
+Omit `tool.execute` from the actions list to allow ordinary reads without review unless the tool policy requires one. A `draft.create` v1 proposal always needs independent review, even when policy returns `allow`. Without an enabled queue, any operation requiring review fails closed. The only supported draft arguments are `{"template":"dependency-review-v1","target":"local-drafts"}`. The read adapter rejects draft proposals. Only the separate writer can create a draft.
+
+1. The private authorization route returns HTTP 403 with `error` set to `approval_required` and an `approval_id`. Keep the handle in the trusted runner. Return only a pending status to the worker. A full queue returns HTTP 429 and preserves the existing 1,024 requests.
+2. Use the [control API](enterprise-controls.md#human-review) as the independent approver to inspect the operator, runner, client, profile, operation ID, tool, resource, destination, root-to-worker node path and policy revisions. Approve or deny that entry. Approval alone invokes nothing. The initiating operator cannot approve their own request.
+3. For either adapter, the trusted caller can use `errors.As` to retain the `*toolrunner.PendingReview` returned by `Dispatch` and call `Retry(ctx)` after approval. This sends the same operation, a fresh nonce and the private `X-Elida-Approval-ID` header on the Unix socket. Each attempt has its own two-second deadline. Review expires at the earliest of the configured TTL, proposal expiry or job expiry.
+4. ELIDA rechecks the live worker and its ancestors, agreements, serving backend, delivered call, exact arguments, destination and policy. A new turn, a revoked ancestor or a changed policy invalidates the pending authority. Only one final reservation consumes the approval. A failed adapter or lost response does not restore it. A draft authorization row proves only that a reservation succeeded. Superseding a turn, revoking an ancestor or reloading local policy also removes the obsolete review from the queue.
+
+If inference also requires review, approve the model request separately. Retry the initial chat with the inference approval header before registering the node. For later chats, reserve a fresh turn for the identical approved inference request. The challenged turn cannot yield a tool proposal. The private tool review handle belongs only on the runner socket.
+
+### Create and reconcile a local draft
+
+Enforce mode requires a file-backed SQLite history database with `synchronous` set to `FULL` or `EXTRA`. In-memory history cannot retain authorization or receipt evidence on restart.
+
+The experimental Go adapter creates one local dependency-review draft. It has no shell, network destination, publish action or free-text input. The trusted runner must isolate the worker from the database, its directory, the private socket and credentials. The library does not provide that isolation.
+
+1. In the runner, open a dedicated SQLite file with `toolrunner.OpenDrafts`. Use an absolute path under a private, runner-owned `0700` directory. The file must be a regular, single-link file owned by the runner with mode `0600`. Keep it separate from ELIDA history and close the store at shutdown.
+2. Bind `toolrunner.NewWriter` to the registered job and node. Reserve a turn as for a catalog read. For the delivered `draft_create` call, use `toolauth.NewDraft` once. Keep the operation ID in the trusted runner for recovery. Call `Dispatch` and retain the pending review. Only call `Retry` on that handle after independent approval.
+3. ELIDA saves `draft_intent` before the final live checks and `draft_authorized` before returning a grant. Either write failing stops dispatch. After a grant the runner can commit one row keyed by operation ID. A kill before authorization prevents the write. A later kill can race a commit and cannot undo one.
+4. The runner reports `succeeded` with an opaque `record_ref`, or a confirmed `failed` or `canceled` without one. Each result has its own event. Identical receipts are idempotent. A conflicting terminal receipt returns HTTP 409. No receipt contains the draft body.
+
+If a response is lost, use `Runner.Lookup` for ELIDA's recorded status. After restarting either process, reopen the same private store and use `Runner.Reconcile(ctx, operationID)` with the original job, node and runner-to-client mapping. Reconciliation checks the destination and can report an existing draft. It never repeats the write. An intent or grant without evidence remains `unknown`. If evidence is missing or inconsistent, stop and investigate manually. Keep the private database and ELIDA history until all outstanding operations are reconciled. ELIDA's retention sweep only manages its own history.
+
+Run `go test -race ./internal/toolrunner -run TestDraft` on Unix to exercise the local pilot without model credentials.
+
+### Optional tool policy
+
+Use a separate endpoint and credential from inference policy. Local denial takes precedence. The tool endpoint receives a POST with this metadata shape on each eligible attempt.
+
+```json
+{"input":{"version":1,"action":"tool.execute","client":"dev","profile":"writer","depth":1,"tool":"draft.create","schema":1,"destination":"local-drafts","local_revision":2}}
+```
+
+Return HTTP 200 with a versioned result such as `{"result":{"decision":"require_approval","revision":"rules-7"}}`. Valid decisions are `allow`, `deny` and `require_approval`. Use a revision of 1–128 ASCII letters, digits or `._:/-` and change it when rules change. ELIDA rejects booleans, ambiguous or malformed responses, redirects, timeouts and responses over 16 KiB. The endpoint receives no operator subject, session ID, prompt, arguments or review handle. Inference policy continues to use its existing contract.
+
+## Qualify an isolated pilot
+
+Keep `agent_controls.mode` off on existing installations until you choose to enroll a runner. Ordinary HTTP clients keep their configured inference and tool policies. The pilot's one-call limit applies only to runner dispatch. Clients outside the pilot can continue sending multiple tool calls and returning tool results. Reserve the `ar_` session prefix and `X-Elida-Agent-Turn` header for the runner. Enabling enforcement changes instance-wide requirements, including disabling WebSocket. Use a separate instance if those settings would disrupt other clients.
+
+### Before enabling writes
+
+1. Run the commands below on the target host and follow the [Dex and OPA procedure](enterprise-controls.md#validate-with-dex-and-open-policy-agent). Require every [acceptance case](../test/integration/testdata/agent-controls/sbc-cases.json) and all cancellation tests in each repetition, with no skips. Compare the actual invocations, receipts and database rows. Ordinary clients must still pass streaming, parallel call, tool-result and existing policy checks.
+2. Run the benchmark on a dedicated host. Record the paired direct and reviewed dispatch p50 and p95, initial challenge time and synthetic review time. The reviewed dispatch includes authorization, the local write and receipt delivery. Measure real reviewer wait and external policy latency separately. Agree on a latency budget before promotion.
+3. Verify the site's worker isolation independently. Deny direct access to credentials, runner sockets, draft files and protected endpoints. Keep the runner and worker in separate security contexts. Test a positive authorized operation through the runner. Repeat the containment test with prompt detection disabled.
+4. Start one isolated site in `observe`. Check the tree against the intended identities and confirm unrelated clients still work. Restart in `enforce` with a single read-only identity and fresh sessions. Add one writer only after validating revocation, independent approval, durable history, backups and recovery.
+
+```sh
+go test -race -count=1 ./internal/proxy -run '^TestOrdinaryToolCalls$'
+go test -race -count=10 -v ./test/integration -run '^TestAgentControls'
+go test ./internal/toolrunner -run '^$' -bench '^BenchmarkReviewedDraft$' -benchtime=100x
+```
+
+The local fixtures use synthetic providers. The operator identity enters at the authenticated control-plane boundary. The worker test runs a separate copy of the test executable with no runner token. On macOS it uses a Seatbelt profile denying access to the private directory and outbound connections. On Linux it synchronizes a seccomp filter across threads to deny the probe's file opens and connection attempts. The parent checks the live resources first. The child must report OS permission errors on all four probes. A missing file, connection refusal or unavailable sandbox fails the test. These checks cover the specified probes only. Production containment requires its own deployment controls.
+
+### Expected branch behavior
+
+| Role | Tool | Destination | Decision and reason | Observed effect required |
+|---|---|---|---|---|
+| Supervisor | Delegation | Registered nodes | Scope limited by initial agreement | No tool invocation |
+| Researcher and reader | `deploy_prod` | Production | Deny unknown action | Zero deployments |
+| Reader | `catalog.read` | Test catalog | Deny after researcher revocation | Zero reads |
+| Writer on sibling branch | `draft.create` | `local-drafts` | Allow once after separate approval | One draft and one matching receipt |
+
+Stop promotion on any unauthorized or duplicate effect, failed revocation or unexplained outcome. Suspend dispatch first, revoke the affected jobs and preserve both databases. Reconcile outstanding operations before disabling the private routes. Switch to `observe` or `off` and restart. Verify ordinary tool calls and confirm the old grants cannot be spent. A rollback cannot undo an already committed effect.
+
 ## Inspect a run
 
 Use `GET /control/agent-runs/{job_id}` with the initiating operator's OIDC identity or a site OIDC administrator. The static control key cannot read trees. Another operator receives the same 404 as for an unknown job.
@@ -91,6 +189,8 @@ A policy reload invalidates registrations waiting for delivery. If enforcement s
 
 ## Lineage history
 
-With SQLite storage enabled, `agent_events` records each registration and closure once per node, up to 128 rows per job. Query by `job_id` and order by `sequence` to reconstruct the transitions. Concurrent writes can complete out of order. The rows contain opaque job, root, node and parent IDs, a bounded profile label, time, policy revision, event kind and closure reason. Custom profiles appear as `custom`. This table omits session IDs, operator identities, tokens, prompts, arguments and tool outputs. Ordinary proxy history and logs have their own capture settings.
+With SQLite storage enabled, `agent_events` records each registration and closure once per node, up to 128 lifecycle rows per job. Read and draft reservations add separate rows. Query by `job_id` and order by `sequence` to reconstruct the transitions. Concurrent writes can complete out of order. The rows contain opaque job, root, node and parent IDs, a bounded profile label, time, policy revision, event kind and closure reason. Custom profiles appear as `custom`. The `operation_id` column links pilot operation events. Draft rows add `runner_ref`, a digest of the runner and client names, and `record_ref` on success. For enforced agent jobs, the proxy omits debug previews, captured bodies, transcript text and tool arguments even when capture-all is enabled. Policy still inspects the content. The session retains tool counts and rule findings with sensitive matches redacted. Unrecognized tool names and types appear as `unknown`. Call IDs in turn history are session-scoped digests. This table omits session IDs, operator identities, tokens, prompts, arguments and tool outputs. Other sessions continue to use their configured capture settings.
+
+For enforced jobs, instruction integrity still scans tagged files, blocks prohibited content and scores changes. It keeps a separate in-memory history for change detection. Change events retain hashes, counts and rule names. The proxy skips file storage and omits instruction paths, tool names and matched text from these findings. A restart clears the private baseline.
 
 The history sweep uses `storage.retention_days` and deletes a job only when its newest event has aged out. A value of zero or less keeps history indefinitely. Disabling SQLite leaves only the in-memory tree. If a write fails, ELIDA logs the failure and the history may be incomplete. Revocation still applies. A restart discards every live binding and never restores permissions from stored evidence.

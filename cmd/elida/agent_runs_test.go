@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -15,12 +16,31 @@ import (
 	"testing"
 	"time"
 
+	"elida/internal/approval"
 	"elida/internal/config"
+	"elida/internal/pdp"
 	"elida/internal/policy"
 	"elida/internal/session"
+	"elida/internal/toolauth"
+	"elida/internal/toolrunner"
 )
 
 func TestAgentRunEndToEnd(t *testing.T) {
+	for _, mode := range []string{"observe", "enforce", "review", "both", "memory", "memory-uri", "unsafe-sync"} {
+		t.Run(mode, func(t *testing.T) { agentRunEndToEnd(t, mode) })
+	}
+}
+
+func agentRunEndToEnd(t *testing.T, mode string) {
+	unsafeStore := map[string]string{"memory": ":memory:", "memory-uri": "file:history?mode=memory", "unsafe-sync": "history.db?_pragma=synchronous(OFF)"}[mode]
+	if unsafeStore != "" {
+		mode = "enforce"
+	}
+	both := mode == "both"
+	review := mode == "review" || both
+	if review {
+		mode = "enforce"
+	}
 	dir, dirErr := os.MkdirTemp("/tmp", "elida-test-")
 	if dirErr != nil {
 		t.Fatal(dirErr)
@@ -28,27 +48,49 @@ func TestAgentRunEndToEnd(t *testing.T) {
 	defer os.RemoveAll(dir)
 	t.Setenv("TEST_RUNNER", "runner-token")
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Elida-Agent-Parent") != "" || r.Header.Get("X-Elida-API-Key") != "" || r.Header.Get("X-Session-ID") != "" {
+		if r.Header.Get("X-Elida-Agent-Turn") != "" || r.Header.Get("X-Elida-Agent-Parent") != "" || r.Header.Get("X-Elida-API-Key") != "" || r.Header.Get("X-Session-ID") != "" {
 			t.Error("private header reached provider")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		_, _ = io.WriteString(w, `{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"verified_call","type":"function","function":{"name":"catalog_read","arguments":"{\"id\":\"dependency-01\"}"}}]},"finish_reason":"tool_calls"}]}`)
 	}))
 	defer provider.Close()
 	a := &app{cfg: config.DefaultConfig()}
 	a.cfg.Backend = provider.URL
 	a.cfg.Session.Agreement.Mode = "enforce"
 	a.cfg.Proxy.Auth = config.ProxyAuthConfig{Enabled: true, Keys: []config.ProxyAuthKey{{Name: "dev", Key: "proxy-key"}}}
-	a.cfg.AgentControls = config.AgentControlsConfig{Mode: "observe", Socket: filepath.Join(dir, "runner.sock"), Runners: []config.AgentRunner{
+	a.cfg.WebSocket.Enabled = false
+	a.cfg.Policy.Enabled = true
+	a.cfg.Storage.Enabled = true
+	a.cfg.Policy.Mode = "enforce"
+	a.cfg.AgentControls = config.AgentControlsConfig{Mode: mode, Socket: filepath.Join(dir, "runner.sock"), Runners: []config.AgentRunner{
 		{Name: "local", Client: "dev", TokenEnv: "TEST_RUNNER", Operators: []string{"alice"}, Profiles: []string{"supervisor"}},
 	}}
-	operator := enterpriseToken(t, a, "alice", "operator")
+	if review {
+		a.cfg.Approvals.Enabled = true
+		if both {
+			a.cfg.Approvals.Actions = []string{"inference"}
+			a.cfg.Failover.Enabled = false
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"result":{"decision":"require_approval","revision":"test"}}`)
+		}))
+		defer srv.Close()
+		a.cfg.AgentControls.ToolPolicy = pdp.Config{Enabled: true, Endpoint: srv.URL}
+	}
+	token := enterpriseTokens(t, a, map[string]string{"alice": "operator", "bob": "approver"})
+	operator := token("alice")
 	a.initSessionStore()
-	a.cfg.Storage.Enabled = true
 	a.cfg.Storage.Path = filepath.Join(dir, "runs.db")
+	if unsafeStore != "" {
+		a.cfg.Storage.Path = unsafeStore
+		if strings.HasPrefix(unsafeStore, "history.db") {
+			a.cfg.Storage.Path = filepath.Join(dir, unsafeStore)
+		}
+	}
 	a.initSQLiteStorage()
 	defer func() { _ = a.sqliteStore.Close() }()
-	a.policyEngine = policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce"})
+	a.policyEngine = policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce", RiskLadder: policy.RiskLadderConfig{Enabled: true}})
 	defer a.shutdownToolLane(t.Context())
 	a.initProxy()
 	a.cfg.TLS = config.TLSConfig{Enabled: true, CertFile: filepath.Join(dir, "missing.pem"), KeyFile: filepath.Join(dir, "missing.key")}
@@ -59,6 +101,15 @@ func TestAgentRunEndToEnd(t *testing.T) {
 		t.Fatal("failed startup left a runner socket", err)
 	}
 	a.cfg.TLS.AutoCert = true
+	if unsafeStore != "" {
+		if err := a.initListeners(); err == nil || !strings.Contains(err.Error(), "durable") {
+			t.Fatal("accepted non-durable agent evidence or wrong error", err)
+		}
+		if _, err := os.Lstat(a.cfg.AgentControls.Socket); !os.IsNotExist(err) {
+			t.Fatal("unsafe history exposed the runner socket")
+		}
+		return
+	}
 	if err := a.initListeners(); err != nil {
 		t.Fatal(err)
 	}
@@ -86,6 +137,25 @@ func TestAgentRunEndToEnd(t *testing.T) {
 		t.Fatal("ticket issuance", w.Code)
 	}
 
+	do := func(method, url string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, url, nil)
+		req.Header.Set("Authorization", "Bearer "+token("bob"))
+		result := httptest.NewRecorder()
+		a.controlHandler.ServeHTTP(result, req)
+		return result
+	}
+	inferenceApproval := func(rec *httptest.ResponseRecorder) string {
+		t.Helper()
+		var challenge map[string]string
+		if rec.Code != 403 || json.Unmarshal(rec.Body.Bytes(), &challenge) != nil || challenge["error"] != "approval_required" {
+			t.Fatalf("inference challenge: %d", rec.Code)
+		}
+		id := challenge["approval_id"]
+		if do("POST", "/control/approvals/"+id+"/approve").Code != 200 {
+			t.Fatal("inference review")
+		}
+		return id
+	}
 	chat := func(id, model, tools string) {
 		t.Helper()
 		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"tools":[` + tools + `]}`
@@ -95,6 +165,14 @@ func TestAgentRunEndToEnd(t *testing.T) {
 		req.Header.Set("X-Elida-Agent-Parent", "fake")
 		rec := httptest.NewRecorder()
 		a.proxyHandler.ServeHTTP(rec, req)
+		if both {
+			retry := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+			retry.Header.Set("X-Elida-API-Key", "proxy-key")
+			retry.Header.Set("X-Session-ID", id)
+			retry.Header.Set(approval.Header, inferenceApproval(rec))
+			rec = httptest.NewRecorder()
+			a.proxyHandler.ServeHTTP(rec, retry)
+		}
 		if rec.Code != 200 {
 			t.Fatal("chat", rec.Code)
 		}
@@ -172,6 +250,84 @@ func TestAgentRunEndToEnd(t *testing.T) {
 		t.Fatal("unexpected permissions")
 	}
 
+	wantEvents := "registered,closed"
+	if mode == "enforce" {
+		const path = "/v1/chat/completions"
+		payload := `{"model":"small","messages":[{"role":"user","content":"read"}],"tools":[` + read + `]}`
+		reads := 0
+		runner := toolrunner.New(a.cfg.AgentControls.Socket, "runner-token", grant.JobID, second.NodeID, func(_ context.Context, item string) error {
+			if item != "dependency-01" {
+				t.Fatal("unexpected item")
+			}
+			reads++
+			return nil
+		})
+		for i := range 3 {
+			turn, reserveErr := runner.Reserve(t.Context(), path, []byte(payload))
+			if reserveErr != nil {
+				t.Fatal("reserve", reserveErr)
+			}
+			req := httptest.NewRequest("POST", path, strings.NewReader(payload))
+			req.Header.Set("X-Session-ID", childID)
+			req.Header.Set("X-Elida-API-Key", "proxy-key")
+			req.Header.Set("X-Elida-Agent-Turn", turn.TurnID)
+			rec := httptest.NewRecorder()
+			a.proxyHandler.ServeHTTP(rec, req)
+			if both {
+				handle := inferenceApproval(rec)
+				turn, reserveErr = runner.Reserve(t.Context(), path, []byte(payload))
+				if reserveErr != nil {
+					t.Fatal(reserveErr)
+				}
+				retry := httptest.NewRequest("POST", path, strings.NewReader(payload))
+				retry.Header.Set("X-Session-ID", childID)
+				retry.Header.Set("X-Elida-API-Key", "proxy-key")
+				retry.Header.Set("X-Elida-Agent-Turn", turn.TurnID)
+				retry.Header.Set(approval.Header, handle)
+				rec = httptest.NewRecorder()
+				a.proxyHandler.ServeHTTP(rec, retry)
+			}
+			if rec.Code != 200 {
+				t.Fatal("governed chat", rec.Code)
+			}
+			if i == 2 {
+				sid := session.NamedSessionID("dev", childID, "")
+				a.policyEngine.AddExternalRiskPoints(sid, 100, "late finding")
+				if !a.policyEngine.ShouldBlockByRisk(sid) {
+					t.Fatal("expected a live block")
+				}
+			}
+			_, dispatchErr := runner.Dispatch(t.Context(), toolauth.NewRead(grant.JobID, second.NodeID, turn.TurnID, "verified_call"))
+			if review && i < 2 {
+				var pending *toolrunner.PendingReview
+				if !errors.As(dispatchErr, &pending) || reads != i {
+					t.Fatal("read bypassed review", dispatchErr)
+				}
+				var list []approval.Record
+				reviews := do("GET", "/control/approvals")
+				if reviews.Code != 200 || json.Unmarshal(reviews.Body.Bytes(), &list) != nil || len(list) != 1 || list[0].Tool != "catalog.read" || list[0].Subject != "oidc:alice" || list[0].Runner != "local" {
+					t.Fatal("missing tool review")
+				}
+				if !strings.Contains(reviews.Body.String(), string(first.NodeID)+"/"+string(second.NodeID)) || !strings.Contains(reviews.Body.String(), "local_revision") || !strings.Contains(reviews.Body.String(), `"external_revision":"test"`) {
+					t.Fatal("review lacks ancestry or policy revisions")
+				}
+				if do("POST", "/control/approvals/"+list[0].ID+"/approve").Code != 200 || reads != i {
+					t.Fatal("review dispatched")
+				}
+				_, dispatchErr = pending.Retry(t.Context())
+				if _, retryErr := pending.Retry(t.Context()); retryErr == nil {
+					t.Fatal("approval replayed")
+				}
+			}
+			if (dispatchErr == nil) != (i < 2) || reads != min(i+1, 2) {
+				t.Fatalf("turn %d got %d reads, err %v", i, reads, dispatchErr)
+			}
+		}
+		wantEvents = "registered," + strings.Repeat("read_intent,read_authorized,read_succeeded,", 2) + "read_intent,read_denied,closed"
+		if review {
+			wantEvents = strings.Replace(wantEvents, "read_intent,read_denied,closed", "closed", 1)
+		}
+	}
 	// An audit interval invalidates existing bindings even with no intervening chats.
 	a.policyEngine.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})
 	register("runner-token", childBody, 201)
@@ -181,8 +337,8 @@ func TestAgentRunEndToEnd(t *testing.T) {
 	var kinds string
 	if err := a.sqliteStore.DB().QueryRow(`SELECT group_concat(kind, ',' ORDER BY sequence)
 		FROM agent_events WHERE job_id=? AND root_id=? AND node_id=? AND parent_id=?`,
-		grant.JobID, root, child, root).Scan(&kinds); err != nil || kinds != "registered,closed" {
-		t.Fatal("expected one child registration and one revocation in history", err)
+		grant.JobID, root, child, root).Scan(&kinds); err != nil || kinds != wantEvents {
+		t.Errorf("events %s, want %s, error %v", kinds, wantEvents, err)
 	}
 	var reason string
 	if err := a.sqliteStore.DB().QueryRow(`SELECT reason FROM agent_events

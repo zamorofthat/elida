@@ -1,4 +1,4 @@
-// Package runnerapi serves agent registration only on a private Unix socket.
+// Package runnerapi serves registration and opt-in tool decisions only on a private Unix socket.
 package runnerapi
 
 import (
@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"elida/internal/session"
+	"elida/internal/toolauth"
 )
 
 type Server struct {
@@ -22,7 +23,8 @@ type Server struct {
 
 // Listen never removes a preexisting socket. The containing directory
 // protects the bind-to-chmod interval, before Serve accepts any requests.
-func Listen(path string, runs *session.AgentRuns, tokens map[string]string) (*Server, error) {
+func Listen(path string, service toolauth.Service, tokens map[string]string) (*Server, error) {
+	runs := service.Runs
 	if err := checkDirectory(path); err != nil {
 		return nil, err
 	}
@@ -53,7 +55,7 @@ func Listen(path string, runs *session.AgentRuns, tokens map[string]string) (*Se
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		handle(w, r, runs, name)
+		handle(w, r, service, name)
 	})
 	return &Server{listener: ln, server: &http.Server{
 		Handler:           handler,
@@ -98,9 +100,14 @@ func registration(w http.ResponseWriter, r *http.Request) (session.RegisterReque
 	}, nil
 }
 
-func handle(w http.ResponseWriter, r *http.Request, runs *session.AgentRuns, runner string) {
+func handle(w http.ResponseWriter, r *http.Request, service toolauth.Service, runner string) {
+	runs := service.Runs
 	if r.URL.RawQuery != "" {
 		http.Error(w, "unexpected query", http.StatusBadRequest)
+		return
+	}
+	if runs.ToolsEnabled() && (r.URL.Path == "/v1/tool-turns" || strings.HasPrefix(r.URL.Path, "/v1/tool-operations/")) {
+		tools(w, r, service, runner)
 		return
 	}
 	var root session.AgentRoot

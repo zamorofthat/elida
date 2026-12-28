@@ -37,7 +37,9 @@ Public health and readiness probes and separately authenticated outcome reporter
 
 ## Human review
 
-`approvals.actions` accepts `session.resume`, `settings.write`, `fleet.write` and `inference`. Settings writes include reset and the local settings route. Emergency kill and terminate stay available. Use `inference` to require review on every supported model call, or let an external decision request review selectively. This gate controls ELIDA operations. A tool that an agent runs outside ELIDA needs enforcement at its execution boundary.
+`approvals.actions` accepts `session.resume`, `settings.write`, `fleet.write`, `inference` and [`tool.execute`](agent-controls.md#review-a-tool-operation). Settings writes include reset and the local settings route. Emergency kill and terminate stay available. Use `inference` to require review on every supported model call, or let an external decision request review selectively. This gate controls ELIDA operations. A tool that an agent runs outside ELIDA needs enforcement at its execution boundary.
+
+To trace a human decision, match the review log's `approval_id` to the original request. For `tool.execute`, the review log uses `operation_id` instead. Match it to the queue entry and any [recorded tool events](agent-controls.md#lineage-history). The retry handle stays private. A review alone does not prove that the tool ran.
 
 For example, a fleet administrator can admit one model on the east proxy. Read `GET /control/fleet` first to obtain the current revision. With `fleet.write` enabled, the first PUT returns HTTP 403 with `error: approval_required` and an `approval_id`.
 
@@ -124,7 +126,7 @@ grep -F -- '--- PASS: TestEnterpriseDexOPA ' .har/artifacts/unit-tests/agent-3.l
 
 Check for the explicit pass line. The test skips when both paths are unset. Leave `GOFLAGS` unset for full HAR verification and supply the same executable paths to include this test.
 
-The fixture uses Dex's [password grant](https://dexidp.io/docs/configuration/oauth2/) solely to issue short-lived tokens for disposable accounts. It creates its own certificate and trusts it only in the test processes. It checks role boundaries, stream expiry, review and replay, session kill and resume, and OPA denial, outage and recovery. Validate your own issuer's claims and browser login flow separately.
+The fixture uses Dex's [password grant](https://dexidp.io/docs/configuration/oauth2/) solely to issue short-lived tokens for disposable accounts. It creates its own certificate and trusts it only in the test processes. It checks role boundaries, stream expiry, the separate tool decision contract, review and replay, session kill and resume, and OPA denial, outage and recovery. Validate your own issuer's claims and browser login flow separately.
 
 ## Data residency
 

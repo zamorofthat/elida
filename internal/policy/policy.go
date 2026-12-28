@@ -631,6 +631,7 @@ type Engine struct {
 	compiledToolRules []CompiledToolRule // Tool call rules with compiled patterns
 	flaggedSessions   map[string]*FlaggedSession
 	captureContent    bool
+	metadataOnly      func(string) bool
 	maxCaptureSize    int  // Max bytes to capture per request
 	auditMode         bool // If true, log but don't enforce (dry-run)
 	auditTransitions  uint64
@@ -1503,6 +1504,7 @@ func (e *Engine) evaluateContentWithTarget(sessionID, content string, target Rul
 	e.mu.RLock()
 	compiledRules := e.compiledRules
 	auditMode := e.auditMode
+	private := e.metadataOnly != nil && e.metadataOnly(sessionID)
 	e.mu.RUnlock()
 
 	if content == "" {
@@ -1530,7 +1532,7 @@ func (e *Engine) evaluateContentWithTarget(sessionID, content string, target Rul
 	// whether or not a caller passes a source: the raw-body fallback, the
 	// streaming scanner and the websocket handlers pass none. If a source
 	// message differs from the content checked, check it too.
-	redactSource := redactsSource(compiledRules, contentLower)
+	redactSource := private || redactsSource(compiledRules, contentLower)
 	if source != nil && !redactSource && source.Content != content {
 		redactSource = redactsSource(compiledRules, strings.ToLower(source.Content))
 	}
@@ -2379,12 +2381,20 @@ func (e *Engine) calculateMaxSeverity(violations []Violation) Severity {
 	return maxSeverity
 }
 
+// SetMetadataOnlySessions sets a pure session classifier at startup.
+// Policy reloads retain the capture boundary independently of rule changes.
+func (e *Engine) SetMetadataOnlySessions(match func(string) bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.metadataOnly = match
+}
+
 // CaptureRequest captures request/response content for a flagged session
 func (e *Engine) CaptureRequest(sessionID string, req CapturedRequest) {
 	// captureContent is read under the lock: ReloadConfig writes it.
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.captureContent {
+	if !e.captureContent || e.metadataOnly != nil && e.metadataOnly(sessionID) {
 		return
 	}
 
@@ -2414,7 +2424,7 @@ func (e *Engine) UpdateLastCaptureWithResponseAndStatus(sessionID, responseBody 
 	// captureContent is read under the lock: ReloadConfig writes it.
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.captureContent {
+	if !e.captureContent || e.metadataOnly != nil && e.metadataOnly(sessionID) {
 		return
 	}
 
@@ -2983,6 +2993,10 @@ func (e *Engine) ShouldThrottle(sessionID string) (bool, int) {
 func (e *Engine) ShouldBlockByRisk(sessionID string) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	return e.blockedByRiskLocked(sessionID)
+}
+
+func (e *Engine) blockedByRiskLocked(sessionID string) bool {
 
 	if flagged, exists := e.flaggedSessions[sessionID]; exists {
 		return flagged.CurrentAction == string(ActionBlock) || flagged.CurrentAction == string(ActionTerminate)
@@ -3068,6 +3082,7 @@ func (e *Engine) evaluateToolCalls(sessionID string, toolCalls []ToolCall, corre
 	e.mu.RLock()
 	toolRules := e.compiledToolRules
 	contentRules := e.compiledRules
+	private := e.metadataOnly != nil && e.metadataOnly(sessionID)
 	auditMode := e.auditMode
 	taxonomy := e.taxonomy
 	e.mu.RUnlock()
@@ -3091,7 +3106,7 @@ func (e *Engine) evaluateToolCalls(sessionID string, toolCalls []ToolCall, corre
 	// Decided once per call, not once per rule and call.
 	redactArgs := make([]bool, len(toolCalls))
 	for i, tc := range toolCalls {
-		redactArgs[i] = tc.Arguments != "" && redactsArguments(toolRules, contentRules, tc.Arguments)
+		redactArgs[i] = private || tc.Arguments != "" && redactsArguments(toolRules, contentRules, tc.Arguments)
 	}
 
 	for _, cr := range toolRules {
@@ -3104,11 +3119,15 @@ func (e *Engine) evaluateToolCalls(sessionID string, toolCalls []ToolCall, corre
 						continue
 					}
 					if matched {
+						name := tc.Name
+						if private {
+							name = RedactedMatch
+						}
 						violation := Violation{
 							RuleName:       cr.Name,
 							Description:    cr.Description,
 							Severity:       cr.Severity,
-							MatchedText:    tc.Name,
+							MatchedText:    name,
 							MatchedPattern: pattern,
 							Action:         cr.Action,
 							Timestamp:      time.Now(),
@@ -3123,7 +3142,7 @@ func (e *Engine) evaluateToolCalls(sessionID string, toolCalls []ToolCall, corre
 								result.ShouldBlock = true
 							}
 						}
-						logToolViolation(sessionID, cr, tc.Name, pattern, auditMode)
+						logToolViolation(sessionID, cr, name, pattern, auditMode)
 						e.recordViolations(sessionID, []Violation{violation})
 						break // One match per tool per rule is enough
 					}
@@ -3155,7 +3174,11 @@ func (e *Engine) evaluateToolCalls(sessionID string, toolCalls []ToolCall, corre
 								result.ShouldBlock = true
 							}
 						}
-						logToolViolation(sessionID, cr, tc.Name+"(args)", cr.Patterns[i], auditMode)
+						name := tc.Name
+						if private {
+							name = RedactedMatch
+						}
+						logToolViolation(sessionID, cr, name+"(args)", cr.Patterns[i], auditMode)
 						e.recordViolations(sessionID, []Violation{violation})
 						break // One match per tool per rule is enough
 					}
