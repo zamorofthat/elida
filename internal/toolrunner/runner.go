@@ -134,7 +134,7 @@ func (p *PendingReview) Retry(ctx context.Context) (toolauth.Receipt, error) {
 // Dispatch validates both first attempts and retries. Only PendingReview
 // can supply a handle, paired with the original operation captured by value.
 func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.Receipt, error) {
-	if r == nil || !op.Valid() {
+	if r == nil || !op.Valid() || !op.MCP.IsZero() {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	draft := op.Tool == "draft.create"

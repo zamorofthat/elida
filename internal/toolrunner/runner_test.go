@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"elida/internal/approval"
+	"elida/internal/mcpcatalog"
 	"elida/internal/session"
 	"elida/internal/toolauth"
 )
@@ -150,6 +151,18 @@ type unexpectedRequest struct{ t *testing.T }
 func (u unexpectedRequest) RoundTrip(*http.Request) (*http.Response, error) {
 	u.t.Fatal("unexpected network request")
 	return nil, nil
+}
+
+func TestMCPRefusesLocalAdapter(t *testing.T) {
+	op := toolauth.NewRead("ar_"+rand.Text(), session.NodeID(rand.Text()), rand.Text(), "call")
+	op.MCP = mcpcatalog.Binding{RegistrationID: mcpcatalog.ServerID, Revision: 1, Generation: rand.Text(), ContractDigest: strings.Repeat("a", 64)}
+	r := New("unused", "secret", op.JobID, op.NodeID, func(context.Context, string) error { t.Fatal("unexpected local read"); return nil })
+	if !op.Valid() {
+		t.Fatal("expected a valid MCP read")
+	}
+	if _, err := r.Dispatch(t.Context(), op); !errors.Is(err, session.ErrToolDenied) {
+		t.Fatal("local runner accepted MCP", err)
+	}
 }
 
 func TestNilRunnerCannotDispatch(t *testing.T) {

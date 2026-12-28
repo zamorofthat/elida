@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"elida/internal/mcpcatalog"
 )
 
 // AgentJobPrefix marks runner-owned IDs for removal from provider headers.
@@ -22,6 +24,7 @@ var (
 // AgentInitiator is supplied by the authenticated control plane only.
 type AgentInitiator struct {
 	Issuer, Subject, Runner, Client, Profile string
+	MCPCatalog                               mcpcatalog.Registration `json:"-"`
 }
 
 type AgentTicket struct {
@@ -133,6 +136,9 @@ func (r *AgentRuns) Start(op AgentInitiator, expiry time.Time) (AgentTicket, err
 	now := r.now()
 	if op.Subject == "" || op.Issuer == "" || op.Client == "" || op.Runner == "" || op.Profile == "" || !now.Before(expiry) {
 		return AgentTicket{}, errors.New("invalid agent initiator")
+	}
+	if op.MCPCatalog != (mcpcatalog.Registration{}) && (!r.ToolsEnabled() || op.Profile != "reader" || !op.MCPCatalog.Valid()) {
+		return AgentTicket{}, ErrToolDenied
 	}
 	pending := 0
 	for _, j := range r.jobs {
