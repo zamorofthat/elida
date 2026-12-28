@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -80,6 +81,7 @@ func TestMCPCatalogFixture(t *testing.T) {
 			defer cancel()
 			cmd := exec.CommandContext(ctx, exe, childArg)
 			cmd.Dir = t.TempDir()
+			// Skip the race detector’s one-second exit delay in each short-lived peer.
 			cmd.Env = []string{"ELIDA_MCP_CHILD=" + tc.mode, "GORACE=atexit_sleep_ms=0"}
 			cmd.ExtraFiles = []*os.File{entries}
 			cmd.Stdin = &input
@@ -94,8 +96,7 @@ func TestMCPCatalogFixture(t *testing.T) {
 			}
 			for i, expected := range want {
 				line, rest, found := bytes.Cut(output, []byte("\n"))
-				frame := jsontext.Value(line)
-				if !found || frame.Canonicalize() != nil || expected.Canonicalize() != nil || !bytes.Equal(frame, expected) {
+				if !found || !sameCatalogReply(line, expected) {
 					t.Fatalf("reply %d: got %s, want %s", i, line, expected)
 				}
 				output = rest
@@ -104,6 +105,28 @@ func TestMCPCatalogFixture(t *testing.T) {
 				t.Fatalf("unexpected extra output %q", output)
 			}
 		})
+	}
+}
+
+func sameCatalogReply(got, want []byte) bool {
+	var actual, expected any
+	return json.Unmarshal(got, &actual) == nil && json.Unmarshal(want, &expected) == nil && reflect.DeepEqual(actual, expected)
+}
+
+func TestCatalogReplyComparison(t *testing.T) {
+	want := []byte(`{"id":"read-1","result":{"status":"available","ok":true}}`)
+	if !sameCatalogReply([]byte(`{ "result":{"ok":true,"status":"available"}, "id":"read-1" }`), want) {
+		t.Fatal("equivalent reply rejected after reordering object members")
+	}
+	for _, bad := range []string{
+		`{"id":"read-1","result":{"status":"unavailable","ok":true}}`,
+		`{"id":"read-1","result":{"status":"available","ok":"true"}}`,
+		`{"id":"read-1","id":"read-1","result":{"status":"available","ok":true}}`,
+		`{"id":"read-1"`,
+	} {
+		if sameCatalogReply([]byte(bad), want) {
+			t.Errorf("accepted changed or invalid reply %s", bad)
+		}
 	}
 }
 
@@ -176,7 +199,6 @@ func serveCatalog(in io.Reader, out, entries io.Writer, drop bool) error {
 }
 
 func readCatalog(entries io.Writer, id jsontext.Value, result map[string]any) error {
-	// Report entry before constructing the result, even when the reply is lost.
 	if _, err := fmt.Fprintf(entries, "%s\n", id); err != nil {
 		return err
 	}
