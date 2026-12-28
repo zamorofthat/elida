@@ -20,6 +20,8 @@ import (
 
 type termsKey struct{}
 
+const sensitiveDestinationDenied = "sensitive_destination_denied"
+
 // A guard travels with the request, including retries. It cannot be
 // overwritten by a simultaneous turn or a change to the session pin.
 type termsGuard struct {
@@ -91,7 +93,7 @@ func termsError(w http.ResponseWriter, reason string) (int, int64) {
 		field = "stream"
 	case "session_unavailable", "ambiguous_identity", "unsupported_agreement":
 		field = "session"
-	case "backend_changed", "destination_not_approved", "sensitive_destination_denied":
+	case "backend_changed", "destination_not_approved", sensitiveDestinationDenied:
 		field = "backend"
 	case "invalid_offer":
 		field = "request"
@@ -265,7 +267,7 @@ func (g *termsGuard) destination(p *Proxy, s *session.Session, b *router.Backend
 			return "session_unavailable"
 		}
 		if exposed && !slices.Contains(g.dlp.BackendsAfterCatalogRead, b.Name) {
-			return "sensitive_destination_denied"
+			return sensitiveDestinationDenied
 		}
 	}
 	caps := p.config.Backends[b.Name]

@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -61,6 +62,45 @@ func proposeCatalogRead(t *testing.T, p *Proxy, path, body string) dlpRun {
 	}
 }
 
+const dlpPromptMarker = "synthetic-next-turn"
+
+func (run dlpRun) checkDestinationAudit(t *testing.T, p *Proxy, w *httptest.ResponseRecorder, denied bool) {
+	t.Helper()
+	id := session.NamedSessionID("alice", run.node.JobID+".reader", "")
+	events, err := run.store.GetSessionEvents(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reason = "sensitive_destination_denied"
+	denials := 0
+	for _, event := range events {
+		if strings.Contains(string(event.Data), dlpPromptMarker) {
+			t.Fatal("prompt in audit evidence")
+		}
+		if event.Type == "out_of_terms_call" {
+			denials++
+			var data session.LiveEvent
+			if json.Unmarshal(event.Data, &data) != nil || data.Finding != reason || data.Action != "deny" {
+				t.Fatalf("unexpected denial: %s", event.Data)
+			}
+		}
+	}
+	s, ok := p.manager.Get(id)
+	if !ok {
+		t.Fatal("missing reader session")
+	}
+	f := s.Snapshot().LastTermsFinding
+	if !denied {
+		if denials != 0 || f != nil {
+			t.Fatalf("unexpected denials=%d finding=%+v", denials, f)
+		}
+		return
+	}
+	if denials != 1 || f == nil || f.Reason != reason || f.Action != "deny" || !strings.Contains(w.Body.String(), reason) {
+		t.Fatalf("denials=%d finding=%+v response=%s", denials, f, w.Body.String())
+	}
+}
+
 func TestSessionDLPModelDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		name                      string
@@ -105,71 +145,60 @@ func TestSessionDLPModelDelivery(t *testing.T) {
 				s.SetPinnedBackend("fallback")
 			}
 			first.down.Store(tc.outage)
-			const marker = "synthetic-next-turn"
-			next := strings.Replace(body, `"content":"read"`, `"content":"`+marker+`"`, 1)
+			next := strings.Replace(body, `"content":"read"`, `"content":"`+dlpPromptMarker+`"`, 1)
 			w := run.next(next)
 			if a, b := len(first.seen())-2, len(second.seen()); a != tc.primary || b != tc.fallback || w.Code != tc.status {
 				t.Fatalf("after read: primary=%d fallback=%d status=%d body=%s", a, b, w.Code, w.Body.String())
 			}
 			if tc.status == http.StatusForbidden {
-				if !strings.Contains(w.Body.String(), "sensitive_destination_denied") {
-					t.Fatal(w.Body.String())
-				}
-				id := session.NamedSessionID("alice", run.node.JobID+".reader", "")
-				events, err := run.store.GetSessionEvents(id)
-				if err != nil {
-					t.Fatal(err)
-				}
-				found := false
-				for _, event := range events {
-					if strings.Contains(string(event.Data), marker) {
-						t.Fatal("prompt in audit evidence")
-					}
-					if event.Type == "out_of_terms_call" && strings.Contains(string(event.Data), "sensitive_destination_denied") {
-						found = true
-					}
-				}
-				if !found {
-					t.Fatal("missing destination denial")
-				}
+				run.checkDestinationAudit(t, p, w, true)
 			}
 		})
 	}
 }
 
 func TestSessionDLPReplicas(t *testing.T) {
-	for _, approved := range []string{"a", "b", "outside"} {
-		t.Run(approved, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, approved       string
+		cooling              []string
+		status, wantA, wantB int
+	}{
+		{"loaded-primary", "a", nil, 200, 1, 0},
+		{"approved-peer", "b", nil, 200, 0, 1},
+		{"neither-approved", "outside", nil, 403, 0, 0},
+		{"primary-cooling", "a", []string{"a"}, 403, 0, 0},
+		{"peer-cooling", "b", []string{"b"}, 403, 0, 0},
+		{"all-cooling", "a", []string{"a", "b"}, 503, 0, 0},
+		{"all-cooling-peer-approved", "b", []string{"a", "b"}, 503, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			first := newSwitchBackend(t, "application/json", catalogReply)
 			p, _, other := kvFixture(t, func(c *config.Config) {
 				a, b := c.Backends["a"], c.Backends["b"]
 				a.URL, b.APIKey = first.srv.URL, "other-key"
 				c.Backends["a"], c.Backends["b"] = a, b
 				c.Session.Agreement.FallbackModels = map[string]map[string]string{"alice": {"b": "x"}}
-				c.AgentControls.Runners = []config.AgentRunner{{Name: "local", Client: "alice", BackendsAfterCatalogRead: []string{approved}}}
+				c.AgentControls.Runners = []config.AgentRunner{{Name: "local", Client: "alice", BackendsAfterCatalogRead: []string{tc.approved}}}
 			})
 			defer p.StopKV()
 			const path = "/v1/chat/completions"
 			body := strings.Replace(catalogBody, "gemma", "x", 1)
 			run := proposeCatalogRead(t, p, path, body)
 			run.dispatch()
-			if approved == "a" {
+			if tc.approved == "a" && len(tc.cooling) == 0 {
 				// Ordinarily this load forces a spill to B. A must still be eligible.
 				p.kv.active["a"] = 3
 			}
-			w := run.next(body)
-			wantA, wantB, status := 2, 0, http.StatusOK
-			switch approved {
-			case "a":
-				wantA++
-			case "b":
-				wantB++
-			default:
-				status = http.StatusForbidden
+			for _, name := range tc.cooling {
+				p.kv.failed(name)
 			}
-			if a, b := len(first.seen()), len(other()); a != wantA || b != wantB || w.Code != status {
-				t.Fatalf("approved=%s, a=%d b=%d status=%d %s", approved, a, b, w.Code, w.Body.String())
+			before := len(first.seen())
+			next := strings.Replace(body, `"content":"read"`, `"content":"`+dlpPromptMarker+`"`, 1)
+			w := run.next(next)
+			if a, b := len(first.seen())-before, len(other()); a != tc.wantA || b != tc.wantB || w.Code != tc.status {
+				t.Errorf("after read: a=%d b=%d status=%d %s", a, b, w.Code, w.Body.String())
 			}
+			run.checkDestinationAudit(t, p, w, tc.status == http.StatusForbidden)
 		})
 	}
 }

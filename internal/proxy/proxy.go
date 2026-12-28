@@ -917,12 +917,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		lab.decided(&p.kv.lab, route, sess.ID)
 		if route != nil {
 			if route.backend == nil {
-				if guard != nil && guard.dlp != nil {
-					if reason := guard.destination(p, sess, backend, requestBody); reason != "" {
-						p.termsFinding(ctx, sess, reason, "deny")
-						termsError(w, reason)
-						return
-					}
+				if route.denial != "" {
+					p.termsFinding(ctx, sess, route.denial, "deny")
+					termsError(w, route.denial)
+					return
 				}
 				http.Error(w, "No eligible replica", http.StatusServiceUnavailable)
 				return

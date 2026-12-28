@@ -13,6 +13,20 @@ import (
 	"elida/internal/session"
 )
 
+func TestFallbackChecksEachDestinationOnce(t *testing.T) {
+	fc := NewFailoverController(FailoverConfig{FallbackOrder: []string{"restricted", "restricted"}})
+	fc.RegisterBackend("restricted", "", "openai", 1)
+	fc.RegisterBackend("private", "", "openai", 2)
+	calls := make(map[string]int)
+	b, err := fc.pickFallback(nil, func(candidate *Backend) bool {
+		calls[candidate.Name]++
+		return candidate.Name == "private"
+	})
+	if err != nil || b.Name != "private" || calls["restricted"] != 1 || calls["private"] != 1 {
+		t.Fatalf("fallback=%v err=%v checks=%v", b, err, calls)
+	}
+}
+
 // seenRequest records what a fake backend received.
 type seenRequest struct {
 	path   string
