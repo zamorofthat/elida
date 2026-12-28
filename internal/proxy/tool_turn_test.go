@@ -1,0 +1,83 @@
+package proxy
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"elida/internal/config"
+	"elida/internal/policy"
+	"elida/internal/session"
+)
+
+const catalogSchema = `{"type":"object","properties":{"id":{"type":"string","enum":["dependency-01"]}},"required":["id"],"additionalProperties":false}`
+const catalogBody = `{"model":"gemma","messages":[{"role":"user","content":"read"}],"tools":[{"type":"function","function":{"name":"catalog_read","parameters":` + catalogSchema + `}}]}`
+
+func startToolRun(t *testing.T, p *Proxy, path, body string) (*session.AgentRuns, session.NodeView, func(string, string) *http.Request) {
+	t.Helper()
+	p.config.Proxy.Auth = config.ProxyAuthConfig{Enabled: true, Keys: []config.ProxyAuthKey{{Name: "alice", Key: "alice-key"}}}
+	p.config.AgentControls.Mode = "enforce"
+	p.config.Session.Agreement.Mode = "enforce"
+	p.manager.EnableTermsObservation()
+	p.policy = policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce", RiskLadder: policy.RiskLadderConfig{Enabled: true}})
+	runs, err := p.manager.EnableAgentRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs.TrackPolicy(p.policy)
+	ticket, err := runs.Start(session.AgentInitiator{Issuer: "issuer", Subject: "op", Runner: "local", Client: "alice", Profile: "reader"}, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := ticket.JobID + ".reader"
+	request := func(payload, turn string) *http.Request {
+		req := httptest.NewRequest("POST", path, strings.NewReader(payload))
+		req.Header.Set("X-Session-ID", raw)
+		req.Header.Set("X-Elida-API-Key", "alice-key")
+		req.Header.Set("Content-Type", "application/json")
+		if turn != "" {
+			req.Header.Set("X-Elida-Agent-Turn", turn)
+		}
+		return req
+	}
+	if w := serve(p, request(body, "")); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	node, err := runs.RegisterNode(t.Context(), session.RunnerPrincipal{Runner: "local"}, session.RegisterRequest{JobID: ticket.JobID, Ticket: ticket.Ticket, SessionID: raw})
+	if err != nil || len(node.Permissions) != 1 {
+		t.Fatalf("enforced bootstrap: %v, %v", err, node)
+	}
+	return runs, node, request
+}
+
+func TestToolTurnBinding(t *testing.T) {
+	p, primary, _ := stickyPair(t)
+	_, _, request := startToolRun(t, p, "/v1/chat/completions", catalogBody)
+	for _, ref := range []string{"", "forged"} {
+		if w := serve(p, request(catalogBody, ref)); w.Code != 403 || len(primary.seen()) != 1 {
+			t.Fatalf("unbound request reached backend: %d", w.Code)
+		}
+	}
+	for _, path := range []string{"/v1/tool-turns", "/v1/tool-operations/authorize", "/v1/tool-operations/receipt", "/v1/tool-operations/id"} {
+		req := request(catalogBody, "")
+		req.URL.Path = path
+		if w := serve(p, req); w.Code != 404 {
+			t.Errorf("public route %s got %d", path, w.Code)
+		}
+	}
+}
+
+func TestToolTurnDebugPrivacy(t *testing.T) {
+	p, _, _ := stickyPair(t)
+	p.config.AgentControls.Mode = "enforce"
+	buf := captureLogs(t)
+	sid := "alice:ar_test.worker"
+	p.logResponse(sid, []byte("private-arguments"))
+	p.logStreamingResponse(sid, []string{"data: private-text"}, true)
+	p.logResponse("ordinary", []byte("ordinary-preview"))
+	if strings.Contains(buf.String(), "private-") || !strings.Contains(buf.String(), "ordinary-preview") {
+		t.Fatal("incorrect debug preview scope")
+	}
+}

@@ -1,4 +1,4 @@
-// Package runnerapi serves agent registration only on a private Unix socket.
+// Package runnerapi serves registration and opt-in tool decisions only on a private Unix socket.
 package runnerapi
 
 import (
@@ -101,6 +101,10 @@ func registration(w http.ResponseWriter, r *http.Request) (session.RegisterReque
 func handle(w http.ResponseWriter, r *http.Request, runs *session.AgentRuns, runner string) {
 	if r.URL.RawQuery != "" {
 		http.Error(w, "unexpected query", http.StatusBadRequest)
+		return
+	}
+	if runs.ToolsEnabled() && (r.URL.Path == "/v1/tool-turns" || strings.HasPrefix(r.URL.Path, "/v1/tool-operations/")) {
+		tools(w, r, runs, runner)
 		return
 	}
 	var root session.AgentRoot

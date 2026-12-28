@@ -355,13 +355,19 @@ func parseTTSRequest(provider string, body []byte) *TTSRequestInfo {
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// An existing deployment may use a reserved header for local identity.
 	// Strip that one only from outbound copies.
+	turnRefs := r.Header.Values(turnHeader)
 	for name := range r.Header {
 		if isAgentHeader(name) && !strings.EqualFold(name, p.config.Session.Header) {
 			delete(r.Header, name)
 		}
 	}
-	observeAgents := p.config.AgentControls.Mode == "observe"
-	if observeAgents && (r.URL.Path == "/v1/nodes" || strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/root")) {
+	enforceTools := p.config.AgentControls.Mode == "enforce"
+	agentControlsEnabled := p.config.AgentControls.Mode == "observe" || enforceTools
+	if agentControlsEnabled && (r.URL.Path == "/v1/tool-turns" || strings.HasPrefix(r.URL.Path, "/v1/tool-operations/")) {
+		http.NotFound(w, r)
+		return
+	}
+	if agentControlsEnabled && (r.URL.Path == "/v1/nodes" || strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/root")) {
 		http.NotFound(w, r)
 		return
 	}
@@ -386,6 +392,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Authenticated requests rejected before ClaimToolTurn (for example
+	// ambiguous headers) also revoke the proposal they interrupted.
+	var rejectTurn func()
+	if enforceTools && authClient != "" {
+		if raw := p.resolveSessionID(r, nil); strings.HasPrefix(raw, session.AgentJobPrefix) {
+			rejectTurn = p.manager.OnRejectedToolTurn(authClient, raw)
+			defer func() {
+				if rejectTurn != nil {
+					rejectTurn()
+				}
+			}()
+		}
+	}
 	governed := p.config.GovernsInference()
 	if governed && !p.governedEndpoint(w, r, authClient) {
 		return
@@ -429,7 +448,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r = r.WithContext(session.WithClientIdentity(r.Context(), "", r.Header.Get(p.config.Session.Header), false))
 		}
 		if p.reservedOutcomeID(r.Header.Get(p.config.Session.Header)) ||
-			(observeAgents && authClient == "" && agentSessionID(p.resolveSessionID(r, nil))) {
+			(agentControlsEnabled && authClient == "" && agentSessionID(p.resolveSessionID(r, nil))) {
 			http.Error(w, "Reserved session ID", http.StatusForbidden)
 			return
 		}
@@ -510,7 +529,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// field / configured path; backend-independent so failover doesn't split
 	// a conversation) -> per-(client,backend) IP-hash fallback.
 	sessionID := p.resolveSessionID(r, requestBody)
-	if authClient == "" && (p.reservedOutcomeID(sessionID) || observeAgents && agentSessionID(sessionID)) {
+	if authClient == "" && (p.reservedOutcomeID(sessionID) || agentControlsEnabled && agentSessionID(sessionID)) {
 		http.Error(w, "Named client required", http.StatusForbidden)
 		return
 	}
@@ -519,7 +538,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Session identity required", http.StatusForbidden)
 		return
 	}
-	agentChat := observeAgents && strings.HasPrefix(sessionID, session.AgentJobPrefix) &&
+	agentSession := agentControlsEnabled && strings.HasPrefix(sessionID, session.AgentJobPrefix)
+	agentChat := agentSession &&
 		r.Method == http.MethodPost && r.Header.Get("Upgrade") == "" &&
 		(r.URL.Path == "/v1/messages" && apiFormat(backend.Type) == formatAnthropic ||
 			r.URL.Path == "/v1/chat/completions" && apiFormat(backend.Type) == formatOpenAI) &&
@@ -572,6 +592,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// state, not this live struct; see Manager.Persist. TrackRequest also lets
 	// the manager write it periodically while the request runs.
 	defer p.manager.TrackRequest(sess)()
+	var turn *session.ToolTurn
+	var deliveredOffer session.Terms
+	var serving, callID string
+	if enforceTools && (agentSession || len(turnRefs) > 0) {
+		var ok bool
+		turn, ok = p.claimTurn(r, sess, turnRefs, originalBody, agentChat)
+		rejectTurn = nil
+		if !ok {
+			http.Error(w, "invalid tool turn", http.StatusForbidden)
+			return
+		}
+		if turn != nil {
+			defer func() { turn.Finish(deliveredOffer, serving, callID) }()
+		}
+	}
 
 	// A session that failed over stays on its fallback: its requests go
 	// straight there, not to the routed backend first. forwardBody is what
@@ -905,7 +940,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if agentChat {
 		ctx = context.WithValue(ctx, agentChatKey{}, agentChatOptions{
-			format: clientFormat, maxEventBytes: p.config.AgentControls.MaxEventBytes,
+			format: clientFormat, maxEventBytes: p.config.AgentControls.MaxEventBytes, toolTurn: turn != nil,
 		})
 	}
 	// Create the backend request with context
@@ -1003,6 +1038,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Evaluate policy rules
 	if p.policy != nil {
 		p.evaluatePolicy(sess, r.Method, r.URL.Path, requestBody, statusCode)
+	}
+	if turn != nil && guard != nil && guard.enforce && target.delivered && statusCode == 200 && r.Context().Err() == nil {
+		deliveredOffer, serving, callID = guard.offer, backend.Name, target.callID
 	}
 
 	// Track TTS requests
@@ -1197,7 +1235,7 @@ func (p *Proxy) stripProxyCredentials(h http.Header) {
 	}
 	// A runner session header contains the job reference. Keep it inside
 	// ELIDA, including on failover and WebSocket copies.
-	if p.config != nil && p.config.AgentControls.Mode == "observe" {
+	if p.config != nil && (p.config.AgentControls.Mode == "observe" || p.config.AgentControls.Mode == "enforce") {
 		for _, key := range []string{p.config.Session.Header, session.ClaudeCodeSessionHeader} {
 			for _, id := range h.Values(key) {
 				if agentSessionID(id) {
@@ -1293,6 +1331,7 @@ type agentChatKey struct{}
 
 // Each attempt applies the same limit to the provider and client streams.
 type agentChatOptions struct {
+	toolTurn      bool
 	format        string
 	maxEventBytes int
 }
@@ -1305,6 +1344,7 @@ type requestTarget struct {
 	route           *kvRoute
 	// A stream can be blocked or interrupted after a 200 has been sent.
 	delivered bool
+	callID    string
 }
 
 func (t *requestTarget) finishKV(status int) {
@@ -1412,7 +1452,9 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	// Observe the client protocol after translation, across every response
 	// path. A clean transport EOF alone cannot complete an SSE bootstrap.
 	if opts, ok := req.Context().Value(agentChatKey{}).(agentChatOptions); ok && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if finish := sess.BeginAgentChat(); finish != nil {
+		if opts.toolTurn && resp.StatusCode == 200 {
+			defer target.observeRead(resp, opts)()
+		} else if finish := sess.BeginAgentChat(); finish != nil {
 			translated, cross := resp.Body.(*translatedStream)
 			var events *translate.ChatStream
 			// A streaming request can also receive a single JSON reply.
@@ -2087,6 +2129,9 @@ func proxyToolCallsToPolicyToolCalls(toolCalls []ToolCallInfo) []policy.ToolCall
 }
 
 func (p *Proxy) logResponse(sessionID string, body []byte) {
+	if p.config != nil && p.config.AgentControls.Mode == "enforce" && agentSessionID(sessionID) {
+		return
+	}
 	// Truncate for logging if too large
 	logBody := string(body)
 	if len(logBody) > logTruncateLen {
@@ -2102,6 +2147,9 @@ func (p *Proxy) logResponse(sessionID string, body []byte) {
 
 // logStreamingResponse logs an aggregated streaming response
 func (p *Proxy) logStreamingResponse(sessionID string, chunks []string, isSSE bool) {
+	if p.config != nil && p.config.AgentControls.Mode == "enforce" && agentSessionID(sessionID) {
+		return
+	}
 	// For SSE, extract meaningful content; for NDJSON, use raw data
 	content := joinChunks(chunks)
 	if isSSE {

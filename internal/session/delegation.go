@@ -56,6 +56,7 @@ type agentNode struct {
 	closed                 bool
 	revision               uint64
 	done                   chan struct{}
+	turn                   *ToolTurn
 }
 
 func (n *agentNode) view(job string, root NodeID) NodeView {
@@ -147,7 +148,7 @@ func (r *AgentRuns) hasSpace(now time.Time) bool {
 		return true
 	}
 	r.slots = 0
-	for id, j := range r.jobs {
+	for _, j := range r.jobs {
 		if j.expired(now) {
 			r.expireLocked(j)
 			continue
@@ -159,7 +160,7 @@ func (r *AgentRuns) hasSpace(now time.Time) bool {
 		if count := r.refresh(j); count > 0 {
 			r.slots += count
 		} else {
-			delete(r.jobs, id)
+			r.forgetJob(j)
 		}
 	}
 	return r.slots < maxLiveNodes

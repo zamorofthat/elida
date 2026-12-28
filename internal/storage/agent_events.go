@@ -33,15 +33,15 @@ func (s *SQLiteStore) AppendAgentEvents(events []session.AgentEvent) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	stmt, err := tx.Prepare(`INSERT INTO agent_events
-		(job_id, sequence, node_id, root_id, parent_id, profile, kind, reason, revision, occurred_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		(job_id, sequence, node_id, root_id, parent_id, profile, kind, reason, revision, occurred_at, operation_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, ev := range events {
 		if _, err = stmt.Exec(ev.JobID, ev.Sequence, ev.NodeID, ev.RootID, ev.ParentID,
-			ev.Profile, ev.Kind, ev.Reason, ev.Revision, ev.At.UTC()); err != nil {
+			ev.Profile, ev.Kind, ev.Reason, ev.Revision, ev.At.UTC(), ev.OperationID); err != nil {
 			return err
 		}
 	}

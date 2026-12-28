@@ -87,6 +87,7 @@ type crossFormatKey struct{}
 // crossFormat travels with a translated request, on its context, so its
 // reply can be translated back the same way.
 type crossFormat struct {
+	nativeTool   *observedToolBody
 	nativeUsage  *TokenUsage
 	nativeStream *streamUsage
 	clientFormat string
@@ -254,6 +255,10 @@ func translateReply(resp *http.Response) (ok bool) {
 		header.Set("Retry-After", v)
 	}
 
+	if opts, okTurn := resp.Request.Context().Value(agentChatKey{}).(agentChatOptions); okTurn && opts.toolTurn {
+		cf.nativeTool = &observedToolBody{ReadCloser: resp.Body}
+		resp.Body = cf.nativeTool
+	}
 	isStream := resp.StatusCode < 400 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
 	if isStream && !cf.stream {
 		// A stream nobody asked for cannot be relayed as the one reply

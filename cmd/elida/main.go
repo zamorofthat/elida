@@ -1456,7 +1456,7 @@ func (a *app) initListeners() error {
 		slog.Info("TLS enabled for proxy server")
 	}
 
-	if a.cfg.AgentControls.Mode != "observe" {
+	if a.cfg.AgentControls.Mode != "observe" && a.cfg.AgentControls.Mode != "enforce" {
 		return nil
 	}
 	tokens, err := a.cfg.ResolveRunnerTokens()
@@ -1472,6 +1472,11 @@ func (a *app) initListeners() error {
 	}
 	if a.sqliteStore != nil {
 		a.agentRuns.SetEventSink(a.sqliteStore.AppendAgentEvents)
+	}
+	if a.cfg.AgentControls.Mode == "enforce" {
+		if err = a.agentRuns.EnableToolAuthorization(); err != nil {
+			return err
+		}
 	}
 	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, a.agentRuns, tokens)
 	return err

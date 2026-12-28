@@ -18,9 +18,17 @@ import (
 	"elida/internal/config"
 	"elida/internal/policy"
 	"elida/internal/session"
+	"elida/internal/toolauth"
+	"elida/internal/toolrunner"
 )
 
 func TestAgentRunEndToEnd(t *testing.T) {
+	for _, mode := range []string{"observe", "enforce"} {
+		t.Run(mode, func(t *testing.T) { agentRunEndToEnd(t, mode) })
+	}
+}
+
+func agentRunEndToEnd(t *testing.T, mode string) {
 	dir, dirErr := os.MkdirTemp("/tmp", "elida-test-")
 	if dirErr != nil {
 		t.Fatal(dirErr)
@@ -28,27 +36,30 @@ func TestAgentRunEndToEnd(t *testing.T) {
 	defer os.RemoveAll(dir)
 	t.Setenv("TEST_RUNNER", "runner-token")
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Elida-Agent-Parent") != "" || r.Header.Get("X-Elida-API-Key") != "" || r.Header.Get("X-Session-ID") != "" {
+		if r.Header.Get("X-Elida-Agent-Turn") != "" || r.Header.Get("X-Elida-Agent-Parent") != "" || r.Header.Get("X-Elida-API-Key") != "" || r.Header.Get("X-Session-ID") != "" {
 			t.Error("private header reached provider")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		_, _ = io.WriteString(w, `{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"verified_call","type":"function","function":{"name":"catalog_read","arguments":"{\"id\":\"dependency-01\"}"}}]},"finish_reason":"tool_calls"}]}`)
 	}))
 	defer provider.Close()
 	a := &app{cfg: config.DefaultConfig()}
 	a.cfg.Backend = provider.URL
 	a.cfg.Session.Agreement.Mode = "enforce"
 	a.cfg.Proxy.Auth = config.ProxyAuthConfig{Enabled: true, Keys: []config.ProxyAuthKey{{Name: "dev", Key: "proxy-key"}}}
-	a.cfg.AgentControls = config.AgentControlsConfig{Mode: "observe", Socket: filepath.Join(dir, "runner.sock"), Runners: []config.AgentRunner{
+	a.cfg.WebSocket.Enabled = false
+	a.cfg.Policy.Enabled = true
+	a.cfg.Storage.Enabled = true
+	a.cfg.Policy.Mode = "enforce"
+	a.cfg.AgentControls = config.AgentControlsConfig{Mode: mode, Socket: filepath.Join(dir, "runner.sock"), Runners: []config.AgentRunner{
 		{Name: "local", Client: "dev", TokenEnv: "TEST_RUNNER", Operators: []string{"alice"}, Profiles: []string{"supervisor"}},
 	}}
 	operator := enterpriseToken(t, a, "alice", "operator")
 	a.initSessionStore()
-	a.cfg.Storage.Enabled = true
 	a.cfg.Storage.Path = filepath.Join(dir, "runs.db")
 	a.initSQLiteStorage()
 	defer func() { _ = a.sqliteStore.Close() }()
-	a.policyEngine = policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce"})
+	a.policyEngine = policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce", RiskLadder: policy.RiskLadderConfig{Enabled: true}})
 	defer a.shutdownToolLane(t.Context())
 	a.initProxy()
 	a.cfg.TLS = config.TLSConfig{Enabled: true, CertFile: filepath.Join(dir, "missing.pem"), KeyFile: filepath.Join(dir, "missing.key")}
@@ -172,6 +183,46 @@ func TestAgentRunEndToEnd(t *testing.T) {
 		t.Fatal("unexpected permissions")
 	}
 
+	wantEvents := "registered,closed"
+	if mode == "enforce" {
+		const path = "/v1/chat/completions"
+		payload := `{"model":"small","messages":[{"role":"user","content":"read"}],"tools":[` + read + `]}`
+		reads := 0
+		runner := toolrunner.New(a.cfg.AgentControls.Socket, "runner-token", grant.JobID, second.NodeID, func(_ context.Context, item string) error {
+			if item != "dependency-01" {
+				t.Fatal("unexpected item")
+			}
+			reads++
+			return nil
+		})
+		for i := range 3 {
+			turn, reserveErr := runner.Reserve(t.Context(), path, []byte(payload))
+			if reserveErr != nil {
+				t.Fatal("reserve", reserveErr)
+			}
+			req := httptest.NewRequest("POST", path, strings.NewReader(payload))
+			req.Header.Set("X-Session-ID", childID)
+			req.Header.Set("X-Elida-API-Key", "proxy-key")
+			req.Header.Set("X-Elida-Agent-Turn", turn.TurnID)
+			rec := httptest.NewRecorder()
+			a.proxyHandler.ServeHTTP(rec, req)
+			if rec.Code != 200 {
+				t.Fatal("governed chat", rec.Code)
+			}
+			if i == 2 {
+				sid := session.NamedSessionID("dev", childID, "")
+				a.policyEngine.AddExternalRiskPoints(sid, 100, "late finding")
+				if !a.policyEngine.ShouldBlockByRisk(sid) {
+					t.Fatal("expected a live block")
+				}
+			}
+			_, dispatchErr := runner.Dispatch(t.Context(), toolauth.NewRead(grant.JobID, second.NodeID, turn.TurnID, "verified_call"))
+			if (dispatchErr == nil) != (i < 2) || reads != min(i+1, 2) {
+				t.Fatalf("turn %d got %d reads, err %v", i, reads, dispatchErr)
+			}
+		}
+		wantEvents = "registered," + strings.Repeat("read_intent,read_authorized,read_succeeded,", 2) + "read_intent,read_denied,closed"
+	}
 	// An audit interval invalidates existing bindings even with no intervening chats.
 	a.policyEngine.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})
 	register("runner-token", childBody, 201)
@@ -181,8 +232,8 @@ func TestAgentRunEndToEnd(t *testing.T) {
 	var kinds string
 	if err := a.sqliteStore.DB().QueryRow(`SELECT group_concat(kind, ',' ORDER BY sequence)
 		FROM agent_events WHERE job_id=? AND root_id=? AND node_id=? AND parent_id=?`,
-		grant.JobID, root, child, root).Scan(&kinds); err != nil || kinds != "registered,closed" {
-		t.Fatal("expected one child registration and one revocation in history", err)
+		grant.JobID, root, child, root).Scan(&kinds); err != nil || kinds != wantEvents {
+		t.Errorf("events %s, want %s, error %v", kinds, wantEvents, err)
 	}
 	var reason string
 	if err := a.sqliteStore.DB().QueryRow(`SELECT reason FROM agent_events

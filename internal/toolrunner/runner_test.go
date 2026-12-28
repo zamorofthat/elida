@@ -1,0 +1,118 @@
+package toolrunner
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json/v2"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"elida/internal/session"
+	"elida/internal/toolauth"
+)
+
+func TestRunnerEnforcesDecision(t *testing.T) {
+	for _, mode := range []string{"allow", "future", "forbidden", "redirect", "malformed", "stale", "wrong-id", "wrong-node", "wrong-binding", "duplicate", "wrong-status", "unavailable", "unknown-field", "denied"} {
+		t.Run(mode, func(t *testing.T) {
+			var invoked, receipts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/tool-operations/receipt" {
+					receipts.Add(1)
+					w.WriteHeader(204)
+					return
+				}
+				var req toolauth.Request
+				if err := json.UnmarshalRead(r.Body, &req); err != nil {
+					t.Error(err)
+					return
+				}
+				d := toolauth.Decision{Decision: "allow", NodeID: req.Operation.NodeID, OperationID: req.Operation.OperationID, Binding: req.Binding(), ExpiresAt: time.Now().UTC().Add(time.Second)}
+				switch mode {
+				case "forbidden":
+					w.WriteHeader(403)
+				case "wrong-status":
+					w.WriteHeader(201)
+				case "redirect":
+					http.Redirect(w, r, "/redirect", http.StatusTemporaryRedirect)
+					return
+				case "malformed":
+					_, _ = w.Write([]byte(`{"decision":"allow"}`))
+					return
+				case "denied":
+					d.Decision = "deny"
+				case "future":
+					d.ExpiresAt = time.Now().UTC().Add(time.Hour)
+				case "stale":
+					d.ExpiresAt = time.Now().Add(-time.Second)
+				case "wrong-id":
+					d.OperationID += "x"
+				case "wrong-node":
+					d.NodeID += "x"
+				case "wrong-binding":
+					d.Binding += "x"
+				case "duplicate", "unknown-field":
+					b, _ := json.Marshal(d)
+					prefix := `{"decision":"allow",`
+					if mode == "unknown-field" {
+						prefix = `{"approved":true,`
+					}
+					_, _ = w.Write(append([]byte(prefix), b[1:]...))
+					return
+				}
+				_ = json.MarshalWrite(w, d)
+			}))
+			defer srv.Close()
+			job := "ar_" + rand.Text()
+			node := session.NodeID(rand.Text())
+			runner := New("unused", "secret", job, node, func(context.Context, string) error { invoked.Add(1); return nil })
+			runner.client.Transport = srv.Client().Transport
+			runner.base = srv.URL
+			if mode == "unavailable" {
+				srv.Close()
+			}
+			op := toolauth.NewRead(job, node, rand.Text(), "call")
+			_, err := runner.Dispatch(t.Context(), op)
+			if mode == "allow" {
+				if err != nil || invoked.Load() != 1 || receipts.Load() != 1 {
+					t.Fatal("allowed dispatch", err)
+				}
+			} else if err == nil || invoked.Load() != 0 || receipts.Load() != 0 {
+				t.Fatal("unsafe dispatch")
+			}
+		})
+	}
+}
+
+func TestWorkerCannotSelectAuthority(t *testing.T) {
+	job := "ar_" + rand.Text()
+	node := session.NodeID(rand.Text())
+	r := New("unused", "secret", job, node, func(context.Context, string) error { t.Fatal("worker dispatched"); return nil })
+	r.client.Transport = unexpectedRequest{t}
+	other := toolauth.NewRead("ar_"+rand.Text(), node, rand.Text(), "other")
+	if err := r.Record(t.Context(), toolauth.Receipt{OperationID: other.OperationID, Outcome: "failed"}); err == nil {
+		t.Fatal("reported for wrong job")
+	}
+	for _, edit := range []func(*toolauth.Operation){
+		func(op *toolauth.Operation) { op.NodeID = "parent" },
+		func(op *toolauth.Operation) { op.JobID = "other" },
+		func(op *toolauth.Operation) { op.Target = "prod" },
+		func(op *toolauth.Operation) { op.Tool = "shell" },
+		func(op *toolauth.Operation) { op.Arguments.ID = "other" },
+	} {
+		op := toolauth.NewRead(job, node, rand.Text(), "call")
+		edit(&op)
+		if _, err := r.Dispatch(t.Context(), op); err == nil {
+			t.Fatal("worker chose authority")
+		}
+	}
+}
+
+type unexpectedRequest struct{ t *testing.T }
+
+func (u unexpectedRequest) RoundTrip(*http.Request) (*http.Response, error) {
+	u.t.Fatal("unexpected network request")
+	return nil, nil
+}

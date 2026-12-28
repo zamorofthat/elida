@@ -2983,6 +2983,10 @@ func (e *Engine) ShouldThrottle(sessionID string) (bool, int) {
 func (e *Engine) ShouldBlockByRisk(sessionID string) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	return e.blockedByRiskLocked(sessionID)
+}
+
+func (e *Engine) blockedByRiskLocked(sessionID string) bool {
 
 	if flagged, exists := e.flaggedSessions[sessionID]; exists {
 		return flagged.CurrentAction == string(ActionBlock) || flagged.CurrentAction == string(ActionTerminate)

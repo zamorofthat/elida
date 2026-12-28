@@ -656,6 +656,9 @@ func (s *SQLiteStore) migrate() error {
 		return err
 	}
 
+	if _, err = s.db.Exec("ALTER TABLE agent_events ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''"); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		return fmt.Errorf("adding tool operation identity: %w", err)
+	}
 	// Instruction file integrity table
 	instructionSchema := `
 	CREATE TABLE IF NOT EXISTS instruction_files (

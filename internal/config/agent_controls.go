@@ -44,8 +44,12 @@ func (c *Config) validateAgentControls(tokens map[string]string) error {
 	case "", "off":
 		return nil
 	case "observe":
+	case "enforce":
+		if !c.Policy.Enabled || c.Policy.Mode == "audit" || c.Session.Agreement.EffectiveMode() != "enforce" || !c.Storage.Enabled || c.WebSocket.Enabled || strings.EqualFold(c.Session.Header, "X-Elida-Agent-Turn") {
+			return errors.New("tool authorization requires enforced policy and session agreements, history, a distinct session header and WebSocket disabled")
+		}
 	default:
-		return errors.New("agent_controls.mode must be off or observe")
+		return errors.New("agent_controls.mode must be off, observe or enforce")
 	}
 	auth := c.Proxy.Auth
 	oidc := c.Control.Auth.OIDC
