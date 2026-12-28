@@ -156,7 +156,8 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 			}
 		}
 		// A replica is still a distinct destination under an enforced agreement.
-		if guard != nil && guard.enforce && b != base && guard.destination(p, s, b, body) != "" {
+		// A read grant can also disqualify the original, still-warm backend.
+		if guard != nil && guard.enforce && (b != base || guard.dlp != nil) && guard.destination(p, s, b, body) != "" {
 			continue
 		}
 		options = append(options, b)

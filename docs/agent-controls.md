@@ -163,6 +163,24 @@ Use a separate endpoint and credential from inference policy. Local denial takes
 
 Return HTTP 200 with a versioned result such as `{"result":{"decision":"require_approval","revision":"rules-7"}}`. Valid decisions are `allow`, `deny` and `require_approval`. Use a revision of 1–128 ASCII letters, digits or `._:/-` and change it when rules change. ELIDA rejects booleans, ambiguous or malformed responses, redirects, timeouts and responses over 16 KiB. The endpoint receives no operator subject, session ID, prompt, arguments or review handle. Inference policy continues to use its existing contract.
 
+## Restrict model destinations after a catalog read
+
+**Experimental and opt-in.** Use a dedicated named client with the enforced local read pilot above. Add this field to its existing `agent_controls.runners[]` entry. Each value must name a distinct model backend in `backends`.
+
+```yaml
+backends_after_catalog_read: [private, private-backup]
+```
+
+Before the read, the job can use any model destination its existing policy allows. Once ELIDA records the authorization and commits the grant, the supervisor and all workers in that job can send model requests only to the listed backends. This includes later children and the next request while the read receipt is still pending. A proposal, pending review or refused grant leaves the job unchanged. Once granted, even a failed receipt cannot rule out exposure. A separate job starts with its own state.
+
+Enrollment reserves this client for explicit, live job sessions on `POST /v1/chat/completions` and `POST /v1/messages`. Use another client for probes and model listings. Keep worker credentials, job choice, session IDs and communication between jobs under runner control. Omitting the field preserves existing behavior. An empty list, a null value or an unknown backend fails startup.
+
+ELIDA checks the actual destination at admission, including pins, cache replicas and retries across formats. Existing agreement and policy rules still apply. A human approval cannot expand the list. A forbidden destination produces an `out_of_terms_call` finding with reason `sensitive_destination_denied`. A forbidden pin can fall back to the original eligible route. If a destination denial prevents delivery, the request returns HTTP 403. Check the session's `last_terms_finding` and the session event history. The new marker stores one boolean per live job and adds no catalog data to the finding.
+
+This boundary covers model requests through one ELIDA process. It cannot recall an admitted request, inspect a backend's own routing, or prevent a worker from using a separate network path. Trust each approved backend's entire route and protect any local tokenizer, logs and captures separately. Job state lives in memory. After restart, establish new jobs and discard old worker state. To roll back, suspend the runner, reconcile outstanding reads, retire affected jobs, remove the setting and restart.
+
+Run `go test -race -run '^TestSessionDLP' ./internal/config ./internal/session ./internal/proxy` on Linux or macOS with the local test catalog.
+
 ## Qualify an isolated pilot
 
 Keep `agent_controls.mode` off on existing installations until you choose to enroll a runner. Ordinary HTTP clients keep their configured inference and tool policies. The pilot's one-call limit applies only to runner dispatch. Clients outside the pilot can continue sending multiple tool calls and returning tool results. Reserve the `ar_` session prefix and `X-Elida-Agent-Turn` header for the runner. Enabling enforcement changes instance-wide requirements, including disabling WebSocket. Use a separate instance if those settings would disrupt other clients.

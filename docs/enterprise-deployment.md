@@ -654,8 +654,12 @@ docker compose up -d --no-deps --build elida
 ### Experimental
 
 - [OIDC and control API roles, approvals, customer-hosted fleet management and external policy](enterprise-controls.md)
+- [Agent lineage, tool authorization and session-aware data loss prevention](agent-controls.md#restrict-model-destinations-after-a-catalog-read) for enrolled local runners. The first protected operation is `catalog.read`.
 
 ### Planned
+- Extend data loss prevention to additional trusted read sources and managed outbound tool arguments. Check denied and permitted deliveries at the destination.
+- Integrate with endpoint management and network controls to prevent direct provider access outside the gateway. Verify approved routes, blocked bypass attempts and emergency access independently.
+- Verify MCP publisher, artifact, version and permissions before launch. Revoke affected grants when a registration changes.
 - 🔜 Webhook notifications for policy violations
 - 🔜 Config hot-reload without restart
 - 🔜 Per-team policy scoping via routing rules

@@ -27,6 +27,10 @@ func startToolRun(t *testing.T, p *Proxy, path, body string) (*session.AgentRuns
 		t.Fatal(err)
 	}
 	runs.TrackPolicy(p.policy)
+	runs.SetEventSink(func([]session.AgentEvent) error { return nil })
+	if err = runs.EnableToolAuthorization(5 * time.Minute); err != nil {
+		t.Fatal(err)
+	}
 	ticket, err := runs.Start(session.AgentInitiator{Issuer: "issuer", Subject: "op", Runner: "local", Client: "alice", Profile: "reader"}, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)

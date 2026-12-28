@@ -219,7 +219,41 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 		return time.Time{}, ErrToolUnavailable
 	}
 	op.state = "authorized"
+	// The runner can read as soon as it receives this grant. A missing or
+	// failed receipt cannot prove that no worker saw the resource.
+	if op.tool == "catalog.read" {
+		j.catalogReadAuthorized = true
+	}
 	return deadline, nil
+}
+
+// CatalogExposure returns the job-wide read marker and whether this live
+// session belongs to the enrolled runner. Recheck on every outbound attempt,
+// including a worker's first request before it can register a node.
+func (m *Manager) CatalogExposure(s *Session, client, runner string) (exposed, valid bool) {
+	r := m.agentRuns
+	if !r.ToolsEnabled() || s == nil {
+		return false, false
+	}
+	raw, ok := strings.CutPrefix(s.ID, client+":")
+	if !ok {
+		return false, false
+	}
+	id, _, _ := strings.Cut(raw, ".")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	j := r.jobs[id]
+	if j == nil || j.closed || j.initiator.Runner != runner || j.initiator.Client != client || j.expired(r.now()) {
+		return false, false
+	}
+	r.store.mu.RLock()
+	defer r.store.mu.RUnlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if r.store.sessions[s.ID] != s || !matchesWorker(s, client) {
+		return false, false
+	}
+	return j.catalogReadAuthorized, true
 }
 
 func (r *AgentRuns) toolOperation(p RunnerPrincipal, id string) (*agentJob, *toolOperation) {
