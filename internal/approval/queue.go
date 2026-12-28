@@ -62,6 +62,7 @@ type Request struct {
 type Record struct {
 	Request
 	ID          string      `json:"id"`
+	AuditID     string      `json:"audit_id,omitempty"`
 	Method      string      `json:"method"`
 	Path        string      `json:"path"`
 	BodySHA256  string      `json:"body_sha256"`
@@ -154,12 +155,15 @@ func (q *Queue) ReviewAs(id, issuer, reviewer string, approve bool) bool {
 	}
 	q.entries[id] = item
 	q.mu.Unlock()
-	correlation := slog.String("approval_id", item.ID)
+	log := slog.Default()
+	approvalID := item.ID
 	if item.Action == ToolAction {
-		// The operation links to the receipt. Its retry handle stays private.
-		correlation = slog.String("operation_id", item.OperationID)
+		// The tool ID authorizes retries. Only its independent audit reference
+		// and the operation shared with the receipt may enter the log.
+		approvalID = item.AuditID
+		log = log.With("operation_id", item.OperationID)
 	}
-	slog.Info("human approval reviewed", correlation, "reviewer", reviewer, "decision", item.State, "action", item.Action)
+	log.Info("human approval reviewed", "approval_id", approvalID, "reviewer", reviewer, "decision", item.State, "action", item.Action)
 	return true
 }
 
@@ -239,6 +243,9 @@ func (q *Queue) open(item Record, until time.Time) (Record, error) {
 		return Record{}, errors.New("review expired")
 	}
 	item.ID = rand.Text()
+	if item.Action == ToolAction {
+		item.AuditID = "audit_" + rand.Text()
+	}
 	item.State = "pending"
 	q.entries[item.ID] = item
 	return item, nil

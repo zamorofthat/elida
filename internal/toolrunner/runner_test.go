@@ -152,6 +152,14 @@ func (u unexpectedRequest) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, nil
 }
 
+func TestNilRunnerCannotDispatch(t *testing.T) {
+	var r *Runner
+	op := toolauth.NewRead("ar_"+rand.Text(), session.NodeID(rand.Text()), rand.Text(), "call")
+	if _, err := r.Dispatch(t.Context(), op); !errors.Is(err, session.ErrToolDenied) {
+		t.Fatal("missing runner must fail closed", err)
+	}
+}
+
 func TestIncompleteReviewCannotDispatch(t *testing.T) {
 	job, node := "ar_"+rand.Text(), session.NodeID(rand.Text())
 	r := New("unused", "secret", job, node, func(context.Context, string) error { t.Fatal("unapproved read"); return nil })
@@ -184,16 +192,22 @@ func TestToolReviewPrivateRetry(t *testing.T) {
 			t.Error("unexpected payload")
 			return
 		}
-		if calls.Add(1) == 1 {
+		switch calls.Add(1) {
+		case 1:
 			if r.Header.Get(approval.Header) != "" {
 				t.Error("unexpected approval")
 			}
 			w.WriteHeader(403)
 			_ = json.MarshalWrite(w, map[string]string{"error": "approval_required", "approval_id": id})
 			return
-		}
-		if r.Header.Get(approval.Header) != id || req.Operation.Target != "catalog" {
-			t.Error("unbound retry")
+		case 2:
+			if r.Header.Get(approval.Header) != id || req.Operation.Target != "catalog" {
+				t.Error("unbound retry")
+			}
+		default:
+			if r.Header.Get(approval.Header) != "" {
+				t.Error("review credential leaked to another operation")
+			}
 		}
 		_ = json.MarshalWrite(w, toolauth.Decision{Decision: "allow", OperationID: req.Operation.OperationID, NodeID: node, Binding: req.Binding(), ExpiresAt: time.Now().Add(time.Second)})
 	}))
@@ -213,5 +227,9 @@ func TestToolReviewPrivateRetry(t *testing.T) {
 	op.Target = "other"
 	if _, err = pending.Retry(t.Context()); err != nil || reads.Load() != 1 {
 		t.Fatal("retry", err)
+	}
+	next := toolauth.NewRead(job, node, rand.Text(), "next")
+	if _, err = r.Dispatch(t.Context(), next); err != nil || calls.Load() != 3 || reads.Load() != 2 {
+		t.Fatal("fresh dispatch after retry", err)
 	}
 }
