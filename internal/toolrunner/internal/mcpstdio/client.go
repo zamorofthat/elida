@@ -39,6 +39,8 @@ func (c *Client) Binding() mcpcatalog.Binding {
 	return c.binding
 }
 
+func (c *Client) Done() <-chan struct{} { return c.done }
+
 func (c *Client) Close() {
 	c.stop()
 	<-c.done
