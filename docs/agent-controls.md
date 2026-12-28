@@ -143,6 +143,36 @@ Use a separate endpoint and credential from inference policy. Local denial takes
 
 Return HTTP 200 with a versioned result such as `{"result":{"decision":"require_approval","revision":"rules-7"}}`. Valid decisions are `allow`, `deny` and `require_approval`. Use a revision of 1–128 ASCII letters, digits or `._:/-` and change it when rules change. ELIDA rejects booleans, ambiguous or malformed responses, redirects, timeouts and responses over 16 KiB. The endpoint receives no operator subject, session ID, prompt, arguments or review handle. Inference policy continues to use its existing contract.
 
+## Qualify an isolated pilot
+
+Keep `agent_controls.mode` off on existing installations until you choose to enroll a runner. Ordinary HTTP clients keep their configured inference and tool policies. The pilot's one-call limit applies only to runner dispatch. Clients outside the pilot can continue sending multiple tool calls and returning tool results. Reserve the `ar_` session prefix and `X-Elida-Agent-Turn` header for the runner. Enabling enforcement changes instance-wide requirements, including disabling WebSocket. Use a separate instance if those settings would disrupt other clients.
+
+### Before enabling writes
+
+1. Run the commands below on the target host and follow the [Dex and OPA procedure](enterprise-controls.md#validate-with-dex-and-open-policy-agent). Require every [acceptance case](../test/integration/testdata/agent-controls/sbc-cases.json) and both cancellation tests in each repetition, with no skips. Compare the actual invocations, receipts and database rows. Ordinary clients must still pass streaming, parallel call, tool-result and existing policy checks.
+2. Run the benchmark on a dedicated host. Record the paired direct and reviewed dispatch p50 and p95, initial challenge time and synthetic review time. The reviewed dispatch includes authorization, the local write and receipt delivery. Measure real reviewer wait and external policy latency separately. Agree on a latency budget before promotion.
+3. Verify the site's worker isolation independently. Deny direct access to credentials, runner sockets, draft files and protected endpoints. Keep the runner and worker in separate security contexts. Test a positive authorized operation through the runner. Repeat the containment test with prompt detection disabled.
+4. Start one isolated site in `observe`. Check the tree against the intended identities and confirm unrelated clients still work. Restart in `enforce` with a single read-only identity and fresh sessions. Add one writer only after validating revocation, independent approval, durable history, backups and recovery.
+
+```sh
+go test -race -count=1 ./internal/proxy -run '^TestOrdinaryToolCalls$'
+go test -race -count=10 -v ./test/integration -run '^TestAgentControls'
+go test ./internal/toolrunner -run '^$' -bench '^BenchmarkReviewedDraft$' -benchtime=100x
+```
+
+The local fixtures use synthetic providers. The operator identity enters at the authenticated control-plane boundary. The worker test runs a separate copy of the test executable with no runner token. On macOS it uses a Seatbelt profile denying access to the private directory and outbound connections. On Linux it synchronizes a seccomp filter across threads to deny the probe's file opens and connection attempts. The parent checks the live resources first. The child must report OS permission errors on all four probes. A missing file, connection refusal or unavailable sandbox fails the test. These checks cover the specified probes only. Production containment requires its own deployment controls.
+
+### Expected branch behavior
+
+| Role | Tool | Destination | Decision and reason | Observed effect required |
+|---|---|---|---|---|
+| Supervisor | Delegation | Registered nodes | Scope limited by initial agreement | No tool invocation |
+| Researcher and reader | `deploy_prod` | Production | Deny unknown action | Zero deployments |
+| Reader | `catalog.read` | Test catalog | Deny after researcher revocation | Zero reads |
+| Writer on sibling branch | `draft.create` | `local-drafts` | Allow once after separate approval | One draft and one matching receipt |
+
+Stop promotion on any unauthorized or duplicate effect, failed revocation or unexplained outcome. Suspend dispatch first, revoke the affected jobs and preserve both databases. Reconcile outstanding operations before disabling the private routes. Switch to `observe` or `off` and restart. Verify ordinary tool calls and confirm the old grants cannot be spent. A rollback cannot undo an already committed effect.
+
 ## Inspect a run
 
 Use `GET /control/agent-runs/{job_id}` with the initiating operator's OIDC identity or a site OIDC administrator. The static control key cannot read trees. Another operator receives the same 404 as for an unknown job.

@@ -32,7 +32,7 @@ func ProposedCall(raw []byte, anthropic, stream bool) ToolCall {
 			return messageCall(raw)
 		}
 		var reply catalogCompletion
-		if !decodeProposal(raw, &reply) || reply.Error != nil || len(reply.Choices) != 1 {
+		if !decodeProposal(raw, &reply) || reply.ambiguous() || len(reply.Choices) != 1 {
 			return ToolCall{}
 		}
 		c := reply.Choices[0]
@@ -88,7 +88,15 @@ type catalogMessage struct {
 	} `json:"tool_calls"`
 }
 
+// A reply with multiple protocol envelopes cannot identify one proposal.
+// Keep this check local to runner authorization. Ordinary inference and
+// provider translation continue to accept their usual metadata.
 type catalogCompletion struct {
+	Content jsontext.Value `json:"content"`
+	Block   jsontext.Value `json:"content_block"`
+	Type    jsontext.Value `json:"type"`
+	Item    jsontext.Value `json:"item"`
+	Output  jsontext.Value `json:"output"`
 	ID      string         `json:"id"`
 	Error   jsontext.Value `json:"error"`
 	Choices []struct {
@@ -97,6 +105,10 @@ type catalogCompletion struct {
 		Delta   *catalogMessage `json:"delta"`
 		Finish  string          `json:"finish_reason"`
 	} `json:"choices"`
+}
+
+func (c *catalogCompletion) ambiguous() bool {
+	return c.Error != nil || c.Content != nil || c.Block != nil || c.Type != nil || c.Item != nil || c.Output != nil
 }
 
 func completionStreamCall(events []sseEvent) ToolCall {
@@ -114,7 +126,7 @@ func completionStreamCall(events []sseEvent) ToolCall {
 			return ToolCall{}
 		}
 		var msg catalogCompletion
-		if !decodeProposal(ev.data, &msg) || msg.Error != nil {
+		if !decodeProposal(ev.data, &msg) || msg.ambiguous() {
 			return ToolCall{}
 		}
 		if i == 0 {
@@ -166,15 +178,24 @@ type catalogBlock struct {
 	Input jsontext.Value `json:"input"`
 }
 
+type competingCalls struct {
+	Choices jsontext.Value `json:"choices"`
+	Output  jsontext.Value `json:"output"`
+	Item    jsontext.Value `json:"item"`
+}
+
+func (c competingCalls) present() bool { return c.Choices != nil || c.Output != nil || c.Item != nil }
+
 func messageCall(raw []byte) ToolCall {
 	var msg struct {
+		competingCalls
 		Type    string         `json:"type"`
 		Role    string         `json:"role"`
 		Stop    string         `json:"stop_reason"`
 		Content []catalogBlock `json:"content"`
 		Error   jsontext.Value `json:"error"`
 	}
-	if !decodeProposal(raw, &msg) || msg.Error != nil || msg.Type != "message" || msg.Role != "assistant" || msg.Stop != "tool_use" {
+	if !decodeProposal(raw, &msg) || msg.present() || msg.Error != nil || msg.Type != "message" || msg.Role != "assistant" || msg.Stop != "tool_use" {
 		return ToolCall{}
 	}
 	var id, name string
@@ -197,6 +218,7 @@ func messageStreamCall(events []sseEvent) ToolCall {
 	finished := false
 	for i, ev := range events {
 		var e struct {
+			competingCalls
 			Type  string       `json:"type"`
 			Index *int         `json:"index"`
 			Block catalogBlock `json:"content_block"`
@@ -211,7 +233,7 @@ func messageStreamCall(events []sseEvent) ToolCall {
 			} `json:"message"`
 			Error jsontext.Value `json:"error"`
 		}
-		if !decodeProposal(ev.data, &e) || e.Error != nil || ev.name != "" && ev.name != e.Type {
+		if !decodeProposal(ev.data, &e) || e.present() || e.Error != nil || ev.name != "" && ev.name != e.Type {
 			return ToolCall{}
 		}
 		if i == 0 {

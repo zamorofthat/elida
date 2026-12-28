@@ -46,7 +46,7 @@ type draftFixture struct {
 	writer   *Runner
 }
 
-func newDraftFixture(t *testing.T) *draftFixture {
+func newDraftFixture(t testing.TB) *draftFixture {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "draft-")
 	if err != nil {
@@ -87,7 +87,7 @@ func draftTerms() session.Terms {
 	return session.Terms{Model: "test", Tools: map[string]string{"draft_create": fmt.Sprintf("%x", sha256.Sum256([]byte(draftSchema)))}}
 }
 
-func (f *draftFixture) start(t *testing.T, client string) {
+func (f *draftFixture) start(t testing.TB, client string) {
 	t.Helper()
 	var err error
 	f.audit, err = storage.NewSQLiteStore(filepath.Join(f.dir, "history.db"))
@@ -121,7 +121,7 @@ func (f *draftFixture) start(t *testing.T, client string) {
 		f.writer = NewWriter(socket, draftToken, f.job, f.node, f.db)
 	}
 }
-func (f *draftFixture) stop(t *testing.T) {
+func (f *draftFixture) stop(t testing.TB) {
 	t.Helper()
 	if err := f.server.Shutdown(context.Background()); err != nil {
 		t.Fatal(err)
@@ -133,7 +133,7 @@ func (f *draftFixture) stop(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-func (f *draftFixture) propose(t *testing.T) toolauth.Operation {
+func (f *draftFixture) propose(t testing.TB) toolauth.Operation {
 	t.Helper()
 	raw := []byte("private-marker")
 	const path = "/v1/messages"

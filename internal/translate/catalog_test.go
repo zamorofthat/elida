@@ -20,6 +20,8 @@ func TestCatalogCall(t *testing.T) {
 	}
 	for _, bad := range []string{
 		strings.Replace(stream, `"input":{}`, `"input":{},"Input":{"other":true}`, 1),
+		strings.Replace(stream, `"type":"message_start"`, `"type":"message_start","Choices":[{}]`, 1),
+		strings.Replace(stream, `"type":"message_start"`, `"type":"message_start","output":[{}]`, 1),
 		strings.TrimSpace(stream), strings.Replace(stream, `"index":0`, `"index":1`, 1),
 		strings.Replace(stream, "dependency-01", "dependency-02", 1),
 		strings.Replace(stream, `"input":{}`, `"input":{"extra":1}`, 1),
@@ -60,9 +62,31 @@ func TestCatalogCallAmbiguousCompletion(t *testing.T) {
 			strings.Replace(raw, `"arguments":`, `"\u0041rguments":"{}","arguments":`, 1),
 			strings.Replace(raw, `"tool_calls":[`, `"FUNCTION_CALL":{},"tool_calls":[`, 1),
 			strings.Replace(raw, `"choices":[`, `"Choices":[],"choices":[`, 1),
+			strings.Replace(raw, `"choices":[`, `"type":"content_block_start","content_block":{},"choices":[`, 1),
+			strings.Replace(raw, `"choices":[`, `"type":"response.output_item.done","item":{},"choices":[`, 1),
+			strings.Replace(raw, `"choices":[`, `"output":[{}],"choices":[`, 1),
 		} {
 			if ProposedCall([]byte(bad), false, stream).ID != "" {
 				t.Errorf("accepted ambiguous proposal, stream %v", stream)
+			}
+		}
+	}
+}
+
+func TestCatalogCallMixedProtocols(t *testing.T) {
+	const message = `"type":"message","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"catalog_read","id":"a","input":{"id":"dependency-01"}}]`
+	const completion = `"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"b","type":"function","function":{"name":"catalog_read","arguments":"{\"id\":\"dependency-01\"}"}}]},"finish_reason":"tool_calls"}]`
+	for _, anthropic := range []bool{false, true} {
+		native, other := completion, message
+		if anthropic {
+			native, other = message, completion
+		}
+		if ProposedCall([]byte("{"+native+"}"), anthropic, false).ID == "" {
+			t.Fatal("invalid positive control")
+		}
+		for _, extra := range []string{other, strings.NewReplacer(`"choices"`, `"Choices"`, `"content"`, `"Content"`).Replace(other)} {
+			if ProposedCall([]byte("{"+native+","+extra+"}"), anthropic, false).ID != "" {
+				t.Errorf("mixed proposal accepted, anthropic=%t", anthropic)
 			}
 		}
 	}

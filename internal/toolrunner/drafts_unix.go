@@ -19,14 +19,20 @@ func prepareDraftFile(path string) error {
 	if err != nil || !dir.IsDir() || dir.Mode().Perm() != 0700 || !owned(dir, false) {
 		return errUnavailable
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return errUnavailable
+	}
+	defer func() { _ = root.Close() }()
+	name := filepath.Base(path)
+	file, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err == nil {
 		return file.Close()
 	}
 	if !errors.Is(err, os.ErrExist) {
 		return errUnavailable
 	}
-	info, err := os.Lstat(path)
+	info, err := root.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || !owned(info, true) {
 		return errUnavailable
 	}

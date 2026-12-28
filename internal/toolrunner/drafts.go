@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/url"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -16,7 +17,14 @@ import (
 
 // DraftStore is the private destination, separate from ELIDA's event history.
 // No API accepts a path, content, command or credentials from a worker.
-type DraftStore struct{ db *sql.DB }
+type DraftStore struct {
+	db       *sql.DB
+	attempts atomic.Int64
+}
+
+// Attempts counts invocations of this adapter, including failed transactions.
+// Reconciliation and receipt delivery never increment it.
+func (s *DraftStore) Attempts() int64 { return s.attempts.Load() }
 
 func OpenDrafts(path string) (*DraftStore, error) {
 	if err := prepareDraftFile(path); err != nil {
@@ -53,6 +61,7 @@ func NewWriter(socket, token, job string, node session.NodeID, db *DraftStore) *
 }
 
 func (s *DraftStore) create(ctx context.Context, op toolauth.Operation, until time.Time) (toolauth.Receipt, error) {
+	s.attempts.Add(1)
 	rec := toolauth.Receipt{OperationID: op.OperationID, Outcome: "failed"}
 	if !op.Valid() || op.Tool != "draft.create" {
 		return rec, session.ErrToolDenied

@@ -81,6 +81,18 @@ func (r *Runner) request(ctx context.Context, path string, q, reply any, reviewI
 			return &PendingReview{r, auth.Operation, challenge.ID}
 		}
 	}
+	// Keep explicit authorization refusals distinguishable from a lost
+	// response. Transport errors cannot establish a policy decision.
+	if _, ok := q.(toolauth.Request); ok {
+		switch resp.StatusCode {
+		case http.StatusForbidden:
+			return session.ErrToolDenied
+		case http.StatusConflict:
+			return session.ErrToolConflict
+		case http.StatusServiceUnavailable:
+			return session.ErrToolUnavailable
+		}
+	}
 	if reply == nil || resp.StatusCode != 200 {
 		return errUnavailable
 	}
