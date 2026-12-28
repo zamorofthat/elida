@@ -39,7 +39,7 @@ Public health and readiness probes and separately authenticated outcome reporter
 
 `approvals.actions` accepts `session.resume`, `settings.write`, `fleet.write`, `inference` and [`tool.execute`](agent-controls.md#review-a-tool-operation). Settings writes include reset and the local settings route. Emergency kill and terminate stay available. Use `inference` to require review on every supported model call, or let an external decision request review selectively. This gate controls ELIDA operations. A tool that an agent runs outside ELIDA needs enforcement at its execution boundary.
 
-To trace a human decision, match the review log's `approval_id` to the original request. For `tool.execute`, the review log uses `operation_id` instead. Match it to the queue entry and any [recorded tool events](agent-controls.md#lineage-history). The retry handle stays private. A review alone does not prove that the tool ran.
+For ordinary reviews, match the log’s `approval_id` to the original request. For `tool.execute`, match the log’s `approval_id` to the queue entry’s `audit_id`. Each review gets its own audit reference, which cannot authorize a retry. Use `operation_id` to find any [recorded tool events](agent-controls.md#lineage-history). The private retry handle stays out of the logs. A review alone does not prove the tool ran.
 
 For example, a fleet administrator can admit one model on the east proxy. Read `GET /control/fleet` first to obtain the current revision. With `fleet.write` enabled, the first PUT returns HTTP 403 with `error: approval_required` and an `approval_id`.
 

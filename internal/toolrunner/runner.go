@@ -25,6 +25,7 @@ type Runner struct {
 	node             session.NodeID
 	read             func(context.Context, string) error
 	drafts           *DraftStore
+	reviewID         string // set only on a private copy for one retry
 }
 
 // New binds a worker channel to a registered node. The callback owns the
@@ -112,15 +113,6 @@ func (r *Runner) Reserve(ctx context.Context, path string, body []byte) (session
 	return grant, nil
 }
 
-// Dispatch accepts a new operation without a review handle. A challenge
-// captures the validated operation by value so only Retry can resubmit it.
-func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.Receipt, error) {
-	if !op.Valid() {
-		return toolauth.Receipt{}, session.ErrToolDenied
-	}
-	return r.dispatch(ctx, op, "")
-}
-
 // PendingReview stays in the trusted runner. The worker receives no
 // handle and cannot substitute another operation when the runner retries.
 type PendingReview struct {
@@ -131,13 +123,20 @@ type PendingReview struct {
 
 func (*PendingReview) Error() string { return "approval required" }
 func (p *PendingReview) Retry(ctx context.Context) (toolauth.Receipt, error) {
-	if p == nil || p.runner == nil || !toolauth.ValidReviewID(p.id) || !p.operation.Valid() {
+	if p == nil || p.runner == nil || !toolauth.ValidReviewID(p.id) {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
-	return p.runner.dispatch(ctx, p.operation, p.id)
+	retry := *p.runner
+	retry.reviewID = p.id
+	return retry.Dispatch(ctx, p.operation)
 }
 
-func (r *Runner) dispatch(ctx context.Context, op toolauth.Operation, id string) (toolauth.Receipt, error) {
+// Dispatch validates both first attempts and retries. Only PendingReview
+// can supply a handle, paired with the original operation captured by value.
+func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.Receipt, error) {
+	if r == nil || !op.Valid() {
+		return toolauth.Receipt{}, session.ErrToolDenied
+	}
 	draft := op.Tool == "draft.create"
 	if op.JobID != r.job || op.NodeID != r.node || draft && r.drafts == nil || !draft && r.read == nil {
 		return toolauth.Receipt{}, session.ErrToolDenied
@@ -145,12 +144,12 @@ func (r *Runner) dispatch(ctx context.Context, op toolauth.Operation, id string)
 	q := toolauth.Request{Operation: op, Nonce: rand.Text()}
 	var d toolauth.Decision
 	deadline := time.Now().Add(2 * time.Second)
-	if err := r.request(ctx, "/v1/tool-operations/authorize", q, &d, id); err != nil {
+	if err := r.request(ctx, "/v1/tool-operations/authorize", q, &d, r.reviewID); err != nil {
 		return toolauth.Receipt{}, err
 	}
 	now := time.Now()
 	if d.Decision != "allow" || d.OperationID != op.OperationID || d.NodeID != r.node || d.Binding != q.Binding() ||
-		!now.Before(deadline) || !now.Before(d.ExpiresAt) || d.ExpiresAt.After(now.Add(2*time.Second)) || draft && !toolauth.ValidReviewID(id) {
+		!now.Before(deadline) || !now.Before(d.ExpiresAt) || d.ExpiresAt.After(now.Add(2*time.Second)) || draft && !toolauth.ValidReviewID(r.reviewID) {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	if d.ExpiresAt.Before(deadline) {

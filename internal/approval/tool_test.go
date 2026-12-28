@@ -134,3 +134,49 @@ func TestReviewAuditCorrelation(t *testing.T) {
 		}
 	}
 }
+
+func TestToolReviewAuditID(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	q := New(Config{Enabled: true})
+	review := ToolReview{Issuer: "issuer", Subject: "alice", Runner: "local", Client: "dev", OperationID: "op-1"}
+	var previous string
+	for _, decision := range []string{"denied", "approved"} {
+		id, err := q.OpenTool(review, [32]byte{}, time.Now().Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(q.List()[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record struct {
+			AuditID string `json:"audit_id"`
+		}
+		if err := json.Unmarshal(data, &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.AuditID == "" || record.AuditID == previous || record.AuditID == id {
+			t.Fatal("expected a distinct public reference for each review")
+		}
+		previous = record.AuditID
+		logs.Reset()
+		if q.ReviewAs(record.AuditID, "issuer", "oidc:bob", true) || !q.ReviewAs(id, "issuer", "oidc:bob", decision == "approved") {
+			t.Fatal("only the actual handle can decide a review")
+		}
+		var entry map[string]any
+		if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry["approval_id"] != record.AuditID || entry["operation_id"] != review.OperationID || entry["decision"] != decision || entry["action"] != ToolAction || strings.Contains(logs.String(), id) {
+			t.Fatal("review must log only the public reference and operation alongside its decision")
+		}
+		if q.ConsumeTool(record.AuditID, [32]byte{}) {
+			t.Fatal("audit reference consumed an approval")
+		}
+		q.CancelTool(id, [32]byte{})
+	}
+}
