@@ -259,3 +259,35 @@ func TestLastSeenTouch(t *testing.T) {
 		t.Errorf("A row first=%v last=%v, want first=%v last=%v", v.FirstSeen, v.LastSeen, first, clock)
 	}
 }
+
+func TestPrivateInstructionProvenance(t *testing.T) {
+	store := newMockStore()
+	reg := newPersistRegistry(t, store)
+	reg.SetMetadataOnlySessions(func(id string) bool { return id == "worker" })
+	reg.SetChangedSinceLastSeen(true)
+
+	first := observe(reg, "worker", true, provPath, provX)
+	if len(first.Static) != 1 || first.Static[0].MatchedText != "" {
+		t.Fatal("expected rule metadata without the private match")
+	}
+	markEdit(reg, "worker", "call")
+	change := observe(reg, "worker", true, provPath, provA)
+	if !change.Caused || change.CauseTool != "" || change.Path != "" {
+		t.Fatal("expected attribution without the private tool or path")
+	}
+	if len(reg.entries) != 0 {
+		t.Fatal("private scan populated the shared cache")
+	}
+	// The same path must start from a clean baseline outside the pilot.
+	if got := observe(reg, "ordinary", true, provPath, provB); got.Change != ChangeNone {
+		t.Fatalf("private change affected ordinary session: %s", got.Change)
+	}
+	if got := reg.Stats(); got.IdentifiedSessions != 2 || got.Changes != 1 {
+		t.Errorf("missing aggregate counters: %+v", got)
+	}
+	events := drained(reg, store).eventsOfType("instruction_file_changed")
+	if len(events) != 1 || events[0].SessionID != "worker" || events[0].Data["caused"] != true ||
+		events[0].Data["source_path"] != "" || events[0].Data["cause_tool"] != "" {
+		t.Error("expected one metadata-only change event")
+	}
+}

@@ -167,8 +167,13 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 	if err := p.initGovernance(); err != nil {
 		return nil, err
 	}
-	if cfg.AgentControls.Mode == "enforce" && p.policy != nil {
-		p.policy.SetMetadataOnlySessions(governedAgentID)
+	if cfg.AgentControls.Mode == "enforce" {
+		if p.policy != nil {
+			p.policy.SetMetadataOnlySessions(governedAgentID)
+		}
+		if p.instructionRegistry != nil {
+			p.instructionRegistry.SetMetadataOnlySessions(governedAgentID)
+		}
 	}
 	// Default telemetry to noop if not provided
 	if p.telemetry == nil {

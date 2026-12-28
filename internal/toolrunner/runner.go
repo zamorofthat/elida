@@ -167,7 +167,15 @@ func (r *Runner) dispatch(ctx context.Context, op toolauth.Operation, id string)
 	if err != nil {
 		receipt.Outcome = "failed"
 	}
-	return receipt, errors.Join(err, r.Record(ctx, receipt))
+	return r.reportOutcome(ctx, receipt, err)
+}
+
+// Once the adapter returns a known outcome, give its receipt a bounded
+// delivery window even if the caller canceled during the operation.
+func (r *Runner) reportOutcome(ctx context.Context, rec toolauth.Receipt, effectErr error) (toolauth.Receipt, error) {
+	report, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	return rec, errors.Join(effectErr, r.Record(report, rec))
 }
 
 func (r *Runner) Record(ctx context.Context, receipt toolauth.Receipt) error {

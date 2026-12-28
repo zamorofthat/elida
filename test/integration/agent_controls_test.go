@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json/v2"
 	"errors"
@@ -396,6 +397,41 @@ func TestAgentControlsCancellation(t *testing.T) {
 			}
 			_, err := p.Retry(t.Context())
 			requireRefusal(t, err)
+		})
+	}
+}
+
+func TestAgentControlsReadCancellation(t *testing.T) {
+	for _, want := range []string{"succeeded", "failed"} {
+		t.Run(want, func(t *testing.T) {
+			f := newAgentFixture(t, "read")
+			f.tree(t)
+			op := f.propose(t, "reader", "read")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var readErr error
+			if want == "failed" {
+				readErr = errors.New("catalog unavailable")
+			}
+			calls := 0
+			reader := toolrunner.New(f.cfg.AgentControls.Socket, f.token, op.JobID, op.NodeID, func(context.Context, string) error {
+				calls++
+				cancel()
+				return readErr
+			})
+			rec, err := reader.Dispatch(ctx, op)
+			if calls != 1 || rec.Outcome != want || !errors.Is(err, readErr) {
+				t.Errorf("read calls=%d, outcome=%s, error=%v", calls, rec.Outcome, err)
+			}
+			got, err := reader.Lookup(t.Context(), op.OperationID)
+			if err != nil || got != rec {
+				t.Errorf("receipt lookup=%s, want %s: %v", got.Outcome, want, err)
+			}
+			var count int
+			err = f.history.DB().QueryRow("SELECT count(*) FROM agent_events WHERE operation_id=? AND kind=?", op.OperationID, "read_"+want).Scan(&count)
+			if err != nil || count != 1 {
+				t.Errorf("durable receipts=%d, want 1: %v", count, err)
+			}
 		})
 	}
 }

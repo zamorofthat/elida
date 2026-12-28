@@ -235,10 +235,6 @@ func TestDraftSingleUse(t *testing.T) {
 	f.rows(t, 2)
 }
 
-type draftTransport func(*http.Request) (*http.Response, error)
-
-func (d draftTransport) RoundTrip(r *http.Request) (*http.Response, error) { return d(r) }
-
 func TestDraftUncertainOutcome(t *testing.T) {
 	for _, step := range []string{"after-consume", "lost-grant", "lost-receipt", "receipt-storage", "lost-ack"} {
 		t.Run(step, func(t *testing.T) {
@@ -259,7 +255,7 @@ func TestDraftUncertainOutcome(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			f.writer.client.Transport = draftTransport(func(r *http.Request) (*http.Response, error) {
+			f.writer.client.Transport = runnerTransport(func(r *http.Request) (*http.Response, error) {
 				receipt := strings.HasSuffix(r.URL.Path, "/receipt")
 				if receipt && step == "lost-receipt" {
 					return nil, io.ErrClosedPipe
@@ -325,7 +321,7 @@ func TestDraftLateKill(t *testing.T) {
 	op := f.propose(t)
 	pending := f.review(t, op)
 	tr := f.writer.client.Transport
-	f.writer.client.Transport = draftTransport(func(r *http.Request) (*http.Response, error) {
+	f.writer.client.Transport = runnerTransport(func(r *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(r.URL.Path, "/receipt") && !f.manager.Kill(f.sess.ID) {
 			t.Error("kill")
 		}

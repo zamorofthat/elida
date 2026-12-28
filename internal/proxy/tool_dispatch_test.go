@@ -15,6 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"elida/internal/config"
+	"elida/internal/instruction"
+	"elida/internal/instructionstore"
 	"elida/internal/policy"
 	"elida/internal/runnerapi"
 	"elida/internal/session"
@@ -303,5 +306,88 @@ func TestToolTurnCapturePrivacy(t *testing.T) {
 		if snap.ToolCalls == 0 {
 			t.Error("lost tool accounting")
 		}
+	}
+}
+
+func TestToolTurnInstructionPrivacy(t *testing.T) {
+	const path = "/v1/chat/completions"
+	scanner, err := instruction.NewScanner([]instruction.Rule{
+		{Name: "instruction_flag", Patterns: []string{"private-note"}, Severity: "warning", Action: "flag"},
+		{Name: instruction.RulePipeToShell, Patterns: []string{"blocked-note"}, Severity: "critical", Action: "block"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "instructions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	reg := instruction.NewRegistry(scanner, instructionstore.NewSQLiteAdapter(db), 20)
+	t.Cleanup(reg.Stop)
+	backend := newSwitchBackend(t, "application/json", catalogReply)
+	cfg := &config.Config{Backend: backend.srv.URL, Session: config.SessionConfig{Timeout: time.Minute, Header: "X-Session-ID"}}
+	cfg.Policy.Trust.TrustedTags = []string{"system-reminder"}
+	cfg.AgentControls.Mode = "enforce"
+	memory := session.NewMemoryStore()
+	p, err := New(cfg, memory, session.NewManager(memory, time.Minute), WithInstructionRegistry(reg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagged := func(dir, note string) string {
+		return strings.Replace(catalogBody, `"content":"read"`, `"content":"<system-reminder>\nContents of /`+dir+`/CLAUDE.md:\n\n# Rules\n`+note+`\n</system-reminder>"`, 1)
+	}
+	runs, node, request := startToolRun(t, p, path, tagged("private-path", "private-note"))
+	runner, _, _ := readFixture(t, runs, node)
+	turn := func(note string, want int) {
+		t.Helper()
+		body := tagged("private-path", note)
+		grant, reserveErr := runner.Reserve(t.Context(), path, []byte(body))
+		if reserveErr != nil {
+			t.Fatal(reserveErr)
+		}
+		w := serve(p, request(body, grant.TurnID))
+		if w.Code != want || want == 403 && !strings.Contains(w.Body.String(), "instruction_integrity_violation") {
+			t.Fatalf("unexpected instruction decision: %d %s", w.Code, w.Body.String())
+		}
+	}
+	turn("private-note", 200)
+	turn("new-version", 200)
+	turn("blocked-note", 403)
+	if got := len(backend.seen()); got != 3 {
+		t.Fatalf("backend saw %d requests, want 3", got)
+	}
+	sid := session.NamedSessionID("alice", node.JobID+".reader", "")
+	fs := p.policy.GetFlaggedSession(sid)
+	if fs == nil || fs.ViolationCounts["instruction_flag"] != 1 || fs.ViolationCounts[instruction.RuleFileChanged] != 1 {
+		t.Fatalf("lost or repeated private instruction findings: %+v", fs)
+	}
+	for _, v := range fs.Violations {
+		if strings.Contains(v.Description, "private-path") || v.MatchedText != "" {
+			t.Error("private instruction details in policy history")
+		}
+	}
+
+	// Identical content in a normal session must still get its own file record.
+	ordinary := request(tagged("ordinary", "private-note"), "")
+	ordinary.Header.Set("X-Session-ID", "ordinary")
+	if w := serve(p, ordinary); w.Code != 200 {
+		t.Fatalf("ordinary request: %d", w.Code)
+	}
+	reg.Stop()
+	files, err := db.ListInstructionFiles("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].SourcePath != "/ordinary/CLAUDE.md" || !strings.Contains(files[0].Content, "private-note") || files[0].SessionCount != 1 {
+		t.Errorf("expected only the ordinary instruction record, got %d", len(files))
+	}
+	versions, err := db.ListInstructionPathVersions(10)
+	if err != nil || len(versions) != 1 || versions[0].SourcePath != "/ordinary/CLAUDE.md" {
+		t.Errorf("private path reached instruction history: %d versions, %v", len(versions), err)
+	}
+	var leaks int
+	if err = db.DB().QueryRow("SELECT count(*) FROM events WHERE data LIKE '%private-path%' OR data LIKE '%blocked-note%'").Scan(&leaks); err != nil || leaks != 0 {
+		t.Errorf("private details in %d events: %v", leaks, err)
 	}
 }

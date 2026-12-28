@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,8 +18,33 @@ import (
 	"elida/internal/toolauth"
 )
 
+type runnerTransport func(*http.Request) (*http.Response, error)
+
+func (d runnerTransport) RoundTrip(r *http.Request) (*http.Response, error) { return d(r) }
+
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c cancelOnClose) Close() error {
+	c.cancel()
+	return c.ReadCloser.Close()
+}
+
+func cancelAfterAuthorization(runner *Runner, cancel context.CancelFunc) {
+	transport := runner.client.Transport
+	runner.client.Transport = runnerTransport(func(r *http.Request) (*http.Response, error) {
+		resp, err := transport.RoundTrip(r)
+		if err == nil && strings.HasSuffix(r.URL.Path, "/authorize") {
+			resp.Body = cancelOnClose{resp.Body, cancel}
+		}
+		return resp, err
+	})
+}
+
 func TestRunnerEnforcesDecision(t *testing.T) {
-	for _, mode := range []string{"allow", "future", "forbidden", "redirect", "malformed", "stale", "wrong-id", "wrong-node", "wrong-binding", "duplicate", "wrong-status", "unavailable", "unknown-field", "denied"} {
+	for _, mode := range []string{"allow", "cancel-before-read", "future", "forbidden", "redirect", "malformed", "stale", "wrong-id", "wrong-node", "wrong-binding", "duplicate", "wrong-status", "unavailable", "unknown-field", "denied"} {
 		t.Run(mode, func(t *testing.T) {
 			var invoked, receipts atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +103,13 @@ func TestRunnerEnforcesDecision(t *testing.T) {
 				srv.Close()
 			}
 			op := toolauth.NewRead(job, node, rand.Text(), "call")
-			_, err := runner.Dispatch(t.Context(), op)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if mode == "cancel-before-read" {
+				// Cancel as the runner finishes consuming a valid authorization.
+				cancelAfterAuthorization(runner, cancel)
+			}
+			_, err := runner.Dispatch(ctx, op)
 			if mode == "allow" {
 				if err != nil || invoked.Load() != 1 || receipts.Load() != 1 {
 					t.Fatal("allowed dispatch", err)

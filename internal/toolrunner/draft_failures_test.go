@@ -90,30 +90,13 @@ func TestDraftStorageFailures(t *testing.T) {
 	}
 }
 
-type cancelOnClose struct {
-	io.ReadCloser
-	cancel context.CancelFunc
-}
-
-func (c cancelOnClose) Close() error {
-	c.cancel()
-	return c.ReadCloser.Close()
-}
-
 func TestDraftCancelled(t *testing.T) {
 	f := newDraftFixture(t)
 	op := f.propose(t)
 	p := f.review(t, op)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	transport := f.writer.client.Transport
-	f.writer.client.Transport = draftTransport(func(r *http.Request) (*http.Response, error) {
-		resp, err := transport.RoundTrip(r)
-		if err == nil && strings.HasSuffix(r.URL.Path, "/authorize") {
-			resp.Body = cancelOnClose{resp.Body, cancel}
-		}
-		return resp, err
-	})
+	cancelAfterAuthorization(f.writer, cancel)
 	rec, err := p.Retry(ctx)
 	if err == nil || rec.Outcome != "canceled" || rec.RecordRef != "" {
 		t.Fatal("canceled before dispatch", rec.Outcome, err)
@@ -129,7 +112,7 @@ func TestDraftCancelled(t *testing.T) {
 func TestDraftRequiresReview(t *testing.T) {
 	f := newDraftFixture(t)
 	op := f.propose(t)
-	f.writer.client.Transport = draftTransport(func(r *http.Request) (*http.Response, error) {
+	f.writer.client.Transport = runnerTransport(func(r *http.Request) (*http.Response, error) {
 		var q toolauth.Request
 		if !strings.HasSuffix(r.URL.Path, "/authorize") || json.UnmarshalRead(r.Body, &q) != nil {
 			t.Fatal("unexpected dispatch")
@@ -251,7 +234,7 @@ func TestDraftPrivatePath(t *testing.T) {
 func TestDraftExpiredGrant(t *testing.T) {
 	f := newDraftFixture(t)
 	p := f.review(t, f.propose(t))
-	f.writer.client.Transport = draftTransport(func(r *http.Request) (*http.Response, error) {
+	f.writer.client.Transport = runnerTransport(func(r *http.Request) (*http.Response, error) {
 		var q toolauth.Request
 		if !strings.HasSuffix(r.URL.Path, "/authorize") || json.UnmarshalRead(r.Body, &q) != nil {
 			t.Fatal("expired grant produced a receipt")

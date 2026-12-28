@@ -99,10 +99,7 @@ func (r *Runner) createDraft(ctx context.Context, op toolauth.Operation, until t
 	if rec.Outcome == "unknown" {
 		return rec, err
 	}
-	// A local cancellation cannot undo a commit or suppress its evidence.
-	report, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	defer cancel()
-	return rec, errors.Join(err, r.Record(report, rec))
+	return r.reportOutcome(ctx, rec, err)
 }
 
 func (r *Runner) observed(ctx context.Context, id string) (toolauth.Receipt, error) {
