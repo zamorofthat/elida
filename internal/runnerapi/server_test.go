@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"elida/internal/session"
+	"elida/internal/toolauth"
 )
 
 func TestRunnerIsolation(t *testing.T) {
@@ -33,7 +34,7 @@ func TestRunnerIsolation(t *testing.T) {
 	if err = os.Chmod(dir, 0750); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = Listen(socket, runs, tokens); err == nil {
+	if _, err = Listen(socket, toolauth.Service{Runs: runs}, tokens); err == nil {
 		t.Fatal("open directory")
 	}
 	if err = os.Chmod(dir, 0700); err != nil {
@@ -43,17 +44,17 @@ func TestRunnerIsolation(t *testing.T) {
 	if err = os.Symlink(dir, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = Listen(filepath.Join(link, "runner.sock"), runs, tokens); err == nil {
+	if _, err = Listen(filepath.Join(link, "runner.sock"), toolauth.Service{Runs: runs}, tokens); err == nil {
 		t.Fatal("symlink accepted")
 	}
-	srv, err := Listen(socket, runs, tokens)
+	srv, err := Listen(socket, toolauth.Service{Runs: runs}, tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if fi, statErr := os.Stat(socket); statErr != nil || fi.Mode().Perm() != 0600 {
 		t.Fatal("socket permissions")
 	}
-	if _, err = Listen(socket, runs, tokens); err == nil {
+	if _, err = Listen(socket, toolauth.Service{Runs: runs}, tokens); err == nil {
 		t.Fatal("replaced socket")
 	}
 	done := make(chan error, 1)

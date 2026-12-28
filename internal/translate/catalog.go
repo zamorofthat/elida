@@ -7,33 +7,38 @@ import (
 	"strings"
 )
 
-// CatalogCall returns the one complete catalog proposal in a delivered
+type ToolCall struct {
+	ID   string
+	Name string
+}
+
+// ProposedCall returns the one complete, supported proposal in a delivered
 // response. This deliberately accepts a smaller language than translation:
 // no repairs, guessed IDs, legacy function calls or extra choices.
-func CatalogCall(raw []byte, anthropic, stream bool) string {
+func ProposedCall(raw []byte, anthropic, stream bool) ToolCall {
 	if !stream {
 		if anthropic {
 			return messageCall(raw)
 		}
 		var reply catalogCompletion
 		if json.Unmarshal(raw, &reply) != nil || reply.Error != nil || len(reply.Choices) != 1 {
-			return ""
+			return ToolCall{}
 		}
 		c := reply.Choices[0]
 		m := c.Message
 		if c.Index != 0 || c.Finish != "tool_calls" || m == nil || c.Delta != nil || m.Role != "assistant" || m.Legacy != nil || len(m.Calls) != 1 {
-			return ""
+			return ToolCall{}
 		}
 		call := m.Calls[0]
-		if call.Type != "function" || call.Function.Name != "catalog_read" || !catalogArgs([]byte(call.Function.Arguments)) {
-			return ""
+		if call.Type != "function" || call.ID == "" || !validToolArgs(call.Function.Name, []byte(call.Function.Arguments)) {
+			return ToolCall{}
 		}
-		return call.ID
+		return ToolCall{call.ID, call.Function.Name}
 	}
 	var reader sseReader
 	events, ok := reader.feedBounded(raw, len(raw))
 	if !ok || len(reader.pending) != 0 || reader.hasData || len(events) < 2 {
-		return ""
+		return ToolCall{}
 	}
 	if anthropic {
 		return messageStreamCall(events)
@@ -41,11 +46,21 @@ func CatalogCall(raw []byte, anthropic, stream bool) string {
 	return completionStreamCall(events)
 }
 
-func catalogArgs(b []byte) bool {
-	var args struct {
-		ID string `json:"id"`
+func validToolArgs(name string, b []byte) bool {
+	switch name {
+	case "draft_create":
+		var args struct {
+			Template string `json:"template"`
+			Target   string `json:"target"`
+		}
+		return json.Unmarshal(b, &args, json.RejectUnknownMembers(true)) == nil && args.Template == "dependency-review-v1" && args.Target == "local-drafts"
+	case "catalog_read":
+		var args struct {
+			ID string `json:"id"`
+		}
+		return json.Unmarshal(b, &args, json.RejectUnknownMembers(true)) == nil && args.ID == "dependency-01"
 	}
-	return json.Unmarshal(b, &args, json.RejectUnknownMembers(true)) == nil && args.ID == "dependency-01"
+	return false
 }
 
 type catalogMessage struct {
@@ -73,64 +88,64 @@ type catalogCompletion struct {
 	} `json:"choices"`
 }
 
-func completionStreamCall(events []sseEvent) string {
-	var id, completionID string
+func completionStreamCall(events []sseEvent) ToolCall {
+	var id, name, completionID string
 	var args strings.Builder
 	finished := false
 	for i, ev := range events {
 		if ev.name != "" && ev.name != "message" {
-			return ""
+			return ToolCall{}
 		}
 		if i == len(events)-1 {
-			if finished && bytes.Equal(bytes.TrimSpace(ev.data), []byte("[DONE]")) && catalogArgs([]byte(args.String())) {
-				return id
+			if finished && bytes.Equal(bytes.TrimSpace(ev.data), []byte("[DONE]")) && validToolArgs(name, []byte(args.String())) {
+				return ToolCall{id, name}
 			}
-			return ""
+			return ToolCall{}
 		}
 		var msg catalogCompletion
 		if json.Unmarshal(ev.data, &msg) != nil || msg.Error != nil {
-			return ""
+			return ToolCall{}
 		}
 		if i == 0 {
 			completionID = msg.ID
 		} else if completionID != msg.ID {
-			return ""
+			return ToolCall{}
 		}
 		// A usage trailer can follow the finish event.
 		if finished && msg.Choices != nil && len(msg.Choices) == 0 {
 			continue
 		}
 		if finished || len(msg.Choices) != 1 {
-			return ""
+			return ToolCall{}
 		}
 		c := msg.Choices[0]
 		d := c.Delta
 		if c.Index != 0 || c.Message != nil || d == nil || d.Legacy != nil || d.Role != "" && d.Role != "assistant" || len(d.Calls) > 1 {
-			return ""
+			return ToolCall{}
 		}
 		if len(d.Calls) == 1 {
 			call := d.Calls[0]
 			if call.Index == nil || *call.Index != 0 {
-				return ""
+				return ToolCall{}
 			}
 			if id == "" {
-				if call.ID == "" || call.Type != "function" || call.Function.Name != "catalog_read" {
-					return ""
+				if call.ID == "" || call.Type != "function" || call.Function.Name == "" {
+					return ToolCall{}
 				}
-				id = call.ID
+				id, name = call.ID, call.Function.Name
 			} else if call.ID != "" || call.Function.Name != "" || call.Type != "" {
-				return ""
+				return ToolCall{}
 			}
 			args.WriteString(call.Function.Arguments)
 		}
 		if c.Finish != "" {
 			if c.Finish != "tool_calls" || id == "" {
-				return ""
+				return ToolCall{}
 			}
 			finished = true
 		}
 	}
-	return ""
+	return ToolCall{}
 }
 
 type catalogBlock struct {
@@ -140,7 +155,7 @@ type catalogBlock struct {
 	Input jsontext.Value `json:"input"`
 }
 
-func messageCall(raw []byte) string {
+func messageCall(raw []byte) ToolCall {
 	var msg struct {
 		Type    string         `json:"type"`
 		Role    string         `json:"role"`
@@ -149,23 +164,23 @@ func messageCall(raw []byte) string {
 		Error   jsontext.Value `json:"error"`
 	}
 	if json.Unmarshal(raw, &msg) != nil || msg.Error != nil || msg.Type != "message" || msg.Role != "assistant" || msg.Stop != "tool_use" {
-		return ""
+		return ToolCall{}
 	}
-	var id string
+	var id, name string
 	for _, b := range msg.Content {
 		if b.Type == "text" {
 			continue
 		}
-		if id != "" || b.Type != "tool_use" || b.ID == "" || b.Name != "catalog_read" || !catalogArgs(b.Input) {
-			return ""
+		if id != "" || b.Type != "tool_use" || b.ID == "" || !validToolArgs(b.Name, b.Input) {
+			return ToolCall{}
 		}
-		id = b.ID
+		id, name = b.ID, b.Name
 	}
-	return id
+	return ToolCall{id, name}
 }
 
-func messageStreamCall(events []sseEvent) string {
-	var id, block string
+func messageStreamCall(events []sseEvent) ToolCall {
+	var id, name, block string
 	var args strings.Builder
 	index := 0
 	finished := false
@@ -186,63 +201,63 @@ func messageStreamCall(events []sseEvent) string {
 			Error jsontext.Value `json:"error"`
 		}
 		if json.Unmarshal(ev.data, &e) != nil || e.Error != nil || ev.name != "" && ev.name != e.Type {
-			return ""
+			return ToolCall{}
 		}
 		if i == 0 {
 			if e.Type != "message_start" || e.Message.Role != "assistant" || len(e.Message.Content) != 0 {
-				return ""
+				return ToolCall{}
 			}
 			continue
 		}
 		if finished {
-			if e.Type == "message_stop" && i == len(events)-1 && catalogArgs([]byte(args.String())) {
-				return id
+			if e.Type == "message_stop" && i == len(events)-1 && validToolArgs(name, []byte(args.String())) {
+				return ToolCall{id, name}
 			}
-			return ""
+			return ToolCall{}
 		}
 		switch e.Type {
 		case "ping":
 			continue
 		case "message_delta":
 			if block != "" || id == "" || e.Delta.Stop != "tool_use" {
-				return ""
+				return ToolCall{}
 			}
 			finished = true
 			continue
 		}
 		if e.Index == nil || *e.Index != index {
-			return ""
+			return ToolCall{}
 		}
 		switch e.Type {
 		case "content_block_start":
 			if block != "" {
-				return ""
+				return ToolCall{}
 			}
 			block = e.Block.Type
 			if block == "text" {
 				continue
 			}
-			if block != "tool_use" || e.Block.ID == "" || e.Block.Name != "catalog_read" || id != "" || string(e.Block.Input) != "{}" {
-				return ""
+			if block != "tool_use" || e.Block.ID == "" || e.Block.Name == "" || id != "" || string(e.Block.Input) != "{}" {
+				return ToolCall{}
 			}
-			id = e.Block.ID
+			id, name = e.Block.ID, e.Block.Name
 		case "content_block_delta":
 			if block == "text" && e.Delta.Type == "text_delta" {
 				continue
 			}
 			if block != "tool_use" || e.Delta.Type != "input_json_delta" {
-				return ""
+				return ToolCall{}
 			}
 			args.WriteString(e.Delta.Partial)
 		case "content_block_stop":
 			if block == "" {
-				return ""
+				return ToolCall{}
 			}
 			block = ""
 			index++
 		default:
-			return ""
+			return ToolCall{}
 		}
 	}
-	return ""
+	return ToolCall{}
 }

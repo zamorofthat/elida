@@ -32,6 +32,10 @@ func (c *Config) validateEnterprise(runnerTokens map[string]string) error {
 	if err != nil {
 		return err
 	}
+	toolToken, err := c.AgentControls.ToolPolicy.ValidateAndResolveToken()
+	if err != nil {
+		return err
+	}
 	if oidc.Enabled || c.Approvals.Enabled || c.Fleet.IsManager() {
 		if !c.Control.Enabled || !auth.Enabled || (!oidc.Enabled && auth.APIKey == "") {
 			return errors.New("OIDC, approvals and fleet management require an enabled, authenticated control API")
@@ -48,7 +52,7 @@ func (c *Config) validateEnterprise(runnerTokens map[string]string) error {
 		if !oidc.Enabled || !reviewer {
 			return errors.New("approvals require a dedicated OIDC approver mapping")
 		}
-		if len(c.Approvals.Actions) == 0 && !c.ExternalPolicy.Enabled {
+		if len(c.Approvals.Actions) == 0 && !c.ExternalPolicy.Enabled && c.AgentControls.Mode != "enforce" {
 			return errors.New("approvals require actions or external policy")
 		}
 		if c.Approvals.Requires("fleet.write") && !c.Fleet.IsManager() {
@@ -77,7 +81,7 @@ func (c *Config) validateEnterprise(runnerTokens map[string]string) error {
 	}
 	// Never let a policy service, fleet agent or named client hold a credential
 	// accepted for another trust boundary on this instance.
-	keys := []string{auth.APIKey, c.Proxy.Auth.APIKey, policyToken}
+	keys := []string{auth.APIKey, c.Proxy.Auth.APIKey, policyToken, toolToken}
 	for _, k := range c.Proxy.Auth.Keys {
 		keys = append(keys, k.Key)
 	}

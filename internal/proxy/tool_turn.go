@@ -11,7 +11,7 @@ import (
 
 const turnHeader = "X-Elida-Agent-Turn"
 
-// Keep a bounded copy only for a reserved read. An oversized or incomplete
+// Keep a bounded copy only for a reserved turn. An oversized or incomplete
 // proposal loses eligibility without changing the model response.
 type observedToolBody struct {
 	io.ReadCloser
@@ -32,11 +32,11 @@ func (b *observedToolBody) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-func (b *observedToolBody) proposal(anthropic, stream bool) string {
+func (b *observedToolBody) proposal(anthropic, stream bool) translate.ToolCall {
 	if !b.eof || b.invalid {
-		return ""
+		return translate.ToolCall{}
 	}
-	return translate.CatalogCall(b.data, anthropic, stream)
+	return translate.ProposedCall(b.data, anthropic, stream)
 }
 
 func (p *Proxy) claimTurn(r *http.Request, s *session.Session, refs []string, body []byte, explicit bool) (*session.ToolTurn, bool) {
@@ -52,7 +52,7 @@ func (p *Proxy) claimTurn(r *http.Request, s *session.Session, refs []string, bo
 
 // Observe only the response chosen by failover. Translation may discard
 // fields or synthesize a finish event, so both protocols must agree.
-func (t *requestTarget) observeRead(resp *http.Response, opts agentChatOptions) func() {
+func (t *requestTarget) observeTool(resp *http.Response, opts agentChatOptions) func() {
 	translated := crossFormatOf(resp)
 	observed := &observedToolBody{ReadCloser: resp.Body}
 	resp.Body = observed
@@ -63,11 +63,11 @@ func (t *requestTarget) observeRead(resp *http.Response, opts agentChatOptions) 
 			return
 		}
 		anthropic := opts.format == formatAnthropic
-		id := observed.proposal(anthropic, stream)
-		if translated != nil && (translated.nativeTool == nil || translated.nativeTool.proposal(!anthropic, stream) != id) {
+		call := observed.proposal(anthropic, stream)
+		if translated != nil && (translated.nativeTool == nil || translated.nativeTool.proposal(!anthropic, stream) != call) {
 			return
 		}
-		t.callID = id
+		t.toolCall = call
 	}
 }
 

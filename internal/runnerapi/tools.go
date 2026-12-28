@@ -6,11 +6,14 @@ import (
 	"net/http"
 	"strings"
 
+	"elida/internal/approval"
 	"elida/internal/session"
 	"elida/internal/toolauth"
 )
 
-func tools(w http.ResponseWriter, r *http.Request, runs *session.AgentRuns, runner string) {
+func tools(w http.ResponseWriter, r *http.Request, service toolauth.Service, runner string) {
+	runs := service.Runs
+	w.Header().Set("Cache-Control", "no-store")
 	p := session.RunnerPrincipal{Runner: runner}
 	decode := func(dst any) bool {
 		return json.UnmarshalRead(http.MaxBytesReader(w, r.Body, toolauth.MaxBody), dst, json.RejectUnknownMembers(true)) == nil
@@ -31,9 +34,13 @@ func tools(w http.ResponseWriter, r *http.Request, runs *session.AgentRuns, runn
 			http.Error(w, "invalid operation", 400)
 			return
 		}
-		service := toolauth.Service{Runs: runs}
+		ids := r.Header.Values(approval.Header)
+		if len(ids) > 1 || len(ids) == 1 && ids[0] == "" {
+			http.Error(w, "invalid approval", 400)
+			return
+		}
 		var d toolauth.Decision
-		d, err = service.Authorize(r.Context(), p, q.Operation)
+		d, err = service.Authorize(r.Context(), p, q.Operation, r.Header.Get(approval.Header))
 		if err == nil {
 			d.Binding = q.Binding()
 			reply = d
@@ -51,7 +58,7 @@ func tools(w http.ResponseWriter, r *http.Request, runs *session.AgentRuns, runn
 		}
 	case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/v1/tool-operations/"):
 		id := strings.TrimPrefix(r.URL.Path, "/v1/tool-operations/")
-		state, ok := runs.ReadState(p, id)
+		state, ok := runs.ToolState(p, id)
 		if !ok {
 			http.NotFound(w, r)
 			return
@@ -61,7 +68,14 @@ func tools(w http.ResponseWriter, r *http.Request, runs *session.AgentRuns, runn
 		http.NotFound(w, r)
 		return
 	}
+	var challenge *session.ReviewRequired
 	switch {
+	case errors.As(err, &challenge):
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.MarshalWrite(w, map[string]string{"error": "approval_required", "approval_id": challenge.ID})
+	case errors.Is(err, approval.ErrFull):
+		http.Error(w, "approval queue full", http.StatusTooManyRequests)
 	case errors.Is(err, session.ErrToolConflict):
 		http.Error(w, "conflict", http.StatusConflict)
 	case errors.Is(err, session.ErrToolDenied):

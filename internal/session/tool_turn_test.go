@@ -19,7 +19,7 @@ func setupRead(t *testing.T) (*Manager, *AgentRuns, *policy.Engine, NodeView, *t
 	engine := policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce", RiskLadder: policy.RiskLadderConfig{Enabled: true}})
 	r.TrackPolicy(engine)
 	r.SetEventSink(func([]AgentEvent) error { return nil })
-	if err := r.EnableToolAuthorization(); err != nil {
+	if err := r.EnableToolAuthorization(5 * time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	return m, r, engine, supervisor(t, m, workerTerms()), now
@@ -27,7 +27,7 @@ func setupRead(t *testing.T) (*Manager, *AgentRuns, *policy.Engine, NodeView, *t
 
 var localRunner = RunnerPrincipal{Runner: "local"}
 
-func proposeRead(t *testing.T, m *Manager, n NodeView, suffix string) ReadBinding {
+func proposeRead(t *testing.T, m *Manager, n NodeView, suffix string) ToolBinding {
 	t.Helper()
 	r := m.agentRuns
 	req := ToolTurnRequest{JobID: n.JobID, NodeID: n.NodeID, Method: "POST", Path: "/v1/messages", BodySHA256: digest([]byte("body"))}
@@ -40,8 +40,8 @@ func proposeRead(t *testing.T, m *Manager, n NodeView, suffix string) ReadBindin
 	if !ok || turn == nil {
 		t.Fatal("cannot claim")
 	}
-	turn.Finish(workerTerms(), "backend", "call-a")
-	return ReadBinding{JobID: n.JobID, NodeID: n.NodeID, TurnID: grant.TurnID, CallID: "call-a", OperationID: n.JobID + "." + rand.Text()}
+	turn.Finish(workerTerms(), "backend", "call-a", "catalog_read")
+	return ToolBinding{JobID: n.JobID, NodeID: n.NodeID, TurnID: grant.TurnID, CallID: "call-a", OperationID: n.JobID + "." + rand.Text()}
 }
 
 func TestReadReservationInvalidation(t *testing.T) {
@@ -61,7 +61,7 @@ func TestReadReservationInvalidation(t *testing.T) {
 					t.Fatal("parent transition")
 				}
 				other := proposeRead(t, m, sibling, "sibling")
-				if _, err := r.ReserveRead(ctx, p, other); err != nil {
+				if _, err := r.reserveRead(ctx, p, other); err != nil {
 					t.Fatal("lost sibling", err)
 				}
 			case "expire":
@@ -94,7 +94,7 @@ func TestReadReservationInvalidation(t *testing.T) {
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 			}
-			if _, err := r.ReserveRead(ctx, p, q); err == nil {
+			if _, err := r.reserveRead(ctx, p, q); err == nil {
 				t.Fatal("stale read authorized")
 			}
 		})
@@ -108,7 +108,7 @@ func TestReadReservationSingleUse(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 32 {
 		wg.Go(func() {
-			if _, err := r.ReserveRead(t.Context(), localRunner, q); err == nil {
+			if _, err := r.reserveRead(t.Context(), localRunner, q); err == nil {
 				wins.Add(1)
 			}
 		})
@@ -118,11 +118,11 @@ func TestReadReservationSingleUse(t *testing.T) {
 		t.Fatal("reservation count", wins.Load())
 	}
 	q.OperationID = root.JobID + "." + rand.Text()
-	if _, err := r.ReserveRead(t.Context(), localRunner, q); err == nil {
+	if _, err := r.reserveRead(t.Context(), localRunner, q); err == nil {
 		t.Fatal("spent proposal")
 	}
 	next := proposeRead(t, m, root, "root")
-	if _, err := r.ReserveRead(t.Context(), localRunner, next); err != nil {
+	if _, err := r.reserveRead(t.Context(), localRunner, next); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -138,7 +138,7 @@ func TestReadKillDuringIntent(t *testing.T) {
 		}
 		return nil
 	})
-	if _, err := r.ReserveRead(t.Context(), localRunner, q); err == nil {
+	if _, err := r.reserveRead(t.Context(), localRunner, q); err == nil {
 		t.Fatal("kill lost before commit")
 	}
 }
@@ -174,7 +174,7 @@ func TestReadTurnConflict(t *testing.T) {
 				if _, err = r.ReserveToolTurn(t.Context(), localRunner, req); !errors.Is(err, ErrToolConflict) {
 					t.Fatal("parallel model turns accepted", err)
 				}
-				read.Finish(workerTerms(), "backend", "old")
+				read.Finish(workerTerms(), "backend", "old", "catalog_read")
 				if _, err = r.ReserveToolTurn(t.Context(), localRunner, req); err != nil {
 					t.Fatal("next request blocked", err)
 				}
@@ -199,20 +199,20 @@ func TestReadTurnConflict(t *testing.T) {
 			case "capacity":
 				r.operationCount = 16384
 			case "late-receipt":
-				if _, err := r.ReserveRead(t.Context(), localRunner, q); err != nil {
+				if _, err := r.reserveRead(t.Context(), localRunner, q); err != nil {
 					t.Fatal(err)
 				}
 				m.Kill(sid)
-				if state, ok := r.ReadState(localRunner, q.OperationID); !ok || state != "unknown" {
+				if state, ok := r.ToolState(localRunner, q.OperationID); !ok || state != "unknown" {
 					t.Fatal("missing receipt claimed success")
 				}
-				if _, ok := r.ReadState(RunnerPrincipal{Runner: "other"}, q.OperationID); ok {
+				if _, ok := r.ToolState(RunnerPrincipal{Runner: "other"}, q.OperationID); ok {
 					t.Fatal("receipt leak")
 				}
 				if err := r.RecordRead(localRunner, q.OperationID, "succeeded"); err != nil {
 					t.Fatal("lost late receipt", err)
 				}
-				if state, ok := r.ReadState(localRunner, q.OperationID); !ok || state != "succeeded" {
+				if state, ok := r.ToolState(localRunner, q.OperationID); !ok || state != "succeeded" {
 					t.Fatal("receipt missing")
 				}
 				*now = now.Add(time.Hour)
@@ -222,7 +222,7 @@ func TestReadTurnConflict(t *testing.T) {
 				}
 				return
 			}
-			if _, err := r.ReserveRead(t.Context(), localRunner, q); err == nil {
+			if _, err := r.reserveRead(t.Context(), localRunner, q); err == nil {
 				t.Fatal("unsafe grant")
 			}
 		})
@@ -244,14 +244,14 @@ func TestReadTurnWaitForDelivery(t *testing.T) {
 		}
 		result := make(chan error, 1)
 		go func() {
-			_, readErr := r.ReserveRead(t.Context(), localRunner, ReadBinding{JobID: root.JobID, NodeID: root.NodeID, TurnID: grant.TurnID, CallID: "final", OperationID: root.JobID + "." + rand.Text()})
+			_, readErr := r.reserveRead(t.Context(), localRunner, ToolBinding{JobID: root.JobID, NodeID: root.NodeID, TurnID: grant.TurnID, CallID: "final", OperationID: root.JobID + "." + rand.Text()})
 			result <- readErr
 		}()
 		synctest.Wait()
 		if len(result) > 0 {
 			t.Fatal("runner reached the socket during the last response write")
 		}
-		turn.Finish(workerTerms(), "backend", "final")
+		turn.Finish(workerTerms(), "backend", "final", "catalog_read")
 		if err = <-result; err != nil {
 			t.Fatal(err)
 		}
@@ -262,7 +262,7 @@ func TestReadTurnConcurrentReceipts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, r, _, root, _ := setupRead(t)
 		q := proposeRead(t, m, root, "root")
-		if _, err := r.ReserveRead(t.Context(), localRunner, q); err != nil {
+		if _, err := r.reserveRead(t.Context(), localRunner, q); err != nil {
 			t.Fatal(err)
 		}
 		persist := make(chan struct{})
@@ -283,4 +283,38 @@ func TestReadTurnConcurrentReceipts(t *testing.T) {
 			t.Fatal("receipt written twice")
 		}
 	})
+}
+
+func (r *AgentRuns) reserveRead(ctx context.Context, p RunnerPrincipal, q ToolBinding) (time.Time, error) {
+	return r.ReserveTool(ctx, p, q, "catalog.read", nil)
+}
+
+func TestToolReviewTTLFromDelivery(t *testing.T) {
+	m, r, _, root, now := setupRead(t)
+	if err := r.EnableToolAuthorization(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	q := proposeRead(t, m, root, "root")
+	*now = now.Add(time.Second)
+	if _, err := r.reserveRead(t.Context(), localRunner, q); err == nil {
+		t.Fatal("proposal outlived review TTL")
+	}
+}
+
+func TestToolReviewConcurrentBootstrap(t *testing.T) {
+	s := NewSession("dev:ar_test.root", "backend", "")
+	var wins atomic.Int32
+	var group sync.WaitGroup
+	for range 32 {
+		group.Go(func() {
+			if s.RecordAgentBootstrap(10, "backend") {
+				wins.Add(1)
+			}
+		})
+	}
+	group.Wait()
+	snap := s.Snapshot()
+	if wins.Load() != 1 || snap.RequestCount != 1 || snap.BytesIn != 10 {
+		t.Fatal("multiple admissions", wins.Load(), snap.RequestCount, snap.BytesIn)
+	}
 }

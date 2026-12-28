@@ -92,7 +92,7 @@ type agentJob struct {
 	deadline, expiresAt time.Time
 	agentNode
 	nodes      []*agentNode
-	operations map[string]*readOperation
+	operations map[string]*toolOperation
 }
 
 // AgentRuns is process-local. No job, ticket or incarnation comes from history.
@@ -105,6 +105,7 @@ type AgentRuns struct {
 	slots          int
 	operationCount int
 	toolsEnabled   bool
+	toolTTL        time.Duration
 	withToolPolicy func([]string, string, string, func(uint64, uint64) error) error
 	epoch          func() uint64
 	withPolicy     func(func(uint64, uint64) error) error

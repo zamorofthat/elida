@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"elida/internal/approval"
 	"elida/internal/config"
 	"elida/internal/instruction"
 	"elida/internal/policy"
@@ -165,6 +166,9 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 
 	if err := p.initGovernance(); err != nil {
 		return nil, err
+	}
+	if cfg.AgentControls.Mode == "enforce" && p.policy != nil {
+		p.policy.SetMetadataOnlySessions(governedAgentID)
 	}
 	// Default telemetry to noop if not provided
 	if p.telemetry == nil {
@@ -594,7 +598,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer p.manager.TrackRequest(sess)()
 	var turn *session.ToolTurn
 	var deliveredOffer session.Terms
-	var serving, callID string
+	var serving string
+	var toolCall translate.ToolCall
 	if enforceTools && (agentSession || len(turnRefs) > 0) {
 		var ok bool
 		turn, ok = p.claimTurn(r, sess, turnRefs, originalBody, agentChat)
@@ -604,7 +609,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if turn != nil {
-			defer func() { turn.Finish(deliveredOffer, serving, callID) }()
+			defer func() { turn.Finish(deliveredOffer, serving, toolCall.ID, toolCall.Name) }()
 		}
 	}
 
@@ -637,7 +642,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if answeredFor != "" {
 		activityBackend = answeredFor
 	}
-	sess.TouchAndRecord(int64(len(requestBody)), activityBackend)
+	// A governed bootstrap may first return a human review challenge.
+	// Count it only once admission succeeds, before committing the offer.
+	governedBootstrap := governed && enforceTools && agentChat && turn == nil
+	if !governedBootstrap {
+		sess.TouchAndRecord(int64(len(requestBody)), activityBackend)
+	}
 	sess.ObserveUserAgent(r.Header.Get("User-Agent"))
 
 	// Check if session was killed
@@ -895,6 +905,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !p.admitInference(w, r, sess, authClient, clientModel, backend.Name, originalBody, review) {
 			return
 		}
+		if governedBootstrap && !sess.RecordAgentBootstrap(int64(len(requestBody)), activityBackend) {
+			http.Error(w, "bootstrap already admitted", http.StatusForbidden)
+			return
+		}
 		if guard != nil && !p.applyTerms(w, r, sess, guard, true) {
 			return
 		}
@@ -910,11 +924,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if tc.Definition {
 			continue
 		}
-		sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+		p.recordToolCall(sess, tc)
 	}
 
 	// Capture request body for capture-all mode (policy-independent)
-	if p.captureAll && p.captureBuffer != nil && len(requestBody) > 0 {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) && len(requestBody) > 0 {
 		p.captureBuffer.Capture(sess.ID, CapturedRequest{
 			Timestamp:   time.Now(),
 			Method:      r.Method,
@@ -1040,7 +1054,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.evaluatePolicy(sess, r.Method, r.URL.Path, requestBody, statusCode)
 	}
 	if turn != nil && guard != nil && guard.enforce && target.delivered && statusCode == 200 && r.Context().Err() == nil {
-		deliveredOffer, serving, callID = guard.offer, backend.Name, target.callID
+		deliveredOffer, serving, toolCall = guard.offer, backend.Name, target.toolCall
 	}
 
 	// Track TTS requests
@@ -1246,6 +1260,7 @@ func (p *Proxy) stripProxyCredentials(h http.Header) {
 		}
 	}
 	h.Del("X-Elida-API-Key")
+	h.Del(approval.Header)
 	values := h.Values("Authorization")
 	if len(values) == 0 || p.config == nil || !p.config.Proxy.Auth.Enabled {
 		return
@@ -1344,7 +1359,7 @@ type requestTarget struct {
 	route           *kvRoute
 	// A stream can be blocked or interrupted after a 200 has been sent.
 	delivered bool
-	callID    string
+	toolCall  translate.ToolCall
 }
 
 func (t *requestTarget) finishKV(status int) {
@@ -1453,7 +1468,7 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	// path. A clean transport EOF alone cannot complete an SSE bootstrap.
 	if opts, ok := req.Context().Value(agentChatKey{}).(agentChatOptions); ok && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if opts.toolTurn && resp.StatusCode == 200 {
-			defer target.observeRead(resp, opts)()
+			defer target.observeTool(resp, opts)()
 		} else if finish := sess.BeginAgentChat(); finish != nil {
 			translated, cross := resp.Body.(*translatedStream)
 			var events *translate.ChatStream
@@ -1540,7 +1555,7 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 	// Extract tool calls from response (when model decides to call tools)
 	if toolCalls := ExtractToolCallsFromResponse(responseBody); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			p.recordToolCall(sess, tc)
 		}
 		// Evaluate tool calls against tool call policy rules
 		if p.policy != nil {
@@ -1557,7 +1572,7 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 	}
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, string(responseBody), resp.StatusCode)
 		p.recordAssistantTurn(sess, string(responseBody), backend.Name)
 	}
@@ -1704,7 +1719,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	if p.policy != nil && len(responseBody) > 0 {
 		if toolCalls := streamedToolCalls(buffer.Bytes(), isSSE); len(toolCalls) > 0 {
 			for _, tc := range toolCalls {
-				sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+				p.recordToolCall(sess, tc)
 			}
 			policyToolCalls := proxyToolCallsToPolicyToolCalls(toolCalls)
 			if result := p.policy.EvaluateToolCalls(sess.ID, policyToolCalls); result != nil {
@@ -1723,7 +1738,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	sess.AddBytes(0, int64(len(responseBody)))
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseBody, resp.StatusCode)
 		p.recordAssistantTurn(sess, responseBody, backend.Name)
 	}
@@ -1892,13 +1907,13 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// evaluated after delivery, once the call fragments are available.
 	if calls := streamedToolCalls([]byte(reconstructed), isSSE); len(calls) > 0 {
 		for _, tc := range calls {
-			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			p.recordToolCall(sess, tc)
 		}
 		p.policy.EvaluateToolCalls(sess.ID, proxyToolCallsToPolicyToolCalls(calls))
 	}
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, reconstructed, resp.StatusCode)
 		p.recordStreamedAssistantTurn(sess, reply, reconstructed, backend.Name)
 	}
@@ -1960,7 +1975,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 			abortContent := joinChunks(chunks)
 			if toolCalls := streamedToolCalls([]byte(abortContent), isSSE); len(toolCalls) > 0 {
 				for _, tc := range toolCalls {
-					sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+					p.recordToolCall(sess, tc)
 				}
 			}
 			abortSnap := sess.Snapshot()
@@ -2018,7 +2033,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	responseContent := joinChunks(chunks)
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseContent, resp.StatusCode)
 		p.recordStreamedAssistantTurn(sess, reply, responseContent, backend.Name)
 	}
@@ -2027,7 +2042,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// to avoid mutating session state from a detached goroutine
 	if toolCalls := streamedToolCalls([]byte(responseContent), isSSE); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			p.recordToolCall(sess, tc)
 		}
 	}
 
@@ -2128,8 +2143,30 @@ func proxyToolCallsToPolicyToolCalls(toolCalls []ToolCallInfo) []policy.ToolCall
 	return result
 }
 
+// Internal session IDs are already client scoped. A client alias may
+// itself begin with ar_ without enrolling all its ordinary traffic.
+func governedAgentID(id string) bool {
+	if _, raw, scoped := strings.Cut(id, ":"); scoped {
+		id = raw
+	}
+	return strings.HasPrefix(id, session.AgentJobPrefix)
+}
+
+func (p *Proxy) privateAgent(id string) bool {
+	return p.config != nil && p.config.AgentControls.Mode == "enforce" && governedAgentID(id)
+}
+
+// Keep accounting and duplicate suppression. The original arguments still
+// reach policy evaluation, but never enter a governed session's turn history.
+func (p *Proxy) recordToolCall(s *session.Session, tc ToolCallInfo) {
+	if p.privateAgent(s.ID) {
+		tc.Arguments = ""
+	}
+	s.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+}
+
 func (p *Proxy) logResponse(sessionID string, body []byte) {
-	if p.config != nil && p.config.AgentControls.Mode == "enforce" && agentSessionID(sessionID) {
+	if p.privateAgent(sessionID) {
 		return
 	}
 	// Truncate for logging if too large
@@ -2147,7 +2184,7 @@ func (p *Proxy) logResponse(sessionID string, body []byte) {
 
 // logStreamingResponse logs an aggregated streaming response
 func (p *Proxy) logStreamingResponse(sessionID string, chunks []string, isSSE bool) {
-	if p.config != nil && p.config.AgentControls.Mode == "enforce" && agentSessionID(sessionID) {
+	if p.privateAgent(sessionID) {
 		return
 	}
 	// For SSE, extract meaningful content; for NDJSON, use raw data
@@ -2912,7 +2949,7 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 	// In capture-all mode the buffer holds every forwarded request in full;
 	// keep the fuller copy of each. This is a mid-session save, so the buffer
 	// is read, not emptied.
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		var all []storage.CapturedRequest
 		for _, c := range p.captureBuffer.PeekContent(sess.ID) {
 			all = append(all, storage.CapturedRequest{

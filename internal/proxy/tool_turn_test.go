@@ -77,6 +77,10 @@ func TestToolTurnDebugPrivacy(t *testing.T) {
 	p.logResponse(sid, []byte("private-arguments"))
 	p.logStreamingResponse(sid, []string{"data: private-text"}, true)
 	p.logResponse("ordinary", []byte("ordinary-preview"))
+	p.logResponse("ar_team:ordinary", []byte("named-preview"))
+	if !strings.Contains(buf.String(), "named-preview") {
+		t.Error("ordinary named client treated as an agent job")
+	}
 	if strings.Contains(buf.String(), "private-") || !strings.Contains(buf.String(), "ordinary-preview") {
 		t.Fatal("incorrect debug preview scope")
 	}

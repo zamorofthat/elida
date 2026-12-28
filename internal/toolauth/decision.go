@@ -3,7 +3,6 @@
 package toolauth
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json/v2"
@@ -18,11 +17,13 @@ import (
 const MaxBody = 16 << 10
 
 type Arguments struct {
-	ID string `json:"id"`
+	ID       string `json:"id,omitempty"`
+	Template string `json:"template,omitempty"`
+	Target   string `json:"target,omitempty"`
 }
 
 type Operation struct {
-	session.ReadBinding
+	session.ToolBinding
 	Tool      string    `json:"tool"`
 	Version   int       `json:"version"`
 	Schema    int       `json:"schema"`
@@ -36,6 +37,8 @@ var (
 	callPattern      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 )
 
+func ValidReviewID(id string) bool { return opaque.MatchString(id) }
+
 func ValidOperationID(id string) bool { return operationPattern.MatchString(id) }
 
 func BelongsTo(id, job string) bool {
@@ -45,13 +48,22 @@ func BelongsTo(id, job string) bool {
 
 func NewRead(job string, node session.NodeID, turn, call string) Operation {
 	return Operation{
-		ReadBinding: session.ReadBinding{JobID: job, NodeID: node, TurnID: turn, CallID: call, OperationID: job + "." + rand.Text()},
+		ToolBinding: session.ToolBinding{JobID: job, NodeID: node, TurnID: turn, CallID: call, OperationID: job + "." + rand.Text()},
 		Tool:        "catalog.read", Version: 1, Schema: 1, Target: "catalog", Arguments: Arguments{ID: "dependency-01"},
 	}
 }
 
+func NewDraft(job string, node session.NodeID, turn, call string) Operation {
+	return Operation{
+		ToolBinding: session.ToolBinding{JobID: job, NodeID: node, TurnID: turn, CallID: call, OperationID: job + "." + rand.Text()},
+		Tool:        "draft.create", Version: 1, Schema: 1, Target: "local-drafts", Arguments: Arguments{Template: "dependency-review-v1", Target: "local-drafts"},
+	}
+}
+
 func (o Operation) Valid() bool {
-	return o.Tool == "catalog.read" && o.Version == 1 && o.Schema == 1 && o.Target == "catalog" && o.Arguments.ID == "dependency-01" &&
+	read := o.Tool == "catalog.read" && o.Target == "catalog" && o.Arguments == (Arguments{ID: "dependency-01"})
+	draft := o.Tool == "draft.create" && o.Target == "local-drafts" && o.Arguments == (Arguments{Template: "dependency-review-v1", Target: "local-drafts"})
+	return (read || draft) && o.Version == 1 && o.Schema == 1 &&
 		BelongsTo(o.OperationID, o.JobID) && opaque.MatchString(string(o.NodeID)) && opaque.MatchString(o.TurnID) && callPattern.MatchString(o.CallID)
 }
 
@@ -72,7 +84,7 @@ type Decision struct {
 }
 
 // Binding covers the typed operation and this dispatch's nonce. All fields
-// are primitive values or fixed structs, with no maps or optional fields.
+// use fixed structs with canonical arguments and no maps.
 func (q Request) Binding() string {
 	raw, _ := json.Marshal(q)
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
@@ -83,15 +95,19 @@ type Receipt struct {
 	Outcome     string `json:"outcome"`
 }
 
-type Service struct{ Runs *session.AgentRuns }
-
-func (s *Service) Authorize(ctx context.Context, p session.RunnerPrincipal, op Operation) (Decision, error) {
-	if !op.Valid() {
-		return Decision{}, session.ErrToolDenied
+// Reject extra members even when their value is empty or null. The two
+// adapters have disjoint argument shapes.
+func (a *Arguments) UnmarshalJSON(data []byte) error {
+	var fields map[string]string
+	if json.Unmarshal(data, &fields) != nil {
+		return session.ErrToolDenied
 	}
-	until, err := s.Runs.ReserveRead(ctx, p, op.ReadBinding)
-	if err != nil {
-		return Decision{}, err
+	v := Arguments{ID: fields["id"], Template: fields["template"], Target: fields["target"]}
+	read := len(fields) == 1 && v.ID != ""
+	draft := len(fields) == 2 && v.Template != "" && v.Target != ""
+	if !read && !draft {
+		return session.ErrToolDenied
 	}
-	return Decision{OperationID: op.OperationID, NodeID: op.NodeID, Decision: "allow", ExpiresAt: until.UTC()}, nil
+	*a = v
+	return nil
 }

@@ -37,6 +37,7 @@ import (
 	"elida/internal/instruction"
 	"elida/internal/instructionstore"
 	"elida/internal/panel"
+	"elida/internal/pdp"
 	"elida/internal/policy"
 	"elida/internal/proxy"
 	"elida/internal/redaction"
@@ -44,6 +45,7 @@ import (
 	"elida/internal/session"
 	"elida/internal/storage"
 	"elida/internal/telemetry"
+	"elida/internal/toolauth"
 	"elida/internal/websocket"
 )
 
@@ -1474,11 +1476,16 @@ func (a *app) initListeners() error {
 		a.agentRuns.SetEventSink(a.sqliteStore.AppendAgentEvents)
 	}
 	if a.cfg.AgentControls.Mode == "enforce" {
-		if err = a.agentRuns.EnableToolAuthorization(); err != nil {
+		if err = a.agentRuns.EnableToolAuthorization(a.cfg.Approvals.EffectiveTTL()); err != nil {
 			return err
 		}
 	}
-	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, a.agentRuns, tokens)
+	toolPolicy, err := pdp.New(a.cfg.AgentControls.ToolPolicy)
+	if err != nil {
+		return err
+	}
+	service := toolauth.Service{Runs: a.agentRuns, Queue: a.approvals, Policy: toolPolicy, ReviewAll: a.cfg.Approvals.Requires(approval.ToolAction)}
+	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, service, tokens)
 	return err
 }
 

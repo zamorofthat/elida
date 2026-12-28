@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"time"
 
+	"elida/internal/approval"
 	"elida/internal/session"
 	"elida/internal/toolauth"
 )
@@ -40,7 +41,7 @@ func New(socket, token, job string, node session.NodeID, read func(context.Conte
 
 var errUnavailable = errors.New("runner authority unavailable")
 
-func (r *Runner) request(ctx context.Context, path string, q, reply any) error {
+func (r *Runner) request(ctx context.Context, path string, q, reply any, reviewID string) error {
 	method := "POST"
 	var body io.Reader
 	if q == nil {
@@ -58,6 +59,9 @@ func (r *Runner) request(ctx context.Context, path string, q, reply any) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+r.token)
 	req.Header.Set("Content-Type", "application/json")
+	if reviewID != "" {
+		req.Header.Set(approval.Header, reviewID)
+	}
 	resp, err := r.client.Do(req)
 	if err != nil {
 		return errUnavailable
@@ -65,6 +69,16 @@ func (r *Runner) request(ctx context.Context, path string, q, reply any) error {
 	defer func() { _ = resp.Body.Close() }()
 	if reply == nil && resp.StatusCode == 204 {
 		return nil
+	}
+	if auth, ok := q.(toolauth.Request); ok && resp.StatusCode == http.StatusForbidden && reviewID == "" {
+		var challenge struct {
+			Error string `json:"error"`
+			ID    string `json:"approval_id"`
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, toolauth.MaxBody+1))
+		if readErr == nil && len(data) <= toolauth.MaxBody && json.Unmarshal(data, &challenge, json.RejectUnknownMembers(true)) == nil && challenge.Error == "approval_required" && toolauth.ValidReviewID(challenge.ID) {
+			return &PendingReview{r, auth.Operation, challenge.ID}
+		}
 	}
 	if reply == nil || resp.StatusCode != 200 {
 		return errUnavailable
@@ -79,7 +93,7 @@ func (r *Runner) request(ctx context.Context, path string, q, reply any) error {
 func (r *Runner) Reserve(ctx context.Context, path string, body []byte) (session.ToolTurnGrant, error) {
 	q := session.ToolTurnRequest{JobID: r.job, NodeID: r.node, Method: "POST", Path: path, BodySHA256: fmt.Sprintf("%x", sha256.Sum256(body))}
 	var grant session.ToolTurnGrant
-	if r.request(ctx, "/v1/tool-turns", q, &grant) != nil || grant.TurnID == "" || !time.Now().Before(grant.ExpiresAt) {
+	if r.request(ctx, "/v1/tool-turns", q, &grant, "") != nil || grant.TurnID == "" || !time.Now().Before(grant.ExpiresAt) {
 		return session.ToolTurnGrant{}, errUnavailable
 	}
 	return grant, nil
@@ -88,13 +102,30 @@ func (r *Runner) Reserve(ctx context.Context, path string, body []byte) (session
 // Dispatch sends one fresh authorization immediately before the fixed read.
 // No retries, including after a lost receipt or an uncertain effect.
 func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.Receipt, error) {
-	if !op.Valid() || op.JobID != r.job || op.NodeID != r.node || r.read == nil {
+	return r.dispatch(ctx, op, "")
+}
+
+// PendingReview stays in the trusted runner. The worker receives no
+// handle and cannot substitute another operation when the runner retries.
+type PendingReview struct {
+	runner    *Runner
+	operation toolauth.Operation
+	id        string
+}
+
+func (*PendingReview) Error() string { return "approval required" }
+func (p *PendingReview) Retry(ctx context.Context) (toolauth.Receipt, error) {
+	return p.runner.dispatch(ctx, p.operation, p.id)
+}
+
+func (r *Runner) dispatch(ctx context.Context, op toolauth.Operation, id string) (toolauth.Receipt, error) {
+	if !op.Valid() || op.Tool != "catalog.read" || op.JobID != r.job || op.NodeID != r.node || r.read == nil {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	q := toolauth.Request{Operation: op, Nonce: rand.Text()}
 	var d toolauth.Decision
 	deadline := time.Now().Add(2 * time.Second)
-	if err := r.request(ctx, "/v1/tool-operations/authorize", q, &d); err != nil {
+	if err := r.request(ctx, "/v1/tool-operations/authorize", q, &d, id); err != nil {
 		return toolauth.Receipt{}, err
 	}
 	now := time.Now()
@@ -114,12 +145,12 @@ func (r *Runner) Record(ctx context.Context, receipt toolauth.Receipt) error {
 	if !toolauth.BelongsTo(receipt.OperationID, r.job) {
 		return session.ErrToolDenied
 	}
-	return r.request(ctx, "/v1/tool-operations/receipt", receipt, nil)
+	return r.request(ctx, "/v1/tool-operations/receipt", receipt, nil, "")
 }
 
 func (r *Runner) Lookup(ctx context.Context, id string) (toolauth.Receipt, error) {
 	var receipt toolauth.Receipt
-	if !toolauth.BelongsTo(id, r.job) || r.request(ctx, "/v1/tool-operations/"+id, nil, &receipt) != nil || receipt.OperationID != id {
+	if !toolauth.BelongsTo(id, r.job) || r.request(ctx, "/v1/tool-operations/"+id, nil, &receipt, "") != nil || receipt.OperationID != id {
 		return toolauth.Receipt{}, errUnavailable
 	}
 	return receipt, nil

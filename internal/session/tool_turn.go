@@ -45,14 +45,18 @@ type ToolTurn struct {
 	revision                 uint64
 	claimed, finished, spent bool
 	ready                    chan struct{}
-	callID, backend          string
+	callID, backend, tool    string
+	reviewID, operationID    string
+	reviewBinding            [32]byte
+	cancelReview             func(string)
+	evaluating               bool
 }
 
 // Keep the in-flight marker until the proxy exits, including across
 // policy reloads. Old completions can only release their own marker.
 func (n *agentNode) invalidateTurn() {
 	if t := n.turn; t != nil {
-		t.spent = true
+		t.retire()
 		if t.ready != nil {
 			close(t.ready)
 			t.ready = nil
@@ -63,10 +67,11 @@ func (n *agentNode) invalidateTurn() {
 	}
 }
 
-func (r *AgentRuns) EnableToolAuthorization() error {
-	if r.withPolicy == nil || r.withToolPolicy == nil || r.sink == nil {
+func (r *AgentRuns) EnableToolAuthorization(ttl time.Duration) error {
+	if ttl <= 0 || r.withPolicy == nil || r.withToolPolicy == nil || r.sink == nil {
 		return ErrToolUnavailable
 	}
+	r.toolTTL = ttl
 	r.toolsEnabled = true
 	return nil
 }
@@ -75,7 +80,7 @@ func (r *AgentRuns) ToolsEnabled() bool { return r != nil && r.toolsEnabled }
 
 // commitIfLive pins the worker and every ancestor until the local transition
 // commits. Caller holds r.mu. The callback must never perform I/O.
-func (r *AgentRuns) commitIfLive(ctx context.Context, j *agentJob, n *agentNode, dispatch bool, commit func(uint64, time.Time) error) error {
+func (r *AgentRuns) commitIfLive(ctx context.Context, j *agentJob, n *agentNode, tool string, commit func(uint64, time.Time) error) error {
 	if n == nil || n.closed || !r.ToolsEnabled() {
 		return ErrToolDenied
 	}
@@ -84,7 +89,7 @@ func (r *AgentRuns) commitIfLive(ctx context.Context, j *agentJob, n *agentNode,
 	epoch := r.epoch()
 	var ids []string
 	for a := n; a != nil; a = a.parent {
-		if dispatch {
+		if tool != "" {
 			ids = append(ids, a.sessionID)
 		}
 		s := r.store.sessions[a.sessionID]
@@ -93,7 +98,7 @@ func (r *AgentRuns) commitIfLive(ctx context.Context, j *agentJob, n *agentNode,
 		}
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		if a.scope&readCatalog == 0 || !a.valid(s, j.initiator.Client, epoch) {
+		if a.scope == 0 || tool != "" && a.scope&toolScope(tool) == 0 || !a.valid(s, j.initiator.Client, epoch) {
 			return ErrToolDenied
 		}
 	}
@@ -104,7 +109,10 @@ func (r *AgentRuns) commitIfLive(ctx context.Context, j *agentJob, n *agentNode,
 		}
 		return commit(revision, now)
 	}
-	if dispatch {
+	if tool != "" {
+		if tool == "draft.create" {
+			return r.withToolPolicy(ids, "draft_create", `{"template":"dependency-review-v1","target":"local-drafts"}`, check)
+		}
 		return r.withToolPolicy(ids, "catalog_read", `{"id":"dependency-01"}`, check)
 	}
 	return r.guard(check)
@@ -119,12 +127,13 @@ func (r *AgentRuns) ReserveToolTurn(ctx context.Context, p RunnerPrincipal, q To
 	}
 	n, _ := j.find(q.NodeID, "")
 	var grant ToolTurnGrant
-	err := r.commitIfLive(ctx, j, n, false, func(rev uint64, now time.Time) error {
+	err := r.commitIfLive(ctx, j, n, "", func(rev uint64, now time.Time) error {
 		r.updateRevision(n, rev)
 		if old := n.turn; old != nil && !old.finished && (old.claimed || now.Before(old.grant.ExpiresAt)) {
 			n.invalidateTurn()
 			return ErrToolConflict
 		}
+		n.invalidateTurn()
 		grant = ToolTurnGrant{TurnID: rand.Text(), ExpiresAt: now.Add(30 * time.Second)}
 		if j.expiresAt.Before(grant.ExpiresAt) {
 			grant.ExpiresAt = j.expiresAt
@@ -191,7 +200,7 @@ func (m *Manager) ClaimToolTurn(s *Session, ref, method, path string, body []byt
 		return nil, false
 	}
 	t := n.turn
-	if err := r.commitIfLive(context.Background(), j, n, false, func(rev uint64, now time.Time) error {
+	if err := r.commitIfLive(context.Background(), j, n, "", func(rev uint64, now time.Time) error {
 		if t.revision != rev || t.claimed || t.spent || !now.Before(t.grant.ExpiresAt) || ref != t.grant.TurnID ||
 			t.req.Method != method || t.req.Path != path || t.req.BodySHA256 != hash {
 			return ErrToolDenied
@@ -208,7 +217,7 @@ func (m *Manager) ClaimToolTurn(s *Session, ref, method, path string, body []byt
 
 // Finish publishes at most one candidate after successful response delivery.
 // An empty call ID, a narrower offer or any prior invalidation retires it.
-func (t *ToolTurn) Finish(offer Terms, backend, callID string) {
+func (t *ToolTurn) Finish(offer Terms, backend, callID, wire string) {
 	r := t.runs
 	r.mu.Lock()
 	defer r.unlock()
@@ -225,12 +234,18 @@ func (t *ToolTurn) Finish(offer Terms, backend, callID string) {
 		close(t.ready)
 		t.ready = nil
 	}
-	if t.spent || len(callID) > 128 || callID == "" || backend == "" || offer.Tools["catalog_read"] != catalogFingerprint {
+	switch {
+	case wire == "catalog_read" && offer.Tools[wire] == catalogFingerprint:
+		t.tool = "catalog.read"
+	case wire == "draft_create" && offer.Tools[wire] == draftFingerprint:
+		t.tool = "draft.create"
+	}
+	if t.spent || len(callID) > 128 || callID == "" || backend == "" || n.scope&toolScope(t.tool) == 0 {
 		n.turn = nil
 		return
 	}
 	t.callID, t.backend = callID, backend
-	t.grant.ExpiresAt = r.now().Add(5 * time.Minute)
+	t.grant.ExpiresAt = r.now().Add(r.toolTTL)
 	if j.expiresAt.Before(t.grant.ExpiresAt) {
 		t.grant.ExpiresAt = j.expiresAt
 	}

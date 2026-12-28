@@ -27,6 +27,11 @@ import (
 // provider, customer data or credentials are used.
 func enterpriseToken(t *testing.T, a *app, subject, role string) string {
 	t.Helper()
+	return enterpriseTokens(t, a, map[string]string{subject: role})(subject)
+}
+
+func enterpriseTokens(t *testing.T, a *app, roles map[string]string) func(string) string {
+	t.Helper()
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +45,7 @@ func enterpriseToken(t *testing.T, a *app, subject, role string) string {
 	})
 	issuer := httptest.NewTLSServer(mux)
 	t.Cleanup(issuer.Close)
-	a.cfg.Control.Auth = config.ControlAuthConfig{Enabled: true, OIDC: identity.Config{Enabled: true, Issuer: issuer.URL, ClientID: "elida", SubjectRoles: map[string]string{subject: role}}}
+	a.cfg.Control.Auth = config.ControlAuthConfig{Enabled: true, OIDC: identity.Config{Enabled: true, Issuer: issuer.URL, ClientID: "elida", SubjectRoles: roles}}
 	// This non-parallel test scopes trust in the test CA to discovery. The
 	// verifier retains that transport for JWKS refresh.
 	old := http.DefaultTransport
@@ -53,20 +58,22 @@ func enterpriseToken(t *testing.T, a *app, subject, role string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
-	raw, err := json.Marshal(map[string]any{"iss": issuer.URL, "aud": "elida", "sub": subject, "iat": now.Unix(), "exp": now.Add(time.Minute).Unix()})
-	if err != nil {
-		t.Fatal(err)
+	return func(subject string) string {
+		now := time.Now()
+		raw, err := json.Marshal(map[string]any{"iss": issuer.URL, "aud": "elida", "sub": subject, "iat": now.Unix(), "exp": now.Add(time.Minute).Unix()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed, err := signer.Sign(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := signed.CompactSerialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
 	}
-	signed, err := signer.Sign(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	token, err := signed.CompactSerialize()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return token
 }
 
 func TestEnterpriseFleetToHumanReview(t *testing.T) {

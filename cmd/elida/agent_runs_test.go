@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -15,7 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"elida/internal/approval"
 	"elida/internal/config"
+	"elida/internal/pdp"
 	"elida/internal/policy"
 	"elida/internal/session"
 	"elida/internal/toolauth"
@@ -23,12 +26,17 @@ import (
 )
 
 func TestAgentRunEndToEnd(t *testing.T) {
-	for _, mode := range []string{"observe", "enforce"} {
+	for _, mode := range []string{"observe", "enforce", "review", "both"} {
 		t.Run(mode, func(t *testing.T) { agentRunEndToEnd(t, mode) })
 	}
 }
 
 func agentRunEndToEnd(t *testing.T, mode string) {
+	both := mode == "both"
+	review := mode == "review" || both
+	if review {
+		mode = "enforce"
+	}
 	dir, dirErr := os.MkdirTemp("/tmp", "elida-test-")
 	if dirErr != nil {
 		t.Fatal(dirErr)
@@ -54,7 +62,20 @@ func agentRunEndToEnd(t *testing.T, mode string) {
 	a.cfg.AgentControls = config.AgentControlsConfig{Mode: mode, Socket: filepath.Join(dir, "runner.sock"), Runners: []config.AgentRunner{
 		{Name: "local", Client: "dev", TokenEnv: "TEST_RUNNER", Operators: []string{"alice"}, Profiles: []string{"supervisor"}},
 	}}
-	operator := enterpriseToken(t, a, "alice", "operator")
+	if review {
+		a.cfg.Approvals.Enabled = true
+		if both {
+			a.cfg.Approvals.Actions = []string{"inference"}
+			a.cfg.Failover.Enabled = false
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"result":{"decision":"require_approval","revision":"test"}}`)
+		}))
+		defer srv.Close()
+		a.cfg.AgentControls.ToolPolicy = pdp.Config{Enabled: true, Endpoint: srv.URL}
+	}
+	token := enterpriseTokens(t, a, map[string]string{"alice": "operator", "bob": "approver"})
+	operator := token("alice")
 	a.initSessionStore()
 	a.cfg.Storage.Path = filepath.Join(dir, "runs.db")
 	a.initSQLiteStorage()
@@ -97,6 +118,25 @@ func agentRunEndToEnd(t *testing.T, mode string) {
 		t.Fatal("ticket issuance", w.Code)
 	}
 
+	do := func(method, url string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, url, nil)
+		req.Header.Set("Authorization", "Bearer "+token("bob"))
+		result := httptest.NewRecorder()
+		a.controlHandler.ServeHTTP(result, req)
+		return result
+	}
+	inferenceApproval := func(rec *httptest.ResponseRecorder) string {
+		t.Helper()
+		var challenge map[string]string
+		if rec.Code != 403 || json.Unmarshal(rec.Body.Bytes(), &challenge) != nil || challenge["error"] != "approval_required" {
+			t.Fatalf("inference challenge: %d", rec.Code)
+		}
+		id := challenge["approval_id"]
+		if do("POST", "/control/approvals/"+id+"/approve").Code != 200 {
+			t.Fatal("inference review")
+		}
+		return id
+	}
 	chat := func(id, model, tools string) {
 		t.Helper()
 		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"tools":[` + tools + `]}`
@@ -106,6 +146,14 @@ func agentRunEndToEnd(t *testing.T, mode string) {
 		req.Header.Set("X-Elida-Agent-Parent", "fake")
 		rec := httptest.NewRecorder()
 		a.proxyHandler.ServeHTTP(rec, req)
+		if both {
+			retry := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+			retry.Header.Set("X-Elida-API-Key", "proxy-key")
+			retry.Header.Set("X-Session-ID", id)
+			retry.Header.Set(approval.Header, inferenceApproval(rec))
+			rec = httptest.NewRecorder()
+			a.proxyHandler.ServeHTTP(rec, retry)
+		}
 		if rec.Code != 200 {
 			t.Fatal("chat", rec.Code)
 		}
@@ -206,6 +254,20 @@ func agentRunEndToEnd(t *testing.T, mode string) {
 			req.Header.Set("X-Elida-Agent-Turn", turn.TurnID)
 			rec := httptest.NewRecorder()
 			a.proxyHandler.ServeHTTP(rec, req)
+			if both {
+				handle := inferenceApproval(rec)
+				turn, reserveErr = runner.Reserve(t.Context(), path, []byte(payload))
+				if reserveErr != nil {
+					t.Fatal(reserveErr)
+				}
+				retry := httptest.NewRequest("POST", path, strings.NewReader(payload))
+				retry.Header.Set("X-Session-ID", childID)
+				retry.Header.Set("X-Elida-API-Key", "proxy-key")
+				retry.Header.Set("X-Elida-Agent-Turn", turn.TurnID)
+				retry.Header.Set(approval.Header, handle)
+				rec = httptest.NewRecorder()
+				a.proxyHandler.ServeHTTP(rec, retry)
+			}
 			if rec.Code != 200 {
 				t.Fatal("governed chat", rec.Code)
 			}
@@ -217,11 +279,35 @@ func agentRunEndToEnd(t *testing.T, mode string) {
 				}
 			}
 			_, dispatchErr := runner.Dispatch(t.Context(), toolauth.NewRead(grant.JobID, second.NodeID, turn.TurnID, "verified_call"))
+			if review && i < 2 {
+				var pending *toolrunner.PendingReview
+				if !errors.As(dispatchErr, &pending) || reads != i {
+					t.Fatal("read bypassed review", dispatchErr)
+				}
+				var list []approval.Record
+				reviews := do("GET", "/control/approvals")
+				if reviews.Code != 200 || json.Unmarshal(reviews.Body.Bytes(), &list) != nil || len(list) != 1 || list[0].Tool != "catalog.read" || list[0].Subject != "oidc:alice" || list[0].Runner != "local" {
+					t.Fatal("missing tool review")
+				}
+				if !strings.Contains(reviews.Body.String(), string(first.NodeID)+"/"+string(second.NodeID)) || !strings.Contains(reviews.Body.String(), "local_revision") || !strings.Contains(reviews.Body.String(), `"external_revision":"test"`) {
+					t.Fatal("review lacks ancestry or policy revisions")
+				}
+				if do("POST", "/control/approvals/"+list[0].ID+"/approve").Code != 200 || reads != i {
+					t.Fatal("review dispatched")
+				}
+				_, dispatchErr = pending.Retry(t.Context())
+				if _, retryErr := pending.Retry(t.Context()); retryErr == nil {
+					t.Fatal("approval replayed")
+				}
+			}
 			if (dispatchErr == nil) != (i < 2) || reads != min(i+1, 2) {
 				t.Fatalf("turn %d got %d reads, err %v", i, reads, dispatchErr)
 			}
 		}
 		wantEvents = "registered," + strings.Repeat("read_intent,read_authorized,read_succeeded,", 2) + "read_intent,read_denied,closed"
+		if review {
+			wantEvents = strings.Replace(wantEvents, "read_intent,read_denied,closed", "closed", 1)
+		}
 	}
 	// An audit interval invalidates existing bindings even with no intervening chats.
 	a.policyEngine.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"elida/internal/policy"
 	"elida/internal/runnerapi"
@@ -40,11 +41,11 @@ func readFixture(t *testing.T, runs *session.AgentRuns, n session.NodeView) (*to
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	runs.SetEventSink(store.AppendAgentEvents)
-	if err = runs.EnableToolAuthorization(); err != nil {
+	if err = runs.EnableToolAuthorization(5 * time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	socket := filepath.Join(dir, "runner.sock")
-	server, err := runnerapi.Listen(socket, runs, map[string]string{"local": "runner-key"})
+	server, err := runnerapi.Listen(socket, toolauth.Service{Runs: runs}, map[string]string{"local": "runner-key"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,7 @@ func TestToolTurnDispatch(t *testing.T) {
 			}
 			p.router.GetDefaultBackend().Transport.RegisterProtocol("http", burstTransport(func(r *http.Request) (*http.Response, error) {
 				_ = r.Body.Close()
-				for _, k := range []string{"X-Session-ID", "X-Elida-Agent-Turn", "X-Elida-API-Key"} {
+				for _, k := range []string{"X-Session-ID", "X-Elida-Agent-Turn", "X-Elida-API-Key", "X-Elida-Approval-ID"} {
 					if r.Header.Get(k) != "" {
 						t.Errorf("leaked %s", k)
 					}
@@ -133,6 +134,7 @@ func TestToolTurnDispatch(t *testing.T) {
 				payload += " "
 			}
 			req := request(payload, grant.TurnID)
+			req.Header.Set("X-Elida-Approval-ID", "private")
 			if mode == "interrupted" {
 				p.ServeHTTP(&failedAgentWriter{httptest.NewRecorder()}, req)
 			} else {
@@ -267,5 +269,39 @@ func TestToolTurnTranslatedWinner(t *testing.T) {
 				t.Fatal("unauthorized fallback")
 			}
 		})
+	}
+}
+
+func TestToolTurnCapturePrivacy(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		p, _, _ := stickyPair(t)
+		p.captureAll = true
+		p.captureBuffer = NewCaptureBuffer(1<<16, 10)
+		payload, reply, media := catalogBody, catalogReply, "application/json"
+		if stream {
+			payload = strings.Replace(payload, "{", `{"stream":true,`, 1)
+			reply, media = catalogStream, "text/event-stream"
+		}
+		payload = strings.Replace(payload, `"content":"read"`, `"content":"private-marker"`, 1)
+		reply = strings.Replace(reply, "dependency-01", "private-marker", 1)
+		p.router.GetDefaultBackend().Transport.RegisterProtocol("http", burstTransport(func(r *http.Request) (*http.Response, error) {
+			_ = r.Body.Close()
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {media}}, Request: r, Body: io.NopCloser(strings.NewReader(reply))}, nil
+		}))
+		_, node, _ := startToolRun(t, p, "/v1/chat/completions", payload)
+		sid := session.NamedSessionID("alice", node.JobID+".reader", "")
+		if got := p.captureBuffer.PeekContent(sid); len(got) != 0 {
+			t.Error("private chat in capture output")
+		}
+		s, _ := p.manager.Get(sid)
+		snap := s.Snapshot()
+		for _, call := range snap.ToolCallHistory {
+			if len(call.Arguments) > 0 {
+				t.Error("tool arguments in session history")
+			}
+		}
+		if snap.ToolCalls == 0 {
+			t.Error("lost tool accounting")
+		}
 	}
 }

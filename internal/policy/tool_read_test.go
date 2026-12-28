@@ -39,3 +39,27 @@ func TestToolReadPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestToolPolicyMetadataOnly(t *testing.T) {
+	cfg := Config{Enabled: true, Mode: "enforce", CaptureContent: true, Rules: []Rule{
+		{Name: "inspect", Type: RuleTypeToolArgumentPattern, Patterns: []string{"private-marker"}, Action: "block"},
+	}}
+	engine := NewEngine(cfg)
+	engine.SetMetadataOnlySessions(func(id string) bool { return id == "worker" })
+	engine.ReloadConfig(cfg)
+	for _, id := range []string{"worker", "ordinary"} {
+		result := engine.EvaluateToolCalls(id, []ToolCall{{Name: "catalog_read", Arguments: "private-marker"}})
+		if result == nil || !result.ShouldBlock || len(result.Violations) != 1 {
+			t.Fatal("lost detection", id)
+		}
+		if (result.Violations[0].MatchedText == "private-marker") != (id == "ordinary") {
+			t.Fatal("match exposure", id)
+		}
+		engine.CaptureRequest(id, CapturedRequest{RequestBody: "private-marker"})
+		engine.UpdateLastCaptureWithResponseAndStatus(id, "private-marker", 200)
+		flagged := engine.GetFlaggedSession(id)
+		if flagged == nil || (len(flagged.CapturedContent) > 0) != (id == "ordinary") {
+			t.Fatal("unexpected capture", id)
+		}
+	}
+}

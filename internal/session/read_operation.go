@@ -6,9 +6,8 @@ import (
 	"time"
 )
 
-// ReadBinding refers to a single catalog.read v1 proposal. The adapter,
-// schema and destination are fixed for this pilot.
-type ReadBinding struct {
+// ToolBinding identifies one proposal and its runner-assigned operation.
+type ToolBinding struct {
 	JobID       string `json:"job_id"`
 	NodeID      NodeID `json:"node_id"`
 	TurnID      string `json:"turn_id"`
@@ -16,61 +15,107 @@ type ReadBinding struct {
 	OperationID string `json:"operation_id"`
 }
 
-type readOperation struct {
+type toolOperation struct {
+	tool    string
 	node    *agentNode
 	state   string
 	writing *receiptWrite
 }
 
-func (r *AgentRuns) readEvent(j *agentJob, n *agentNode, id, kind string) AgentEvent {
-	e := r.newEvent(j, n, kind, "catalog.read")
+func (r *AgentRuns) toolEvent(j *agentJob, op *toolOperation, id, kind string) AgentEvent {
+	prefix := "read_"
+	if op.tool == "draft.create" {
+		prefix = "draft_"
+	}
+	e := r.newEvent(j, op.node, prefix+kind, op.tool)
 	e.OperationID = id
 	return e
 }
 
-// Claim the operation ID and proposal together, then drop all locks before
-// recording intent. A failed or uncertain attempt burns both identifiers.
-func (r *AgentRuns) beginRead(ctx context.Context, p RunnerPrincipal, q ReadBinding) (*ToolTurn, AgentEvent, error) {
+func toolScope(tool string) capabilities {
+	switch tool {
+	case "catalog.read":
+		return readCatalog
+	case "draft.create":
+		return reviewDraft
+	}
+	return 0
+}
+
+// visitTool pins the exact proposal and its entire delegation chain. The
+// callback is local only. Re-enter after remote policy and after the audit write.
+func (r *AgentRuns) visitTool(ctx context.Context, p RunnerPrincipal, q ToolBinding, tool string, preflight bool, visit func(*agentJob, *agentNode, *ToolTurn) error) error {
 	r.mu.Lock()
 	defer r.unlock()
 	j := r.runnerJobLocked(p.Runner, q.JobID)
-	if j == nil || !r.ToolsEnabled() || !strings.HasPrefix(q.OperationID, j.id+".") {
-		return nil, AgentEvent{}, ErrToolDenied
-	}
-	if j.operations[q.OperationID] != nil {
-		return nil, AgentEvent{}, ErrToolConflict
+	if j == nil || toolScope(tool) == 0 || !strings.HasPrefix(q.OperationID, j.id+".") {
+		return ErrToolDenied
 	}
 	n, _ := j.find(q.NodeID, "")
 	if n == nil || n.turn == nil {
-		return nil, AgentEvent{}, ErrToolDenied
+		return ErrToolDenied
 	}
 	t := n.turn
-	var intent AgentEvent
-	err := r.commitIfLive(ctx, j, n, false, func(rev uint64, now time.Time) error {
-		if t.grant.TurnID != q.TurnID || !t.finished || t.backend == "" || t.callID == "" || t.callID != q.CallID || rev != t.revision || !now.Before(t.grant.ExpiresAt) {
+	// Plain reads record their intent before the existing final risk check.
+	// Policy consultations and review requests must pass that check up front.
+	policyTool := ""
+	if preflight {
+		policyTool = tool
+	}
+	return r.commitIfLive(ctx, j, n, policyTool, func(rev uint64, now time.Time) error {
+		if t.grant.TurnID != q.TurnID || !t.finished || t.backend == "" || t.callID == "" || t.callID != q.CallID || t.tool != tool || rev != t.revision || !now.Before(t.grant.ExpiresAt) {
 			return ErrToolDenied
 		}
-		if t.spent {
+		if t.spent || t.operationID != "" && t.operationID != q.OperationID {
 			return ErrToolConflict
 		}
-		if len(j.operations) >= 1024 || r.operationCount >= 16384 {
-			return ErrToolUnavailable
+		if existing := j.operations[q.OperationID]; existing != nil && (t.operationID != q.OperationID || existing.state != "review") {
+			return ErrToolConflict
+		}
+		return visit(j, n, t)
+	})
+}
+
+// Lock order is registry, store, sessions, policy, queue. Only the review
+// check and consume touch the queue. No remote I/O runs under these locks.
+func (r *AgentRuns) beginTool(ctx context.Context, p RunnerPrincipal, q ToolBinding, tool string, gate ToolGate) (*ToolTurn, AgentEvent, error) {
+	var turn *ToolTurn
+	var intent AgentEvent
+	err := r.visitTool(ctx, p, q, tool, gate.Required, func(j *agentJob, n *agentNode, t *ToolTurn) error {
+		op := j.operations[q.OperationID]
+		if op == nil {
+			if len(j.operations) >= 1024 || r.operationCount >= 16384 {
+				return ErrToolUnavailable
+			}
+			op = &toolOperation{node: n, tool: tool}
+		}
+		if err := t.checkReview(gate); err != nil {
+			return err
 		}
 		if j.operations == nil {
-			j.operations = make(map[string]*readOperation)
+			j.operations = make(map[string]*toolOperation)
+		}
+		if j.operations[q.OperationID] == nil {
+			j.operations[q.OperationID] = op
+			r.operationCount++
+			t.operationID = q.OperationID
+		}
+		if t.reviewID != "" && gate.ID == "" {
+			op.state = "review"
+			return &ReviewRequired{ID: t.reviewID}
 		}
 		t.spent = true
-		j.operations[q.OperationID] = &readOperation{node: n, state: "pending"}
-		r.operationCount++
-		intent = r.readEvent(j, n, q.OperationID, "read_intent")
+		turn = t
+		op.state = "pending"
+		intent = r.toolEvent(j, op, q.OperationID, "intent")
 		return nil
 	})
-	return t, intent, err
+	return turn, intent, err
 }
 
 // An HTTP client can receive the final bytes before ServeHTTP returns.
 // Wait outside the registry only for this runner's exact in-flight turn.
-func (r *AgentRuns) delivering(p RunnerPrincipal, q ReadBinding) <-chan struct{} {
+func (r *AgentRuns) delivering(p RunnerPrincipal, q ToolBinding) <-chan struct{} {
 	r.mu.Lock()
 	defer r.unlock()
 	j := r.runnerJobLocked(p.Runner, q.JobID)
@@ -83,7 +128,7 @@ func (r *AgentRuns) delivering(p RunnerPrincipal, q ReadBinding) <-chan struct{}
 	return nil
 }
 
-func (r *AgentRuns) ReserveRead(ctx context.Context, p RunnerPrincipal, q ReadBinding) (time.Time, error) {
+func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBinding, tool string, evaluate func(context.Context, ToolFacts) (ToolGate, error)) (time.Time, error) {
 	deadline := r.now().Add(2 * time.Second)
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -94,7 +139,35 @@ func (r *AgentRuns) ReserveRead(ctx context.Context, p RunnerPrincipal, q ReadBi
 			return time.Time{}, ErrToolUnavailable
 		}
 	}
-	t, intent, err := r.beginRead(ctx, p, q)
+	var gate ToolGate
+	if evaluate != nil {
+		var facts ToolFacts
+		var checking *ToolTurn
+		if err := r.visitTool(ctx, p, q, tool, true, func(j *agentJob, n *agentNode, t *ToolTurn) error {
+			// Only one policy evaluation can be in flight per proposal.
+			// A conflicting reply cannot race another attempt's intent write.
+			if t.evaluating {
+				return ErrToolConflict
+			}
+			t.evaluating = true
+			checking = t
+			facts = r.toolFacts(j, n, t)
+			return nil
+		}); err != nil {
+			return time.Time{}, err
+		}
+		defer func() {
+			r.mu.Lock()
+			checking.evaluating = false
+			r.unlock()
+		}()
+		result, policyErr := evaluate(ctx, facts)
+		if policyErr != nil {
+			return time.Time{}, policyErr
+		}
+		gate = result
+	}
+	t, intent, err := r.beginTool(ctx, p, q, tool, gate)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -109,26 +182,31 @@ func (r *AgentRuns) ReserveRead(ctx context.Context, p RunnerPrincipal, q ReadBi
 	}
 	op := j.operations[q.OperationID]
 	if err == nil {
-		err = r.commitIfLive(ctx, j, op.node, true, func(rev uint64, now time.Time) error {
+		err = r.commitIfLive(ctx, j, op.node, tool, func(rev uint64, now time.Time) error {
 			if op.node.turn != t || t.revision != rev || !now.Before(t.grant.ExpiresAt) || !now.Before(deadline) {
 				return ErrToolDenied
 			}
 			if t.grant.ExpiresAt.Before(deadline) {
 				deadline = t.grant.ExpiresAt
 			}
+			if t.reviewID != "" && !gate.Approved(true) {
+				return ErrToolDenied
+			}
+			t.cancelReview = nil
 			op.state = "committing"
 			return nil
 		})
 	}
 	if err != nil {
+		t.retire()
 		op.state = "denied"
-		r.events = append(r.events, r.readEvent(j, op.node, q.OperationID, "read_denied"))
+		r.events = append(r.events, r.toolEvent(j, op, q.OperationID, "denied"))
 		r.unlock()
 		return time.Time{}, err
 	}
 	// The local reservation won. Withhold the reply until the audit write
 	// succeeds. Never let a receipt race an unconfirmed reservation.
-	event := r.readEvent(j, op.node, q.OperationID, "read_authorized")
+	event := r.toolEvent(j, op, q.OperationID, "authorized")
 	r.unlock()
 	err = r.sink([]AgentEvent{event})
 	r.mu.Lock()
@@ -141,7 +219,7 @@ func (r *AgentRuns) ReserveRead(ctx context.Context, p RunnerPrincipal, q ReadBi
 	return deadline, nil
 }
 
-func (r *AgentRuns) readOperation(p RunnerPrincipal, id string) (*agentJob, *readOperation) {
+func (r *AgentRuns) toolOperation(p RunnerPrincipal, id string) (*agentJob, *toolOperation) {
 	jobID, _, _ := strings.Cut(id, ".")
 	j := r.runnerJobLocked(p.Runner, jobID)
 	if j == nil {
@@ -150,16 +228,16 @@ func (r *AgentRuns) readOperation(p RunnerPrincipal, id string) (*agentJob, *rea
 	return j, j.operations[id]
 }
 
-// ReadState never returns authority. Without a terminal receipt the actual
+// ToolState never returns authority. Without a terminal receipt the actual
 // result remains unknown, including after a lost authorization response.
-func (r *AgentRuns) ReadState(p RunnerPrincipal, id string) (string, bool) {
+func (r *AgentRuns) ToolState(p RunnerPrincipal, id string) (string, bool) {
 	r.mu.Lock()
 	defer r.unlock()
-	_, op := r.readOperation(p, id)
+	_, op := r.toolOperation(p, id)
 	if op == nil {
 		return "", false
 	}
-	if op.state == "authorized" || op.state == "pending" || op.state == "committing" {
+	if op.state == "review" || op.state == "authorized" || op.state == "pending" || op.state == "committing" {
 		return "unknown", true
 	}
 	return op.state, true
@@ -178,8 +256,8 @@ func (r *AgentRuns) RecordRead(p RunnerPrincipal, id, outcome string) error {
 		return ErrToolDenied
 	}
 	r.mu.Lock()
-	j, op := r.readOperation(p, id)
-	if op == nil {
+	j, op := r.toolOperation(p, id)
+	if op == nil || op.tool != "catalog.read" {
 		r.unlock()
 		return ErrToolDenied
 	}
@@ -201,7 +279,7 @@ func (r *AgentRuns) RecordRead(p RunnerPrincipal, id, outcome string) error {
 	}
 	pending := &receiptWrite{outcome: outcome, done: make(chan struct{})}
 	op.writing = pending
-	e := r.readEvent(j, op.node, id, "read_"+outcome)
+	e := r.toolEvent(j, op, id, outcome)
 	r.unlock()
 	err := r.sink([]AgentEvent{e})
 	r.mu.Lock()

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"elida/internal/approval"
+	"elida/internal/pdp"
 )
 
 // This opt-in test runs Dex, OPA and the real ELIDA entry point as isolated
@@ -61,6 +62,7 @@ func TestEnterpriseDexOPA(t *testing.T) {
 
 	// Require real OPA bearer authentication. The decision matches the exact
 	// metadata contract so accidentally sending extra fields cannot pass.
+	toolKey := rand.Text()
 	interopFile(t, dir, "authz.rego", fmt.Sprintf(`package system.authz
 default allow := false
 allow if input.path == ["health"]
@@ -69,7 +71,12 @@ allow if {
  input.method == "POST"
  input.path == ["v1","data","elida","decision"]
 }
-`, policyKey))
+allow if {
+ input.identity == %q
+ input.method == "POST"
+ input.path == ["v1","data","elida","tool"]
+}
+`, policyKey, toolKey))
 	interopFile(t, dir, "elida.rego", `package elida
 valid if {
  object.keys(input) == {"action", "method", "path", "subject", "session_id", "model"}
@@ -82,6 +89,18 @@ valid if {
 decision := "allow" if { valid; input.model == "public" }
 decision := "require_approval" if { valid; input.model == "review" }
 decision := "deny" if { valid; input.model == "blocked" }
+tool := {"decision":"require_approval","revision":"local-1"} if {
+ object.keys(input) == {"version","action","client","profile","depth","tool","schema","destination","local_revision"}
+ input.version == 1
+ input.action == "tool.execute"
+ input.client == "dev"
+ input.profile == "writer"
+ input.depth == 1
+ input.tool == "draft.create"
+ input.schema == 1
+ input.destination == "local-drafts"
+ input.local_revision == 2
+}
 `)
 	startOPA := func() func() {
 		return startInterop(t, dir, client, "http://"+opaAddr+"/health", opa, nil,
@@ -90,6 +109,16 @@ decision := "deny" if { valid; input.model == "blocked" }
 	}
 	stopOPA := startOPA()
 	t.Log("OPA data API ready")
+	t.Setenv("ELIDA_TEST_TOOL_PDP_TOKEN", toolKey)
+	toolPolicy, policyErr := pdp.New(pdp.Config{Enabled: true, Endpoint: "http://" + opaAddr + "/v1/data/elida/tool", TokenEnv: "ELIDA_TEST_TOOL_PDP_TOKEN"})
+	if policyErr != nil {
+		t.Fatal(policyErr)
+	}
+	toolResult, policyErr := toolPolicy.DecideTool(t.Context(), pdp.ToolInput{Client: "dev", Profile: "writer", Depth: 1, Tool: "draft.create", Schema: 1, Destination: "local-drafts", LocalRevision: 2})
+	if policyErr != nil || toolResult.Decision != pdp.RequireApproval || toolResult.Revision != "local-1" {
+		t.Fatal("tool policy contract", policyErr)
+	}
+	t.Log("OPA accepted only scoped tool metadata and returned a versioned review requirement")
 
 	var forwarded atomic.Int32
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

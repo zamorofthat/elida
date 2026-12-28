@@ -15,7 +15,7 @@ func TestCatalogCall(t *testing.T) {
 		`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}`,
 		`data: {"type":"message_stop"}`,
 	}, "\n\n") + "\n\n"
-	if CatalogCall([]byte(stream), true, true) != "call_1" {
+	if ProposedCall([]byte(stream), true, true) != (ToolCall{"call_1", "catalog_read"}) {
 		t.Fatal("valid message stream rejected")
 	}
 	for _, bad := range []string{
@@ -25,19 +25,19 @@ func TestCatalogCall(t *testing.T) {
 		strings.Replace(stream, `"stop_reason":"tool_use"`, `"stop_reason":"max_tokens"`, 1),
 		stream + "data: {}\n\n",
 	} {
-		if CatalogCall([]byte(bad), true, true) != "" {
+		if ProposedCall([]byte(bad), true, true).ID != "" {
 			t.Error("accepted malformed stream", bad)
 		}
 	}
 	const raw = `{"type":"message","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"catalog_read","id":"call_1","input":{"id":"dependency-01"}}]}`
-	if CatalogCall([]byte(raw), true, false) != "call_1" {
+	if ProposedCall([]byte(raw), true, false) != (ToolCall{"call_1", "catalog_read"}) {
 		t.Fatal("valid message rejected")
 	}
 	for _, bad := range []string{
 		strings.Replace(raw, `"id":"dependency-01"`, `"id":"other","id":"dependency-01"`, 1),
 		strings.Replace(raw, `"id":"dependency-01"`, `"id":"dependency-01","path":null`, 1), raw + raw,
 	} {
-		if CatalogCall([]byte(bad), true, false) != "" {
+		if ProposedCall([]byte(bad), true, false).ID != "" {
 			t.Fatal("accepted invalid parameters")
 		}
 	}

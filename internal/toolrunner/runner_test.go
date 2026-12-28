@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"elida/internal/approval"
 	"elida/internal/session"
 	"elida/internal/toolauth"
 )
@@ -115,4 +118,54 @@ type unexpectedRequest struct{ t *testing.T }
 func (u unexpectedRequest) RoundTrip(*http.Request) (*http.Response, error) {
 	u.t.Fatal("unexpected network request")
 	return nil, nil
+}
+
+func TestToolReviewPrivateRetry(t *testing.T) {
+	job := "ar_" + rand.Text()
+	node := session.NodeID(rand.Text())
+	id := rand.Text()
+	var calls, reads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/tool-operations/receipt" {
+			if r.Header.Get(approval.Header) != "" {
+				t.Error("review credential sent on receipt")
+			}
+			w.WriteHeader(204)
+			return
+		}
+		var req toolauth.Request
+		if json.UnmarshalRead(r.Body, &req, json.RejectUnknownMembers(true)) != nil {
+			t.Error("unexpected payload")
+			return
+		}
+		if calls.Add(1) == 1 {
+			if r.Header.Get(approval.Header) != "" {
+				t.Error("unexpected approval")
+			}
+			w.WriteHeader(403)
+			_ = json.MarshalWrite(w, map[string]string{"error": "approval_required", "approval_id": id})
+			return
+		}
+		if r.Header.Get(approval.Header) != id || req.Operation.Target != "catalog" {
+			t.Error("unbound retry")
+		}
+		_ = json.MarshalWrite(w, toolauth.Decision{Decision: "allow", OperationID: req.Operation.OperationID, NodeID: node, Binding: req.Binding(), ExpiresAt: time.Now().Add(time.Second)})
+	}))
+	defer srv.Close()
+	r := New("unused", "runner-token", job, node, func(context.Context, string) error { reads.Add(1); return nil })
+	r.client = srv.Client()
+	r.base = srv.URL
+	if _, err := r.Dispatch(t.Context(), toolauth.NewDraft(job, node, rand.Text(), "call")); err == nil || calls.Load() != 0 {
+		t.Fatal("draft sent to read adapter")
+	}
+	op := toolauth.NewRead(job, node, rand.Text(), "call")
+	_, err := r.Dispatch(t.Context(), op)
+	var pending *PendingReview
+	if !errors.As(err, &pending) || strings.Contains(err.Error(), id) || reads.Load() != 0 {
+		t.Fatal("private review challenge", err)
+	}
+	op.Target = "other"
+	if _, err = pending.Retry(t.Context()); err != nil || reads.Load() != 1 {
+		t.Fatal("retry", err)
+	}
 }
