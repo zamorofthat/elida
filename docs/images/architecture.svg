@@ -1,46 +1,69 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="360" viewBox="0 0 1000 360" role="img" aria-labelledby="title desc">
-  <title id="title">How ELIDA controls an agent session</title>
-  <desc id="desc">Agents send requests to the ELIDA proxy. It checks session state and policy before routing allowed requests to a model API. Operators can inspect and stop live sessions over a separate control API.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="556" viewBox="0 0 960 556" role="img" aria-labelledby="title desc">
+  <title id="title">Three ways to route model requests through ELIDA</title>
+  <desc id="desc">Read each column from top to bottom. ELIDA can select a model API, delegate provider selection to an AI gateway, or sit between an access gateway and an inference router in a reference design. The control API, optional policy checks and telemetry are separate from the model destinations.</desc>
   <defs>
-    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse">
-      <path d="M1 1l5 3-5 3" fill="none" stroke="#818cf8" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M1 1l5 3-5 3" fill="none" stroke="#a5b4fc" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.4"/>
     </marker>
     <style>
-      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 20px; font-weight: 600 }
-      .small { font-size: 17px; font-weight: 400; fill: #cbd5e1 }
-      .label { font-size: 14px; font-weight: 700; fill: #c7d2fe; letter-spacing: 2px }
-      .box { fill: #172237; stroke: #354360; stroke-width: 1.5 }
-      .arrow { fill: none; stroke: #818cf8; stroke-width: 2.5; marker-end: url(#arrow) }
+      text { font: 600 21px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; text-anchor: middle; fill: #f8fafc }
+      .detail { font-size: 17px; font-weight: 400; fill: #cbd5e1 }
+      .label { font-size: 15px; font-weight: 700; letter-spacing: 1.4px; fill: #c7d2fe }
+      .node { fill: #172237; stroke: #405171; stroke-width: 1.5 }
+      .route { fill: none; stroke: #a5b4fc; stroke-width: 2.4; marker-end: url(#arrow) }
     </style>
   </defs>
-  <rect width="1000" height="360" rx="18" fill="#0d1525"/>
-  <rect x="26" y="48" width="212" height="148" rx="12" class="box"/>
-  <text x="132" y="80" class="label">AI CLIENTS</text>
-  <text x="132" y="114">Claude Code</text>
-  <text x="132" y="143">Codex</text>
-  <text x="132" y="172" class="small">Custom agents</text>
-  <path d="M238 122H308" class="arrow"/>
+  <rect width="960" height="556" rx="18" fill="#0d1525"/>
+  <path d="M324 24V456 M636 24V456 M24 478H936" fill="none" stroke="#354360" stroke-dasharray="5 5"/>
 
-  <rect x="318" y="26" width="364" height="192" rx="14" fill="#222557" stroke="#818cf8" stroke-width="2"/>
-  <g transform="translate(437 47)">
+  <text x="168" y="40">Direct</text>
+  <text x="480" y="40">AI gateway</text>
+  <text x="792" y="40">Inference router</text>
+  <text x="168" y="65" class="detail">ELIDA selects a backend</text>
+  <text x="480" y="65" class="detail">Gateway selects a provider</text>
+  <text x="792" y="65" class="label" style="fill:#fcd49b">REFERENCE DESIGN</text>
+
+  <text x="168" y="104">Agent</text>
+  <text x="480" y="104">Agent</text>
+  <text x="690" y="104">Agent</text>
+  <path class="route" d="M732 97h28"/>
+  <text x="854" y="104" style="font-size:19px">Access gateway</text>
+  <path class="route" d="M168 115v25"/>
+  <path class="route" d="M480 115v25"/>
+  <path class="route" d="M854 115v25"/>
+
+  <rect x="24" y="148" width="912" height="84" rx="12" fill="#222557" stroke="#818cf8" stroke-width="2"/>
+  <g transform="translate(420 162)">
     <rect width="28" height="28" rx="7" fill="#6366f1"/>
     <path d="M7 7h14v2.8H7zM7 12.6h10.5v2.8H7zM7 18.2h14V21H7z" fill="#fff"/>
   </g>
-  <text x="516" y="70" style="font-size:25px;letter-spacing:1px">ELIDA</text>
-  <text x="500" y="108">Identify the session</text>
-  <text x="500" y="139">Apply policy</text>
-  <text x="500" y="170">Route allowed requests</text>
-  <text x="500" y="198" class="small">Track usage and decisions</text>
+  <text x="498" y="185" style="font-size:25px;letter-spacing:1px">ELIDA</text>
+  <text x="480" y="214" style="font-size:19px;font-weight:400;fill:#e0e7ff">Track the session · Apply policy · Forward allowed requests</text>
 
-  <path d="M682 122H752" class="arrow"/>
-  <rect x="762" y="48" width="212" height="148" rx="12" class="box"/>
-  <text x="868" y="80" class="label">MODEL APIS</text>
-  <text x="868" y="114">Anthropic</text>
-  <text x="868" y="143">OpenAI · Mistral</text>
-  <text x="868" y="172" class="small">Local inference</text>
+  <path class="route" d="M168 232V370"/>
+  <path class="route" d="M480 232V261"/>
+  <path class="route" d="M792 232V261"/>
+  <rect class="node" x="344" y="269" width="272" height="72" rx="11"/>
+  <text x="480" y="299">AI gateway</text>
+  <text x="480" y="324" class="detail">LiteLLM or Portkey</text>
+  <rect class="node" x="656" y="269" width="272" height="72" rx="11"/>
+  <text x="792" y="299">Inference router</text>
+  <text x="792" y="324" class="detail">Selects a worker</text>
+  <path class="route" d="M480 341V370"/>
+  <path class="route" d="M792 341V370"/>
 
-  <path d="M500 229V261" class="arrow" marker-start="url(#arrow)"/>
-  <rect x="221" y="272" width="558" height="64" rx="12" class="box"/>
-  <text x="500" y="299">Dashboard and control API</text>
-  <text x="500" y="322" class="small">Inspect findings · Stop a session · Review history</text>
+  <rect class="node" x="32" y="378" width="272" height="78" rx="11"/>
+  <text x="168" y="410">Model API</text>
+  <text x="168" y="436" class="detail">Provider or local vLLM</text>
+  <rect class="node" x="344" y="378" width="272" height="78" rx="11"/>
+  <text x="480" y="424">Model provider</text>
+  <rect class="node" x="656" y="378" width="272" height="78" rx="11"/>
+  <text x="792" y="424">vLLM workers</text>
+
+  <text class="label" x="168" y="508">OPERATORS</text>
+  <text class="detail" x="168" y="533">Dashboard and control API</text>
+  <text class="label" x="480" y="508">OPTIONAL POLICY CHECK</text>
+  <text class="detail" x="480" y="533">Open Policy Agent (OPA)</text>
+  <text class="label" x="792" y="508">OPTIONAL EXPORT</text>
+  <text class="detail" x="792" y="533">OpenTelemetry → SIEM</text>
 </svg>

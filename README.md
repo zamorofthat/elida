@@ -165,7 +165,24 @@ For Codex, use `elida run codex` after setup. Open `elida dashboard` in another 
 
 A telecom Session Border Controller follows a call from setup to teardown. ELIDA follows a session across model calls, streams and backend changes.
 
-![Clients send model requests through ELIDA. Session state informs policy and routing. Operators inspect and control sessions through a separate API.](docs/images/architecture.svg)
+<a name="already-running-an-ai-gateway"></a>
+
+### Where ELIDA fits in your stack
+
+**Keep your gateway. Keep your router. Add session-level control.** In enforce mode, ELIDA can block a session’s next request before it reaches a model API, AI gateway or inference router.
+
+<picture>
+  <source media="(max-width: 640px)" srcset="docs/images/architecture-mobile.svg">
+  <img src="docs/images/architecture.svg" alt="ELIDA sits between agents and model APIs or an existing AI gateway. In the reference design, ELIDA sits between an access gateway and an inference router.">
+</picture>
+
+- **Direct to a backend.** ELIDA’s [built-in router](docs/architecture.md#3-multi-backend-router) selects a provider or a local server such as vLLM. You can [enable failover](docs/configuration.md#failover) for eligible requests and pin later turns to a successful fallback. [Cross-format retries](docs/configuration.md#failing-over-to-another-api) require a separate opt-in and an allowlist.
+- **Existing AI gateway.** Point the agent at ELIDA and configure LiteLLM or Portkey as the [upstream backend](docs/docker.md#multi-backend-configuration) for the client’s API format. The gateway handles provider selection and load balancing. If you use the packaged configuration, update `backends`. That map takes precedence over `ELIDA_BACKEND`.
+- **Inference router (reference design).** An access gateway authenticates the caller and forwards requests to ELIDA with a [named proxy key](docs/configuration.md#proxy-authentication) per client. The inference router assigns each allowed request to a vLLM worker. This end-to-end layout still needs validation.
+
+**What the session record shows.** ELIDA records the configured backend. If that’s a gateway or router, check its logs for internal retries and the final provider or worker.
+
+### Session controls
 
 | Stage | What happens |
 | --- | --- |
@@ -175,13 +192,7 @@ A telecom Session Border Controller follows a call from setup to teardown. ELIDA
 | Intervene | Block a request or [stop the session](docs/api.md#session-lifecycle). You can resume a killed session. Termination prevents resume. Neither bans the client. |
 | Review | Inspect [session detail records](docs/session-records.md) and the [event log](docs/api.md#event-audit-log), or export [OpenTelemetry](docs/integrations.md#opentelemetry--siem) traces, metrics and logs. |
 
-### Already running an AI gateway?
-
-`Agent → ELIDA → your gateway → model provider`
-
-For example, keep provider routing and load balancing in LiteLLM. Point the client at ELIDA and configure the gateway as an [upstream backend](docs/docker.md#multi-backend-configuration) for the API format the client uses. ELIDA can then enforce session policy before requests reach the gateway. The packaged backend map takes precedence over `ELIDA_BACKEND`.
-
-If ELIDA connects directly to providers, you can [enable failover](docs/configuration.md#failover) for eligible requests and pin later turns to a successful fallback. [Cross-format retries](docs/configuration.md#failing-over-to-another-api) require a separate opt-in and an allowlist.
+The dashboard and control API use a separate listener. For an optional external policy check, ELIDA can ask [Open Policy Agent (OPA)](docs/enterprise-controls.md#bring-your-own-policy-engine) to allow, deny or require approval for a model request. To use this experimental feature, authenticate with named proxy keys only and turn off WebSocket support and model failover.
 
 **Where control ends.** ELIDA sees traffic routed through it. Stopping model traffic cannot stop a shell command already running on an agent’s host. Use a sandbox, restricted credentials and network controls for local actions.
 
