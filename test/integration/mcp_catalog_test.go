@@ -31,7 +31,6 @@ func TestMCPCatalogFixture(t *testing.T) {
 		if err := serveCatalog(os.Stdin, os.Stdout, entries, mode == "drop"); err != nil {
 			t.Fatal(err)
 		}
-		// Only JSON-RPC frames may reach the child's stdout.
 		os.Exit(0)
 	}
 
@@ -71,7 +70,6 @@ func TestMCPCatalogFixture(t *testing.T) {
 				}
 			}
 
-			// The test harness owns the only reader of the child's fourth fd.
 			observed, entries, err := os.Pipe()
 			if err != nil {
 				t.Fatal(err)
