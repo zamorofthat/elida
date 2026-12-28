@@ -5,9 +5,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
+	"gopkg.in/yaml.v3"
+
 	"elida/internal/approval"
+	"elida/internal/mcpcatalog"
 	"elida/internal/pdp"
 )
 
@@ -20,11 +24,54 @@ type AgentControlsConfig struct {
 }
 
 type AgentRunner struct {
-	Name      string   `yaml:"name"`
-	Client    string   `yaml:"client"`
-	TokenEnv  string   `yaml:"token_env"`
-	Operators []string `yaml:"operators"`
-	Profiles  []string `yaml:"profiles"`
+	MCPCatalog *mcpcatalog.Registration `yaml:"mcp_catalog,omitempty" json:"mcp_catalog,omitempty"`
+	Name       string                   `yaml:"name"`
+	Client     string                   `yaml:"client"`
+	TokenEnv   string                   `yaml:"token_env"`
+	Operators  []string                 `yaml:"operators"`
+	Profiles   []string                 `yaml:"profiles"`
+}
+
+// Reject unknown catalog settings instead of silently accepting a path or
+// a second target. An explicit null must not opt the runner into local tools.
+func (r *AgentRunner) UnmarshalYAML(n *yaml.Node) error {
+	type plain AgentRunner
+	if err := n.Decode((*plain)(r)); err != nil {
+		return err
+	}
+	// Inspect the merged mapping before YAML type coercion can hide nulls or
+	// turn a fractional revision into an integer.
+	var fieldsByName map[string]yaml.Node
+	if err := n.Decode(&fieldsByName); err != nil {
+		return err
+	}
+	for key := range fieldsByName {
+		switch key {
+		case "name", "client", "token_env", "operators", "profiles", "mcp_catalog":
+		default:
+			return errors.New("unknown agent runner setting")
+		}
+	}
+	catalog, present := fieldsByName["mcp_catalog"]
+	if !present && r.MCPCatalog == nil {
+		return nil
+	}
+	if catalog.Kind != yaml.MappingNode || r.MCPCatalog == nil {
+		return errors.New("expected an MCP catalog registration")
+	}
+	fields := catalog.Content
+	for i := 0; i < len(fields); i += 2 {
+		switch fields[i].Value {
+		case "revision":
+			if fields[i+1].Tag != "!!int" || fields[i+1].Value != strconv.FormatUint(r.MCPCatalog.Revision, 10) {
+				return errors.New("expected a decimal MCP catalog revision")
+			}
+		case "server_id", "protocol_version", "schema_sha256", "binary_sha256", "resource_sha256":
+		default:
+			return errors.New("unknown MCP catalog setting")
+		}
+	}
+	return nil
 }
 
 var runnerTokenEnv = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -41,6 +88,15 @@ func (c *Config) ResolveRunnerTokens() (map[string]string, error) {
 
 func (c *Config) validateAgentControls(tokens map[string]string) error {
 	cfg := c.AgentControls
+	registered := false
+	for _, runner := range cfg.Runners {
+		if r := runner.MCPCatalog; r != nil {
+			if registered || cfg.Mode != "enforce" || !r.Valid() || len(runner.Profiles) != 1 || runner.Profiles[0] != "reader" {
+				return errors.New("MCP catalog requires one pinned reader runner in enforce mode")
+			}
+			registered = true
+		}
+	}
 	if cfg.MaxEventBytes < 0 {
 		return errors.New("agent_controls.max_event_bytes cannot be negative")
 	}

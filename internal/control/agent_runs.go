@@ -42,6 +42,10 @@ func (a *agentRegistration) start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, runner := range a.runners {
+		// Discovery-only runners cannot redeem a local tool ticket.
+		if runner.MCPCatalog != nil {
+			continue
+		}
 		if runner.Name != req.Runner || !slices.Contains(runner.Operators, subject) || !slices.Contains(runner.Profiles, req.Profile) {
 			continue
 		}

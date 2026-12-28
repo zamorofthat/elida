@@ -1,6 +1,10 @@
 package session
 
-import "time"
+import (
+	"time"
+
+	"elida/internal/mcpcatalog"
+)
 
 // A capability represents a whole operation, including its fixed destination,
 // schema and review requirement. No combination can remove a review.
@@ -27,13 +31,13 @@ func profileScope(profile ProfileID) capabilities {
 // These are the canonical JSON encodings used by the proxy's schema digest.
 // The catalog item, draft template and target are part of the contract.
 var (
-	catalogFingerprint = digest([]byte(`{"additionalProperties":false,"properties":{"id":{"enum":["dependency-01"],"type":"string"}},"required":["id"],"type":"object"}`))
+	catalogFingerprint = mcpcatalog.SchemaDigest()
 	draftFingerprint   = digest([]byte(`{"additionalProperties":false,"properties":{"target":{"enum":["local-drafts"],"type":"string"},"template":{"enum":["dependency-review-v1"],"type":"string"}},"required":["template","target"],"type":"object"}`))
 )
 
 func agreementScope(a *Agreement) capabilities {
 	var scope capabilities
-	if a.Tools["catalog_read"] == catalogFingerprint {
+	if a.Tools[mcpcatalog.Tool] == catalogFingerprint {
 		scope |= readCatalog
 	}
 	if a.Tools["draft_create"] == draftFingerprint {
