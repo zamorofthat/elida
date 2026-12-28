@@ -3,6 +3,7 @@
 package mcpstdio
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -13,8 +14,8 @@ import (
 
 // Hash the exact private copies the child will use. Replacing either source
 // pathname after validation cannot redirect this generation.
-func snapshot(path, dest, pin string, executable bool) bool {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+func snapshot(ctx context.Context, path, dest, pin string, executable bool) bool {
+	if ctx.Err() != nil || !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return false
 	}
 	src, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) // #nosec G304 -- absolute runner-owned path, verified before use
@@ -45,6 +46,19 @@ func snapshot(path, dest, pin string, executable bool) bool {
 		return false
 	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, limit+1))
-	return dst.Close() == nil && err == nil && n == info.Size() && hex.EncodeToString(h.Sum(nil)) == pin
+	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(snapshotSource{ctx, src}, limit+1))
+	return dst.Close() == nil && ctx.Err() == nil && err == nil && n == info.Size() && hex.EncodeToString(h.Sum(nil)) == pin
+}
+
+// Check the shared discovery budget between reads of the pinned files.
+type snapshotSource struct {
+	ctx  context.Context
+	file *os.File
+}
+
+func (s snapshotSource) Read(buf []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return s.file.Read(buf)
 }

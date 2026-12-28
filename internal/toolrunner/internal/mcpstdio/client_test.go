@@ -308,3 +308,23 @@ func TestMCPFrameLimit(t *testing.T) {
 		}
 	}
 }
+func TestMCPSnapshotCancellation(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "catalog")
+	if err := os.WriteFile(src, []byte("catalog"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	pin := fmt.Sprintf("%x", sha256.Sum256([]byte("catalog")))
+	if !snapshot(t.Context(), src, filepath.Join(dir, "good"), pin, false) {
+		t.Fatal("valid snapshot rejected")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	dest := filepath.Join(dir, "canceled")
+	if snapshot(ctx, src, dest, pin, false) {
+		t.Fatal("snapshot continued after cancellation")
+	}
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatal("opened a destination after cancellation")
+	}
+}

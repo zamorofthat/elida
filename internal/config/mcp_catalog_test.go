@@ -70,6 +70,17 @@ mcp_catalog:
 		}
 	}
 	prefix := strings.Split(registration, "mcp_catalog:")[0]
+	if err := check(prefix, "enforce", false); err != nil {
+		t.Fatal("ordinary local reader rejected", err)
+	}
+	for _, bad := range []string{"mcp-catalog", "MCP_Catalog", "mcp_catalogs"} {
+		if check(strings.Replace(registration, "mcp_catalog", bad, 1), "enforce", false) == nil {
+			t.Errorf("%q silently became local", bad)
+		}
+		if check(prefix+"<<: {"+bad+": {}}\n", "enforce", false) == nil {
+			t.Errorf("merged %q silently became local", bad)
+		}
+	}
 	if check(prefix+"<<: {mcp_catalog: null}\n", "enforce", false) == nil {
 		t.Error("merged null fell back to a local runner")
 	}

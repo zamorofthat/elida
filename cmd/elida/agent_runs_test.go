@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,6 +19,7 @@ import (
 
 	"elida/internal/approval"
 	"elida/internal/config"
+	"elida/internal/mcpcatalog"
 	"elida/internal/pdp"
 	"elida/internal/policy"
 	"elida/internal/session"
@@ -26,12 +28,16 @@ import (
 )
 
 func TestAgentRunEndToEnd(t *testing.T) {
-	for _, mode := range []string{"observe", "enforce", "review", "both", "memory", "memory-uri", "unsafe-sync"} {
+	for _, mode := range []string{"observe", "enforce", "catalog-history", "review", "both", "memory", "memory-uri", "unsafe-sync"} {
 		t.Run(mode, func(t *testing.T) { agentRunEndToEnd(t, mode) })
 	}
 }
 
 func agentRunEndToEnd(t *testing.T, mode string) {
+	history := mode == "catalog-history"
+	if history {
+		mode = "enforce"
+	}
 	unsafeStore := map[string]string{"memory": ":memory:", "memory-uri": "file:history?mode=memory", "unsafe-sync": "history.db?_pragma=synchronous(OFF)"}[mode]
 	if unsafeStore != "" {
 		mode = "enforce"
@@ -66,6 +72,14 @@ func agentRunEndToEnd(t *testing.T, mode string) {
 	a.cfg.AgentControls = config.AgentControlsConfig{Mode: mode, Socket: filepath.Join(dir, "runner.sock"), Runners: []config.AgentRunner{
 		{Name: "local", Client: "dev", TokenEnv: "TEST_RUNNER", Operators: []string{"alice"}, Profiles: []string{"supervisor"}},
 	}}
+	if history {
+		t.Setenv("TEST_MCP_RUNNER", "mcp-token")
+		a.cfg.Proxy.Auth.Keys = append(a.cfg.Proxy.Auth.Keys, config.ProxyAuthKey{Name: "catalog", Key: "catalog-proxy"})
+		a.cfg.AgentControls.Runners = append(a.cfg.AgentControls.Runners, config.AgentRunner{
+			Name: "managed", Client: "catalog", TokenEnv: "TEST_MCP_RUNNER", Operators: []string{"alice"}, Profiles: []string{"reader"},
+			MCPCatalog: &mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 1, ProtocolVersion: mcpcatalog.ProtocolVersion, SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: strings.Repeat("a", 64), ResourceSHA256: strings.Repeat("b", 64)},
+		})
+	}
 	if review {
 		a.cfg.Approvals.Enabled = true
 		if both {
@@ -181,6 +195,10 @@ func agentRunEndToEnd(t *testing.T, mode string) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", a.cfg.AgentControls.Socket)
 	}}}
 	defer client.CloseIdleConnections()
+	if history {
+		checkCatalogHistory(t, a, client)
+		return
+	}
 	register := func(token, payload string, want int) string {
 		t.Helper()
 		req, requestErr := http.NewRequestWithContext(t.Context(), "POST", "http://local/v1/nodes", strings.NewReader(payload))
@@ -344,5 +362,49 @@ func agentRunEndToEnd(t *testing.T, mode string) {
 	if err := a.sqliteStore.DB().QueryRow(`SELECT reason FROM agent_events
 		WHERE job_id=? AND node_id=? AND kind='closed'`, grant.JobID, root).Scan(&reason); err != nil || reason != "policy_downgrade" {
 		t.Fatal("root policy downgrade absent from history", err)
+	}
+}
+
+// After a restart there is no live job. Only a local adapter may reconcile
+// the durable receipts for its own runner/client pair.
+func checkCatalogHistory(t *testing.T, a *app, client *http.Client) {
+	t.Helper()
+	for _, tc := range []struct {
+		name, client, token string
+		lookup, record      int
+		outcome             string
+	}{
+		{"local", "dev", "runner-token", 200, 204, "failed"},
+		{"managed", "catalog", "mcp-token", 404, 403, "unknown"},
+	} {
+		job := "ar_" + rand.Text()
+		id := job + "." + rand.Text()
+		scope := session.RunnerScope(tc.name, tc.client)
+		event := session.AgentEvent{JobID: job, Sequence: 1, At: time.Now(), Kind: "draft_authorized", Reason: "draft.create", OperationID: id, RunnerRef: scope}
+		if err := a.sqliteStore.AppendAgentEvents([]session.AgentEvent{event}); err != nil {
+			t.Fatal(err)
+		}
+		request := func(method, endpoint, body string, want int) {
+			t.Helper()
+			req, err := http.NewRequestWithContext(t.Context(), method, "http://local/v1/tool-operations/"+endpoint, strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			res, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != want {
+				t.Errorf("%s %s returned %d, want %d", tc.name, method, res.StatusCode, want)
+			}
+		}
+		request("GET", id, "", tc.lookup)
+		request("POST", "receipt", `{"operation_id":"`+id+`","outcome":"failed"}`, tc.record)
+		rec, err := a.sqliteStore.DraftStatus(t.Context(), scope, id)
+		if err != nil || rec.Outcome != tc.outcome {
+			t.Errorf("%s durable outcome %q, want %q, error %v", tc.name, rec.Outcome, tc.outcome, err)
+		}
 	}
 }

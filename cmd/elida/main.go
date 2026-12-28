@@ -1493,7 +1493,11 @@ func (a *app) initListeners() error {
 		service.Drafts = a.sqliteStore
 		service.Clients = make(map[string]string)
 		for _, runner := range a.cfg.AgentControls.Runners {
-			service.Clients[runner.Name] = runner.Client
+			// Reusing a local writer's identity for discovery must not grant
+			// access to its outstanding draft receipts after a restart.
+			if runner.MCPCatalog == nil {
+				service.Clients[runner.Name] = runner.Client
+			}
 		}
 	}
 	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, service, tokens)

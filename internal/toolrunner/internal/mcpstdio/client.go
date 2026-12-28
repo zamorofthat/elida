@@ -73,8 +73,8 @@ func start(ctx context.Context, stop context.CancelFunc, cfg Config) (*Client, e
 	defer func() { _ = os.RemoveAll(dir) }()
 	exe := filepath.Join(dir, "catalog-server")
 	data := filepath.Join(dir, "catalog")
-	if !snapshot(cfg.Executable, exe, cfg.Registration.BinarySHA256, true) ||
-		!snapshot(cfg.Resource, data, cfg.Registration.ResourceSHA256, false) {
+	if !snapshot(ctx, cfg.Executable, exe, cfg.Registration.BinarySHA256, true) ||
+		!snapshot(ctx, cfg.Resource, data, cfg.Registration.ResourceSHA256, false) {
 		return nil, errDiscovery
 	}
 	resource, err := os.OpenInRoot(dir, "catalog")

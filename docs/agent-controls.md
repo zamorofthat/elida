@@ -93,7 +93,7 @@ To stop the pilot, suspend the runner, reconcile any missing receipts, switch to
 
 ### Reserve a runner for MCP discovery
 
-**Experimental and off by default.** Leave `mcp_catalog` unset for existing adapters. Adding it reserves one dedicated runner with `profiles: [reader]` in enforce mode. ELIDA validates the registration and refuses job tickets for this runner until execution support is available. Starting ELIDA does not launch a server. The discovery client is internal to the runner on Linux and macOS.
+**Experimental and off by default.** Leave `mcp_catalog` unset for existing adapters. Adding it reserves one dedicated runner with `profiles: [reader]` in enforce mode. ELIDA validates the registration and refuses job tickets and local draft reconciliation for this runner. Finish outstanding drafts before repurposing a writer. Unknown keys in runner entries are rejected to prevent a misspelled registration from activating a local adapter. Starting ELIDA does not launch a server. The discovery client is internal to the runner on Linux and macOS.
 
 Place this mapping under the dedicated `agent_controls.runners[]` entry. Replace both placeholders with lowercase SHA-256 digests of the approved files. Use a new positive revision for each change.
 

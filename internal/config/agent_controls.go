@@ -39,21 +39,27 @@ func (r *AgentRunner) UnmarshalYAML(n *yaml.Node) error {
 	if err := n.Decode((*plain)(r)); err != nil {
 		return err
 	}
-	// Decode the field as a node as well so YAML merges and explicit null
-	// values are checked before any type coercions can change their meaning.
-	var raw struct {
-		Catalog yaml.Node `yaml:"mcp_catalog"`
-	}
-	if err := n.Decode(&raw); err != nil {
+	// Inspect the merged mapping before YAML type coercion can hide nulls or
+	// turn a fractional revision into an integer.
+	var fieldsByName map[string]yaml.Node
+	if err := n.Decode(&fieldsByName); err != nil {
 		return err
 	}
-	if raw.Catalog.Kind == 0 && r.MCPCatalog == nil {
+	for key := range fieldsByName {
+		switch key {
+		case "name", "client", "token_env", "operators", "profiles", "mcp_catalog":
+		default:
+			return errors.New("unknown agent runner setting")
+		}
+	}
+	catalog, present := fieldsByName["mcp_catalog"]
+	if !present && r.MCPCatalog == nil {
 		return nil
 	}
-	if raw.Catalog.Kind != yaml.MappingNode || r.MCPCatalog == nil {
+	if catalog.Kind != yaml.MappingNode || r.MCPCatalog == nil {
 		return errors.New("expected an MCP catalog registration")
 	}
-	fields := raw.Catalog.Content
+	fields := catalog.Content
 	for i := 0; i < len(fields); i += 2 {
 		switch fields[i].Value {
 		case "revision":
