@@ -61,6 +61,10 @@ func readReply(r *bufio.Reader, id string, result discoveryResult) error {
 	if err != nil || len(frame) > maxFrame+1 || r.Buffered() != 0 {
 		return errDiscovery
 	}
+	return validateReply(frame, id, result)
+}
+
+func validateReply(frame []byte, id string, result discoveryResult) error {
 	var reply struct {
 		JSONRPC string         `json:"jsonrpc"`
 		ID      string         `json:"id"`
@@ -83,18 +87,20 @@ func clientMeta() map[string]any {
 }
 
 func discover(in io.Writer, out *bufio.Reader) error {
-	meta := clientMeta()
 	enc := jsontext.NewEncoder(in)
-	exchange := func(method string, result discoveryResult) error {
+	return checkCatalog(func(method string, result discoveryResult) error {
 		id := rand.Text()
-		req := map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": map[string]any{"_meta": meta}}
+		req := map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": map[string]any{"_meta": clientMeta()}}
 		if json.MarshalEncode(enc, req) != nil {
 			return errDiscovery
 		}
 		return readReply(out, id, result)
-	}
-	if err := exchange("server/discover", &discovery{}); err != nil {
+	})
+}
+
+func checkCatalog(check func(string, discoveryResult) error) error {
+	if err := check("server/discover", &discovery{}); err != nil {
 		return err
 	}
-	return exchange("tools/list", &listing{})
+	return check("tools/list", &listing{})
 }

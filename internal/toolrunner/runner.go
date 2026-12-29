@@ -22,6 +22,7 @@ import (
 
 type catalogReader interface {
 	Binding() mcpcatalog.Binding
+	begin(context.Context, mcpcatalog.Binding) (func(), error)
 	dispatch(context.Context, *Runner, toolauth.Operation, time.Time) (toolauth.Receipt, error)
 	Close()
 }
@@ -171,10 +172,11 @@ func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.
 	}
 	draft := op.Tool == "draft.create"
 	if r.mcp != nil {
-		bound, err := r.MCPBinding()
-		if err != nil || bound != op.MCP {
+		release, err := r.mcp.begin(ctx, op.MCP)
+		if err != nil {
 			return toolauth.Receipt{}, session.ErrToolDenied
 		}
+		defer release()
 	} else if !op.MCP.IsZero() || draft && r.drafts == nil || !draft && r.read == nil {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}

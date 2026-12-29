@@ -5,6 +5,7 @@ package toolrunner
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"elida/internal/mcpcatalog"
@@ -15,6 +16,10 @@ import (
 
 // ErrMCPUnknown means the read may have reached the peer. Never resend it.
 var ErrMCPUnknown = mcpstdio.ErrUnknown
+
+// ErrMCPToolFailed is a confirmed tool error whose failure receipt was stored.
+// An unacknowledged receipt returns the reporting error instead.
+var ErrMCPToolFailed = errors.New("MCP catalog read failed")
 
 // MCPReaderConfig is supplied by the trusted host. Deliver receives only an
 // untrusted status enum, never the original result or execution credentials.
@@ -30,6 +35,7 @@ type MCPReaderConfig struct {
 type mcpReader struct {
 	*mcpstdio.Client
 	deliver func(string)
+	attempt sync.Mutex
 }
 
 // NewMCPReader binds a single private peer for the lifetime of ctx. Closing
@@ -43,8 +49,21 @@ func NewMCPReader(ctx context.Context, cfg MCPReaderConfig) (*Runner, error) {
 		return nil, err
 	}
 	r := New(cfg.Socket, cfg.Token, cfg.Job, cfg.Node, nil)
-	r.mcp = &mcpReader{client, cfg.Deliver}
+	r.mcp = &mcpReader{Client: client, deliver: cfg.Deliver}
 	return r, nil
+}
+
+// A retry shares the same connection. Keep a competing refresh from
+// displacing an already authorized read, without holding a session lock.
+func (m *mcpReader) begin(ctx context.Context, pinned mcpcatalog.Binding) (func(), error) {
+	if !m.attempt.TryLock() {
+		return nil, session.ErrToolDenied
+	}
+	if err := m.Revalidate(ctx, pinned); err != nil {
+		m.attempt.Unlock()
+		return nil, err
+	}
+	return m.attempt.Unlock, nil
 }
 
 func (m *mcpReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operation, sendBy time.Time) (toolauth.Receipt, error) {
@@ -54,7 +73,10 @@ func (m *mcpReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 	}
 	receipt := toolauth.Receipt{OperationID: op.OperationID, Outcome: result.Outcome, DeliveryWithheld: result.DeliveryWithheld}
 	if result.Outcome == "failed" {
-		return r.reportOutcome(ctx, receipt, errors.New("MCP catalog read failed"))
+		if _, err := r.reportOutcome(ctx, receipt, nil); err != nil {
+			return receipt, err
+		}
+		return receipt, ErrMCPToolFailed
 	}
 	if ctx.Err() != nil {
 		receipt.DeliveryWithheld = true

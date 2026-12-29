@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +31,7 @@ func TestMCPHost(t *testing.T) {
 		t.Fatalf("build host: %v: %s", err, out)
 	}
 	exe, pin := catalogPeer(t)
-	for _, mode := range []string{"read", "review", "review_unapproved", "review_cancel", "denied", "drop", "unsafe", "tool_error", "truncated_stream", "multiple_calls", "forged", "losing_leg", "stale", "redirect"} {
+	for _, mode := range []string{"read", "exit", "drift", "review", "review_drift", "review_unapproved", "review_cancel", "denied", "drop", "malformed", "malformed_error", "unsafe", "tool_error", "truncated_stream", "multiple_calls", "forged", "losing_leg", "stale", "redirect"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			entries, resource := filepath.Join(dir, "entries"), filepath.Join(dir, "resource")
@@ -77,8 +78,12 @@ func TestMCPHost(t *testing.T) {
 				t.Fatal("no proxy TCP listener")
 			}
 			key := f.cfg.Proxy.Auth.Keys[0].Key
+			socket := f.cfg.AgentControls.Socket
+			if mode == "tool_error" {
+				socket = rejectReceiptLookup(t, f)
+			}
 			bootstrap := map[string]any{
-				"runner_socket": f.cfg.AgentControls.Socket, "runner_token": f.token,
+				"runner_socket": socket, "runner_token": f.token,
 				"job_id": f.ticket.JobID, "node_id": f.nodes["reader"], "session_id": f.ticket.JobID + ".reader",
 				"proxy_key": key, "proxy_port": addr.Port, "path": f.path,
 				"executable": exe, "resource": resource, "revision": reg.Revision,
@@ -125,7 +130,7 @@ func TestMCPHost(t *testing.T) {
 				}
 				before, readErr := os.ReadFile(entries)
 				pending := f.queue.List()
-				if readErr != nil || len(before) != 0 || len(pending) != 1 || mode == "review" && !f.queue.ReviewAs(pending[0].ID, "issuer", "oidc:reviewer", true) {
+				if readErr != nil || len(before) != 0 || len(pending) != 1 || (mode == "review" || mode == "review_drift") && !f.queue.ReviewAs(pending[0].ID, "issuer", "oidc:reviewer", true) {
 					t.Fatal("approval or premature dispatch")
 				}
 				if mode == "review_cancel" {
@@ -161,11 +166,11 @@ func TestMCPHost(t *testing.T) {
 			}
 			want, calls := "denied", 0
 			switch mode {
-			case "read", "review", "unsafe", "losing_leg":
+			case "read", "exit", "review", "unsafe", "losing_leg":
 				want, calls = "succeeded", 1
 			case "tool_error":
 				want, calls = "failed", 1
-			case "drop":
+			case "drop", "malformed", "malformed_error":
 				want, calls = "unknown", 1
 			}
 			got, readErr := os.ReadFile(entries)
@@ -178,6 +183,12 @@ func TestMCPHost(t *testing.T) {
 			}
 			if reply.Status != wantStatus || reply.Withheld != (mode == "unsafe") {
 				t.Fatal("unexpected projection or withholding")
+			}
+			if calls == 0 {
+				var grants int
+				if err = f.history.DB().QueryRow("SELECT count(*) FROM agent_events WHERE kind='read_authorized'").Scan(&grants); err != nil || grants != 0 {
+					t.Fatal("unexpected read grant", grants, err)
+				}
 			}
 			if calls == 0 && reply.Operation != "" {
 				t.Fatal("exposed an identifier on denial")
@@ -199,4 +210,29 @@ func TestMCPHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A failed tool can have a successfully recorded receipt. Refuse lookup
+// to prove the host does not second-guess a confirmed write.
+func rejectReceiptLookup(t *testing.T, f *agentFixture) string {
+	t.Helper()
+	socket := filepath.Join(f.dir, "post-only.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forward := &httputil.ReverseProxy{Transport: f.client.Transport, Rewrite: func(p *httputil.ProxyRequest) {
+		p.Out.URL.Scheme, p.Out.URL.Host = "http", "runner"
+	}}
+	srv := &http.Server{ReadHeaderTimeout: 2 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			t.Error("unnecessary lookup after acknowledged failure receipt")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		forward.ServeHTTP(w, r)
+	})}
+	go func() { _ = srv.Serve(listener) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return socket
 }

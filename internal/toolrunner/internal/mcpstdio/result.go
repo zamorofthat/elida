@@ -33,7 +33,7 @@ func parseResult(frame []byte, id string) Result {
 		return unknown
 	}
 	r := reply.Result
-	if r.Content.Kind() != '[' {
+	if (r.Meta != nil && r.Meta.Kind() != '{') || !validContent(r.Content) {
 		return unknown
 	}
 	switch string(r.IsError) {
@@ -63,4 +63,53 @@ func parseResult(frame []byte, id string) Result {
 		return Result{Outcome: "succeeded", DeliveryWithheld: true}
 	}
 	return Result{Outcome: "succeeded", Status: projection.Status}
+}
+
+// Validate the supplemental blocks before using even the execution outcome.
+// A well-formed block can still be unsafe to deliver. Only the exact text
+// mirror above is ever eligible alongside the structured status.
+func validContent(raw jsontext.Value) bool {
+	var blocks []struct {
+		Type     string  `json:"type"`
+		Text     *string `json:"text"`
+		URI      string  `json:"uri"`
+		Data     *string `json:"data"`
+		Mime     string  `json:"mimeType"`
+		Resource *struct {
+			URI  string  `json:"uri"`
+			Text *string `json:"text"`
+			Blob *string `json:"blob"`
+		} `json:"resource"`
+		Meta jsontext.Value `json:"_meta"`
+	}
+	if raw.Kind() != '[' || json.Unmarshal(raw, &blocks) != nil {
+		return false
+	}
+	for _, block := range blocks {
+		if block.Meta != nil && block.Meta.Kind() != '{' {
+			return false
+		}
+		switch block.Type {
+		case "text":
+			if block.Text == nil {
+				return false
+			}
+		case "resource_link":
+			if block.URI == "" {
+				return false
+			}
+		case "resource":
+			r := block.Resource
+			if r == nil || r.URI == "" || (r.Text == nil) == (r.Blob == nil) {
+				return false
+			}
+		case "image", "audio":
+			if block.Data == nil || block.Mime == "" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }

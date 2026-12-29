@@ -224,7 +224,7 @@ func run(ctx context.Context, in *bufio.Reader, out io.Writer) result {
 	if !rec.ValidRead() {
 		return denied
 	}
-	pending := err != nil && !recoverReceipt(ctx, reader, rec)
+	pending := err != nil && !errors.Is(err, toolrunner.ErrMCPToolFailed) && !recoverReceipt(ctx, reader, rec)
 	return result{Outcome: rec.Outcome, Operation: rec.OperationID, Status: status, Withheld: rec.DeliveryWithheld, Pending: pending}
 }
 

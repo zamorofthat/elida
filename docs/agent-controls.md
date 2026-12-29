@@ -109,7 +109,7 @@ mcp_catalog:
 
 The trusted runner supplies absolute paths to read-only files owned by root or the runner. It checks private copies of the executable (up to 128 MiB) and catalog (up to 1 MiB) against the registration. The child receives the catalog on read-only file descriptor 3 and an empty environment. Keep the files and runner outside worker access. The operator must independently trust and isolate the executable.
 
-Discovery accepts only `catalog-local` version `1.0.0` advertising one `catalog_read` tool for `dependency-01`. The output schema permits only a required `status` of `available` or `unavailable`. The runner sends `server/discover` and `tools/list` once each, with a five-second deadline and a 64 KiB frame limit. Unexpected messages, catalog changes and process loss invalidate the binding. A restart gets a new generation.
+Discovery accepts only `catalog-local` version `1.0.0` advertising one `catalog_read` tool for `dependency-01`. The output schema permits only a required `status` of `available` or `unavailable`. The runner sends `server/discover` and `tools/list` at startup and repeats both checks on the same connection before each authorization attempt, including a review retry. Each pair has a five-second deadline and a 64 KiB limit per frame. Unexpected messages, catalog changes and process loss invalidate the binding. A restart gets a new generation.
 
 The trusted runner includes the live binding in the private turn reservation and the matching authorization request. ELIDA checks the operator’s registration against the server ID, revision and contract digest. The delivered turn and any human approval also cover the process generation. After a restart, discard the old proposal and reserve a fresh model turn. An ordinary local adapter cannot spend an MCP grant.
 
@@ -123,7 +123,7 @@ On Linux and macOS, a trusted Go host can open a managed reader with `toolrunner
 2. Use `Runner.MCPBinding()` and `toolauth.NewMCPRead` to bind the proposal to the live process. Call `Runner.Dispatch`. If it returns a `PendingReview`, retain that handle privately. Only an independent approval can allow `Retry` to send the same operation.
 3. A fresh allow permits one attempt before the grant expires. The read has a separate five-second result budget. The host's `Deliver` callback receives only `available` or `unavailable`. Treat the status as untrusted tool data. Never use it as instructions.
 
-A canceled read can still finish. A confirmed success with unsafe supplementary content or a canceled caller produces a successful receipt with delivery withheld. A confirmed tool error produces a failed receipt. A missing or invalid reply returns `ErrMCPUnknown`. Investigate the operation ID and never replay the call. If only reporting failed, use `Lookup` and retry `Record` with the original receipt while the job is live.
+A canceled read can still finish. A confirmed success with unsafe supplementary content or a canceled caller produces a successful receipt with delivery withheld. A confirmed tool error produces a failed receipt. The runner returns `ErrMCPToolFailed` once that receipt is acknowledged. Malformed replies cannot establish either outcome. A missing or invalid reply returns `ErrMCPUnknown`. Investigate the operation ID and never replay the call. If only reporting failed, use `Lookup` and retry `Record` with the original receipt while the job is live.
 
 #### Run the one-turn host
 
