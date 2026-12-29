@@ -124,13 +124,11 @@ member's percentile (at least 0.95 critical, at least 0.75 warning, otherwise
 informational), and an `elida.tool_chain` object with `perplexity`,
 `percentile` and `class_used`. No tool names or arguments are included.
 
-## Upgrading a live tool-chain deployment
+## Independent scoring
 
-Earlier versions suppressed tool-chain points and findings while M3-lite
-was warming up or `fingerprint.shadow` was true. If you already configured
-an artifact and set `panel.tool_chain_shadow: false`, the tool-chain member
-now contributes at its configured weight in both cases. To keep it in
-observation mode, set `panel.tool_chain_shadow: true` before upgrading.
+A live tool-chain member can contribute points and findings during M3-lite
+warm-up and while `fingerprint.shadow` is true. Set `panel.tool_chain_shadow`
+to control tool-chain scoring independently.
 
 During warm-up the session record includes panel opinions and leaves the
 fingerprint fields empty. Once the baseline is ready, a shadow M3-lite

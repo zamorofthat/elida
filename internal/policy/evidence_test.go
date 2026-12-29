@@ -168,31 +168,31 @@ func TestSeenDecisionIDs_CapEvictsOldest(t *testing.T) {
 }
 
 func TestSessionEndRiskPoints(t *testing.T) {
+	const id = "reused"
 	e := NewEngine(Config{Enabled: true})
-	old := SessionMetrics{SessionID: "reused", StartTime: time.Now()}
-	current := func() bool { return true }
-	e.AddSessionEndRiskPoints(old, 20, "tool-chain", nil)
-	if e.IsFlagged(old.SessionID) {
+	old := SessionEnd{StartTime: time.Now()}
+	e.AddExternalRiskPoints(id, 20, "tool-chain", old)
+	if e.IsFlagged(id) {
 		t.Fatal("unverified ending contributed risk")
 	}
 
-	// The policy engine can see a replacement session before its first ending.
-	next := SessionMetrics{SessionID: old.SessionID, StartTime: old.StartTime.Add(time.Second)}
-	e.detectors[next.SessionID] = &SessionDetector{sessionGeneration: sessionGeneration{startedAt: next.StartTime}}
-	e.AddSessionEndRiskPoints(old, 20, "tool-chain", current)
-	if e.IsFlagged(next.SessionID) {
+	// A replacement can reach the policy engine before its first ending.
+	old.Current = func(string, time.Time, uint64) bool { return true }
+	next := SessionEnd{StartTime: old.StartTime.Add(time.Second), Current: old.Current}
+	e.detectors[id] = &SessionDetector{sessionGeneration: sessionGeneration{startedAt: next.StartTime}}
+	e.AddExternalRiskPoints(id, 20, "tool-chain", old)
+	if e.IsFlagged(id) {
 		t.Fatal("old report scored a replacement detector")
 	}
-	e.ReleaseSession(next.SessionID, next.StartTime, 0)
+	e.ReleaseSession(id, next.StartTime, 0)
 
 	// A newer ending can also have points without any detector.
-	next.ResumeCount = 1
-	e.AddSessionEndRiskPoints(next, 5, "tool-chain", current)
 	prior := next
-	prior.ResumeCount = 0
-	e.AddSessionEndRiskPoints(prior, 20, "tool-chain", current)
-	e.ReleaseSession(prior.SessionID, prior.StartTime, prior.ResumeCount)
-	if risk, _, _ := e.GetSessionRiskScore(next.SessionID); risk != 5 {
+	next.ResumeCount = 1
+	e.AddExternalRiskPoints(id, 5, "tool-chain", next)
+	e.AddExternalRiskPoints(id, 20, "tool-chain", prior)
+	e.ReleaseSession(id, prior.StartTime, prior.ResumeCount)
+	if risk, _, _ := e.GetSessionRiskScore(id); risk != 5 {
 		t.Errorf("old report changed newer risk to %v", risk)
 	}
 }

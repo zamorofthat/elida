@@ -560,15 +560,16 @@ func TestScoreFingerprint_IndependentMembers(t *testing.T) {
 	for _, tc := range []struct {
 		name                          string
 		warmUp                        int
+		wantScored                    bool
 		fingerprintShadow, toolShadow bool
 		wantRisk                      float64
 		wantM3, wantTool              int
 	}{
-		{"warming up with live tool-chain", 3, false, false, 10, 0, 1},
-		{"shadow fingerprint with live tool-chain", 2, true, false, 10, 0, 1},
-		{"both shadow", 2, true, true, 0, 0, 0},
-		{"live fingerprint with shadow tool-chain", 2, false, true, 20, 1, 0},
-		{"both live", 2, false, false, 20, 1, 1},
+		{name: "warming up with live tool-chain", warmUp: 3, wantScored: false, wantRisk: 10, wantTool: 1},
+		{name: "shadow fingerprint with live tool-chain", warmUp: 2, wantScored: true, fingerprintShadow: true, wantRisk: 10, wantTool: 1},
+		{name: "both shadow", warmUp: 2, wantScored: true, fingerprintShadow: true, toolShadow: true},
+		{name: "live fingerprint with shadow tool-chain", warmUp: 2, wantScored: true, toolShadow: true, wantRisk: 20, wantM3: 1},
+		{name: "both live", warmUp: 2, wantScored: true, wantRisk: 20, wantM3: 1, wantTool: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := panelScoreApp(t, func(c *config.Config) {
@@ -600,7 +601,7 @@ func TestScoreFingerprint_IndependentMembers(t *testing.T) {
 			if len(res.Opinions) != 2 || res.Opinions[1].Percentile != .99 || res.Opinions[1].Shadow != tc.toolShadow {
 				t.Fatalf("unexpected panel opinions %+v", res.Opinions)
 			}
-			if tc.warmUp > 2 {
+			if !tc.wantScored {
 				if res.Scored || res.Class != "" || res.Bucket != "" || res.Distance != 0 || countFingerprintScores(logs()) != 0 {
 					t.Errorf("warm-up produced a fingerprint score %+v", res)
 				}
@@ -624,7 +625,7 @@ func TestScoreFingerprint_IndependentMembers(t *testing.T) {
 
 func TestPanelRiskAfterKillNotification(t *testing.T) {
 	quietLogs(t)
-	for _, mode := range []string{"current", "resumed", "resumed with findings", "resumed and completed"} {
+	for _, mode := range []string{"current", "terminated during export", "resumed", "resumed with findings", "resumed and completed"} {
 		t.Run(mode, func(t *testing.T) {
 			a := panelScoreApp(t, func(c *config.Config) {
 				c.Fingerprint.Shadow = true
@@ -646,9 +647,18 @@ func TestPanelRiskAfterKillNotification(t *testing.T) {
 			s := a.manager.GetOrCreate("panel-kill", "primary", "client")
 			s.RecordToolCall("read", "function", "one", "{}")
 			s.RecordToolCall("unknown", "function", "two", "{}")
+			if mode == "terminated during export" {
+				report := a.manager.GetSessionEndCallback()
+				a.manager.SetSessionEndCallback(func(ended *session.Session) {
+					if !a.manager.Terminate(s.ID) {
+						t.Fatal("upgrade to permanent termination failed")
+					}
+					report(ended)
+				})
+			}
 			var wantRisk float64
 			store.notify = func() error {
-				if mode == "current" {
+				if mode == "current" || mode == "terminated during export" {
 					wantRisk = 20
 					return nil
 				}

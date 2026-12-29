@@ -1126,9 +1126,8 @@ panel:
 
 The panel requires both `fingerprint.enabled` and `storage.enabled`.
 A live tool-chain member contributes even during M3-lite warm-up or when
-`fingerprint.shadow` is true. This changes the behavior of deployments
-that already enabled live tool-chain scoring. Set `panel.tool_chain_shadow: true`
-and restart to return to observation only. See the [upgrade notes](panel.md#upgrading-a-live-tool-chain-deployment).
+`fingerprint.shadow` is true. Set `panel.tool_chain_shadow: true` and restart
+to return to observation only. See [independent scoring](panel.md#independent-scoring).
 
 ## Session ID Behavior
 

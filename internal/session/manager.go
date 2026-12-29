@@ -266,9 +266,18 @@ func (m *Manager) reportEnd(sess *Session) bool {
 	return true
 }
 
-// IsCurrentEnd checks the latest local end mark without reading the store.
-// A resume or a later ending supersedes the snapshot being exported.
-func (m *Manager) IsCurrentEnd(sess *Session) bool {
+// IsCurrentEnd checks the generation being scored without store I/O. A
+// permanent termination can move the end time of an already reported kill
+// without starting another generation or running another end callback.
+func (m *Manager) IsCurrentEnd(id string, start time.Time, resumes uint64) bool {
+	m.inflightMu.Lock()
+	defer m.inflightMu.Unlock()
+	mark, ok := m.ends[id]
+	return ok && !mark.waiting && !mark.end.IsZero() && mark.start.Equal(start) && mark.resumes == resumes
+}
+
+// endReported reports whether sess's current end has been reported.
+func (m *Manager) endReported(sess *Session) bool {
 	end := endMarkOf(sess)
 	m.inflightMu.Lock()
 	defer m.inflightMu.Unlock()
@@ -865,7 +874,7 @@ func (m *Manager) TerminateChecked(id string) (bool, error) {
 
 	// Terminating a session that was killed first moves its end time, so
 	// note beforehand whether the kill already reported it.
-	reported := m.IsCurrentEnd(sess)
+	reported := m.endReported(sess)
 
 	sess, err = m.changeSession(sess, func(s *Session) { s.terminateWith(m.killBlockConfig) })
 	if err != nil {
@@ -1016,7 +1025,7 @@ func (m *Manager) checkKilledSessionsForTermination() {
 
 	for _, sess := range sessions {
 		if sess.EndTime != nil && time.Since(*sess.EndTime) > m.killResumeTimeout {
-			reported := m.IsCurrentEnd(sess)
+			reported := m.endReported(sess)
 			sess.terminateWith(m.killBlockConfig)
 			if !m.persistTransition(sess) {
 				continue

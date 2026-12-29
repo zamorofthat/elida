@@ -3025,39 +3025,37 @@ func (e *Engine) EvidenceEvents(sessionID string) []ViolationEvent {
 	return out
 }
 
-// AddExternalRiskPoints adds points by ID. Session-end callers use AddSessionEndRiskPoints.
-// Unlike policy violations, these are one-time additions (no decay, no violation events).
-func (e *Engine) AddExternalRiskPoints(sessionID string, points int, source string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if points > 0 {
-		e.addRiskPointsLocked(sessionID, points, source, sessionGeneration{})
-	}
+// SessionEnd identifies a delayed score. Current checks the local end mark
+// under the policy lock, before a resumed session has necessarily produced
+// findings of its own. It must not call the policy engine or perform I/O.
+type SessionEnd struct {
+	StartTime   time.Time
+	ResumeCount uint64
+	Current     func(string, time.Time, uint64) bool
 }
 
-// AddSessionEndRiskPoints ignores delayed scores once a newer lifetime owns
-// the ID. The current check runs under the policy lock and must only read
-// local session state. A resume may have no detector or findings yet.
-func (e *Engine) AddSessionEndRiskPoints(end SessionMetrics, points int, source string, current func() bool) {
-	if points <= 0 {
+// AddExternalRiskPoints adds a one-time score without creating a violation.
+// A session-end scorer supplies its generation to reject stale updates.
+func (e *Engine) AddExternalRiskPoints(sessionID string, points int, source string, ending ...SessionEnd) {
+	if points <= 0 || len(ending) > 1 {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if current == nil || !current() {
-		return
+	if len(ending) == 1 {
+		end := ending[0]
+		if end.Current == nil || !end.Current(sessionID, end.StartTime, end.ResumeCount) {
+			return
+		}
+		if det := e.detectors[sessionID]; det != nil && det.newerThan(end.StartTime, end.ResumeCount) {
+			return
+		}
+		if fs := e.flaggedSessions[sessionID]; fs != nil && fs.generation.newerThan(end.StartTime, end.ResumeCount) {
+			return
+		}
 	}
-	if det := e.detectors[end.SessionID]; det != nil && det.newerThan(end.StartTime, end.ResumeCount) {
-		return
-	}
-	if fs := e.flaggedSessions[end.SessionID]; fs != nil && fs.generation.newerThan(end.StartTime, end.ResumeCount) {
-		return
-	}
-	e.addRiskPointsLocked(end.SessionID, points, source, sessionGeneration{end.StartTime, end.ResumeCount})
-}
 
-func (e *Engine) addRiskPointsLocked(sessionID string, points int, source string, generation sessionGeneration) {
 	flagged, exists := e.flaggedSessions[sessionID]
 	if !exists {
 		flagged = &FlaggedSession{
@@ -3067,8 +3065,8 @@ func (e *Engine) addRiskPointsLocked(sessionID string, points int, source string
 		}
 		e.flaggedSessions[sessionID] = flagged
 	}
-	if !generation.startedAt.IsZero() {
-		flagged.generation = generation
+	if len(ending) == 1 {
+		flagged.generation = sessionGeneration{ending[0].StartTime, ending[0].ResumeCount}
 	}
 	flagged.LastFlagged = time.Now()
 	previous := flagged.RiskScore
