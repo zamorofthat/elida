@@ -628,14 +628,8 @@ func (a *app) redactRecord(record *storage.SessionRecord) {
 	}
 }
 
-// fingerprintResult is what one scoreFingerprint call produced.
-//
-// Distance, Bucket and Class are the M3-lite outputs the session record has
-// always carried, and are meaningful only when Scored is true (the caller
-// leaves the record's fields untouched otherwise, as before). Opinions is the
-// eval surface: one entry per seated member, computed on every call — also
-// during warm-up and for a shadow member, where there is no score to persist
-// but the seating and each member's own judgement are still worth recording.
+// fingerprintResult carries M3-lite fields only when Scored is true.
+// Opinions include every seated member, even during M3-lite warm-up.
 type fingerprintResult struct {
 	Distance float64
 	Bucket   string
@@ -644,18 +638,8 @@ type fingerprintResult struct {
 	Opinions []storage.PanelOpinion
 }
 
-// scoreFingerprint routes session scoring through the behavioral panel.
-// M3-lite is the only live member, so this reconstructs exactly the outputs
-// the pre-panel implementation computed directly from a.fingerprinter: same
-// warm-up no-op, same shadow persist-without-enforce, same risk points
-// (source label = the driving member), the same OCSF findings (one per live
-// member at notable+, which with M3-lite alone is the former single emit for
-// a notable/anomalous/severe bucket), and the same single "fingerprint score"
-// line — never one for a warm-up session.
-//
-// The per-member opinions it returns alongside them are content-free by
-// construction (see panelOpinions), both in the record they are persisted on
-// and in the attributes of that one log line.
+// scoreFingerprint reports M3-lite scores independently of the panel's
+// risk and findings. A warming or shadow M3-lite reports zero anomaly.
 func (a *app) scoreFingerprint(snap *session.Session) fingerprintResult {
 	if a.panel == nil {
 		return fingerprintResult{}
@@ -666,53 +650,38 @@ func (a *app) scoreFingerprint(snap *session.Session) fingerprintResult {
 		slog.Error("fingerprint ingest failed", "session_id", snap.ID, "error", err)
 	}
 
-	v := a.panel.Assess(panel.BuildFeatures(snap))
+	features := panel.BuildFeatures(snap)
+	v := a.panel.Assess(features)
+	class := v.Class
+	if class == "" {
+		class = features.Class
+	}
+
 	res := fingerprintResult{Opinions: panelOpinions(v)}
-
-	// Find the M3-lite member's opinion (the only member whose score the
-	// session record carries). A member that did not sit, or that reported
-	// nothing, yields the zero opinion with a nil Detail.
-	op := opinionFor(v, "m3-lite")
-	if op.Detail == nil {
-		return res // warm-up: not enough data yet (unchanged, and unlogged)
+	if op := opinionFor(v, "m3-lite"); op.Detail != nil {
+		res.Bucket, _ = op.Detail["bucket"].(string)
+		res.Distance, _ = op.Detail["distance"].(float64)
+		res.Class = class
+		res.Scored = true
+		shadow, _ := op.Detail["shadow"].(bool)
+		slog.Info("fingerprint score",
+			"session_id", snap.ID,
+			"class", class,
+			"distance", res.Distance,
+			"bucket", res.Bucket,
+			"shadow", shadow,
+			"panel_driver", v.Driver,
+			"panel_risk", v.RiskScore,
+			"members", res.Opinions,
+		)
 	}
 
-	res.Bucket, _ = op.Detail["bucket"].(string)
-	res.Distance, _ = op.Detail["distance"].(float64)
-	shadow, _ := op.Detail["shadow"].(bool)
-
-	res.Class = v.Class // "" today; M3-lite doesn't set Class, so this falls through
-	if res.Class == "" {
-		res.Class = fingerprint.SessionClass(snap)
-	}
-	res.Scored = true
-
-	slog.Info("fingerprint score",
-		"session_id", snap.ID,
-		"class", res.Class,
-		"distance", res.Distance,
-		"bucket", res.Bucket,
-		"shadow", shadow,
-		"panel_driver", v.Driver,
-		"panel_risk", v.RiskScore,
-		"members", res.Opinions,
-	)
-
-	if shadow {
-		return res // shadow: score is persisted but never enforced
-	}
-
-	// Add risk points for notable+ scores
 	points, source := riskPointsFromVerdict(v)
 	if points > 0 && a.policyEngine != nil {
 		a.policyEngine.AddExternalRiskPoints(snap.ID, points, source)
 	}
 
-	// Emit one OCSF 2004 finding per live member at notable+ (see
-	// anomalyFindingMembers). With M3-lite the only live member — the
-	// shipped posture — that is exactly the former single emit for a
-	// notable/anomalous/severe bucket: same builder, same severity, same
-	// backend. A member with no finding mapping yet emits nothing.
+	// One member drives risk, but each qualifying live member earns a finding.
 	if a.ocsfEmitter != nil {
 		for _, name := range anomalyFindingMembers(v) {
 			var finding telemetry.OCSFDetectionFinding
@@ -727,7 +696,7 @@ func (a *app) scoreFingerprint(snap *session.Session) fingerprintResult {
 				pct, _ := tc.Detail["percentile"].(float64)
 				ppl, _ := tc.Detail["perplexity"].(float64)
 				classUsed, _ := tc.Detail["class_used"].(string)
-				finding = telemetry.BuildToolChainAnomalyDetection(snap.ID, pct, ppl, classUsed, res.Class)
+				finding = telemetry.BuildToolChainAnomalyDetection(snap.ID, pct, ppl, classUsed, class)
 			default:
 				continue
 			}

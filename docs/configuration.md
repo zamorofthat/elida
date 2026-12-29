@@ -1124,10 +1124,11 @@ panel:
 | `panel.tool_chain_shadow` | `true` | `true`: the member is assessed, persisted in `panel_opinions` and counted on `/control/panel`, but never changes risk points or OCSF findings. |
 | `panel.tool_chain_weight` | `1.0` | Validated to `[0, 1]`. A live member adds `round(weight * percentile * 20)` risk points, so a weight of 0.5 adds at most 10. |
 
-The panel only runs when `fingerprint.enabled` is `true` and storage is
-enabled. A promoted member also needs `fingerprint.shadow: false`; while
-M3-lite is in shadow no panel member adds points or findings. Roll a
-promoted member back with `tool_chain_shadow: true`.
+The panel requires both `fingerprint.enabled` and `storage.enabled`.
+A live tool-chain member contributes even during M3-lite warm-up or when
+`fingerprint.shadow` is true. This changes the behavior of deployments
+that already enabled live tool-chain scoring. Set `panel.tool_chain_shadow: true`
+and restart to return to observation only. See the [upgrade notes](panel.md#upgrading-a-live-tool-chain-deployment).
 
 ## Session ID Behavior
 

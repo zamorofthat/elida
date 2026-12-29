@@ -13,11 +13,9 @@ Shipped posture:
 | `m3-lite` | live, weight 1.0 | The behavioral fingerprint (see `fingerprint.*`): Mahalanobis distance over structural session features, bucketed. Its seat is fixed in code. |
 | `tool-chain` | **shadow** by default, and only seated when an artifact is configured | How improbable the session's ordered tool-call sequence is under a per-class Markov chain, as a calibrated percentile. |
 
-M3-lite is the only member that affects risk points or findings. The
-tool-chain member is observed, persisted and counted, but a shadow member
-never changes the panel's `RiskScore`, class, risk points or OCSF findings.
-Nothing in the shipped configuration promotes it. See [the promotion
-gate](#the-promotion-gate).
+The two shadow settings are independent. The shipped configuration keeps
+tool-chain scoring opt-in. Review the [promotion gate](#the-promotion-gate)
+before enabling it.
 
 The panel exists only when behavioral fingerprinting is running
 (`fingerprint.enabled: true` with `storage.enabled: true`). It is evaluated
@@ -126,16 +124,17 @@ member's percentile (at least 0.95 critical, at least 0.75 warning, otherwise
 informational), and an `elida.tool_chain` object with `perplexity`,
 `percentile` and `class_used`. No tool names or arguments are included.
 
-## `fingerprint.shadow` caveat
+## Upgrading a live tool-chain deployment
 
-`fingerprint.shadow` defaults to `true`: M3-lite scores and persists but
-never adds points. The session scoring path returns before adding risk
-points or emitting findings when M3-lite is in shadow, and that return
-applies to the whole panel. A live tool-chain member therefore adds no
-points and emits no finding while `fingerprint.shadow` is `true`. To make a
-promoted tool-chain member count, `fingerprint.shadow` must also be `false`.
-Opinions are still persisted and the `fingerprint score` line is still
-logged in that state.
+Earlier versions suppressed tool-chain points and findings while M3-lite
+was warming up or `fingerprint.shadow` was true. If you already configured
+an artifact and set `panel.tool_chain_shadow: false`, the tool-chain member
+now contributes at its configured weight in both cases. To keep it in
+observation mode, set `panel.tool_chain_shadow: true` before upgrading.
+
+During warm-up the session record includes panel opinions and leaves the
+fingerprint fields empty. Once the baseline is ready, a shadow M3-lite
+records its score without adding points or emitting findings.
 
 ## The promotion gate
 
@@ -148,26 +147,15 @@ shadow evidence clears all of the following, measured from `panel_opinions`:
 - A p95 anomaly that moves by no more than 0.05 between artifacts built from
   two disjoint halves of the data.
 
-First flip: set `tool_chain_shadow: false` with `tool_chain_weight` at 0.5
-or lower (and `fingerprint.shadow: false`, see above), restart, and observe
-for a window. A weight of 0.5 caps the member at 10 points. Raise the weight
-only after that window.
+After the gate passes, set `panel.tool_chain_shadow: false` with
+`panel.tool_chain_weight` at 0.5 or lower and restart. A weight of 0.5 caps
+the member at 10 points. Observe a full evaluation window before raising
+the weight.
 
-**Roll back:** set `panel.tool_chain_shadow: true` and restart. The member
-goes back to observe-only and its points and findings stop; its opinions
-keep being recorded.
+To roll back, set `panel.tool_chain_shadow: true` and restart. ELIDA keeps
+recording opinions and stops adding tool-chain points and findings.
 
-### Before promoting tool-chain (2b-ii)
-
-Do not flip the tool-chain member live yet. The session scoring path returns
-early when M3-lite has no detail, which is the case during M3-lite warm-up
-(and, as above, when M3-lite is in shadow). That return suppresses risk
-points and OCSF findings for **all** members, including a live tool-chain.
-Until that path is changed, a live tool-chain member would add nothing for
-any session scored during M3-lite warm-up. Revisit it before the first live
-flip.
-
-Also not implemented yet:
+## Reporting limits
 
 - The dashboard does not display the panel driver or the tool-chain
   percentile.
