@@ -266,8 +266,9 @@ func (m *Manager) reportEnd(sess *Session) bool {
 	return true
 }
 
-// endReported reports whether sess's current end has been reported.
-func (m *Manager) endReported(sess *Session) bool {
+// IsCurrentEnd checks the latest local end mark without reading the store.
+// A resume or a later ending supersedes the snapshot being exported.
+func (m *Manager) IsCurrentEnd(sess *Session) bool {
 	end := endMarkOf(sess)
 	m.inflightMu.Lock()
 	defer m.inflightMu.Unlock()
@@ -864,7 +865,7 @@ func (m *Manager) TerminateChecked(id string) (bool, error) {
 
 	// Terminating a session that was killed first moves its end time, so
 	// note beforehand whether the kill already reported it.
-	reported := m.endReported(sess)
+	reported := m.IsCurrentEnd(sess)
 
 	sess, err = m.changeSession(sess, func(s *Session) { s.terminateWith(m.killBlockConfig) })
 	if err != nil {
@@ -1015,7 +1016,7 @@ func (m *Manager) checkKilledSessionsForTermination() {
 
 	for _, sess := range sessions {
 		if sess.EndTime != nil && time.Since(*sess.EndTime) > m.killResumeTimeout {
-			reported := m.endReported(sess)
+			reported := m.IsCurrentEnd(sess)
 			sess.terminateWith(m.killBlockConfig)
 			if !m.persistTransition(sess) {
 				continue

@@ -678,7 +678,10 @@ func (a *app) scoreFingerprint(snap *session.Session) fingerprintResult {
 
 	points, source := riskPointsFromVerdict(v)
 	if points > 0 && a.policyEngine != nil {
-		a.policyEngine.AddExternalRiskPoints(snap.ID, points, source)
+		end := policy.SessionMetrics{SessionID: snap.ID, StartTime: snap.StartTime, ResumeCount: snap.ResumeCount()}
+		a.policyEngine.AddSessionEndRiskPoints(end, points, source, func() bool {
+			return a.manager == nil || a.manager.IsCurrentEnd(snap)
+		})
 	}
 
 	// One member drives risk, but each qualifying live member earns a finding.

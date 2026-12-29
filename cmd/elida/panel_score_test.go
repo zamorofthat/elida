@@ -621,3 +621,66 @@ func TestScoreFingerprint_IndependentMembers(t *testing.T) {
 		})
 	}
 }
+
+func TestPanelRiskAfterKillNotification(t *testing.T) {
+	quietLogs(t)
+	for _, mode := range []string{"current", "resumed", "resumed with findings", "resumed and completed"} {
+		t.Run(mode, func(t *testing.T) {
+			a := panelScoreApp(t, func(c *config.Config) {
+				c.Fingerprint.Shadow = true
+				c.Fingerprint.WarmUp = 3
+				c.Panel.ToolChainArtifact = filepath.Join("..", "..", "internal", "panel", "testdata", "tool-chain.golden.json")
+				c.Panel.ToolChainShadow = false
+				c.Policy.Enabled = true
+				c.Policy.RiskLadder.Enabled = true
+				c.Policy.RiskLadder.Thresholds = []config.RiskThresholdConfig{{Score: 20, Action: "block"}}
+			})
+			store := &killNotificationStore{MemoryStore: session.NewMemoryStore()}
+			a.manager = session.NewManager(store, time.Minute)
+			a.initSessionEndCallback()
+			if err := a.setupPolicyEngine(); err != nil {
+				t.Fatal(err)
+			}
+			nozzle := &recordingNozzle{}
+			a.ocsfEmitter = telemetry.NewOCSFEmitterForTest([]telemetry.OCSFNozzle{nozzle})
+			s := a.manager.GetOrCreate("panel-kill", "primary", "client")
+			s.RecordToolCall("read", "function", "one", "{}")
+			s.RecordToolCall("unknown", "function", "two", "{}")
+			var wantRisk float64
+			store.notify = func() error {
+				if mode == "current" {
+					wantRisk = 20
+					return nil
+				}
+				if !a.manager.Resume(s.ID) {
+					t.Fatal("resume failed")
+				}
+				switch mode {
+				case "resumed with findings":
+					a.policyEngine.RecordInstructionViolation(s.ID, policy.Violation{RuleName: "after_resume", Severity: policy.SeverityWarning})
+					wantRisk, _, _ = a.policyEngine.GetSessionRiskScore(s.ID)
+					if wantRisk <= 0 || wantRisk >= 20 {
+						t.Fatalf("invalid control risk %v", wantRisk)
+					}
+				case "resumed and completed":
+					a.manager.Complete(s.ID)
+					wantRisk = 20 // Only the resumed completion can contribute.
+				}
+				return nil
+			}
+			if !a.manager.Kill(s.ID) {
+				t.Fatal("kill failed")
+			}
+			if got, action, _ := a.policyEngine.GetSessionRiskScore(s.ID); got != wantRisk {
+				t.Errorf("risk %v (%s) after kill report, want %v", got, action, wantRisk)
+			}
+			wantFindings := 1
+			if mode == "resumed and completed" {
+				wantFindings++
+			}
+			if got := nozzle.count(`"tool-chain Markov"`); got != wantFindings {
+				t.Errorf("got %d historical findings, want %d", got, wantFindings)
+			}
+		})
+	}
+}
