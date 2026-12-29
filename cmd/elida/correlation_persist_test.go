@@ -222,7 +222,7 @@ func TestCorrelationStore_RepeatedRulePersistsRetainedMatchOnly(t *testing.T) {
 	sess, _ := a.manager.Get(id)
 	snap := sess.Snapshot()
 	rec := storage.SessionRecord{ID: id, StartTime: snap.StartTime}
-	a.enrichRecordFromPolicy(&rec, id, snap.StartTime)
+	enrichRecordFromPolicy(&rec, a.policyEngine.GetFlaggedSession(id))
 	var hist []storage.Violation
 	for _, v := range rec.Violations {
 		if strings.HasPrefix(v.RuleName, "correlation.") {

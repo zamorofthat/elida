@@ -494,7 +494,12 @@ func BuildToolChainAnomalyDetection(sessionID string, percentile, perplexity flo
 // has already advanced or been released. Preserve the existing compound
 // score fields for consumers of the real-time feed.
 func BuildAnomalyAlert(sessionID string, v policy.Violation) OCSFDetectionFinding {
+	// Direct callers can bypass policy recording. Omit unencodable measurements
+	// here so a single NaN or infinity cannot prevent JSON export of the alert.
 	a := v.Anomaly
+	if a != nil && !a.Finite() {
+		a = nil
+	}
 	var finding OCSFDetectionFinding
 	if v.EventCategory == "compound_anomaly" && a != nil {
 		finding = BuildCompoundAnomalyDetection(sessionID, a.Score, a.RateScore, a.EntropyScore, v.RuleName)

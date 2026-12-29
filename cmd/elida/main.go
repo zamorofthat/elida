@@ -519,7 +519,10 @@ func (a *app) initSessionEndCallback() {
 			TranslationDropped: snap.TranslationDropped,
 		}
 
-		a.enrichRecordFromPolicy(&record, snap.ID, snap.StartTime)
+		if a.policyEngine != nil {
+			findings := a.policyEngine.ClaimSessionFindings(snap.ID, snap.StartTime, resumes)
+			enrichRecordFromPolicy(&record, findings)
+		}
 		a.enrichRecordFromCaptureBuffer(&record, snap.ID)
 		a.redactRecord(&record)
 		res := a.scoreFingerprint(&snap)
@@ -543,26 +546,13 @@ func (a *app) initSessionEndCallback() {
 	})
 }
 
-// enrichRecordFromPolicy adds the policy engine's captures, violations (with
-// their representative semantic metadata) and per-decision semantic records
-// for the ending session to its record.
-//
-// Only this session instance's violations and decision records are added.
-// A violation that last fired before start was carried over by a retained
-// block/terminate entry from an earlier session with the same ID; it is
-// skipped here, at the source, so neither SQLite events nor the OTEL/OCSF
-// export (which are built from this record) report it again for a session
-// whose requests were all refused. SQLite history still holds it:
-// SaveSession carries it from the stored row.
-func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID string, start time.Time) {
-	if a.policyEngine == nil {
-		return
-	}
-	flagged := a.policyEngine.GetFlaggedSession(sessionID)
+// enrichRecordFromPolicy copies a policy snapshot without claiming findings.
+// Only the session-end callback claims the events for SQLite and telemetry.
+func enrichRecordFromPolicy(record *storage.SessionRecord, flagged *policy.FlaggedSession) {
 	if flagged == nil {
 		return
 	}
-	slog.Debug("found flagged session for history", "session_id", sessionID, "captures", len(flagged.CapturedContent), "violations", len(flagged.Violations))
+	slog.Debug("found flagged session for history", "session_id", record.ID, "captures", len(flagged.CapturedContent), "violations", len(flagged.Violations))
 	for _, cap := range flagged.CapturedContent {
 		record.CapturedContent = append(record.CapturedContent, storage.CapturedRequest{
 			Timestamp:    cap.Timestamp,
@@ -574,9 +564,6 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 		})
 	}
 	for _, v := range flagged.Violations {
-		if !v.ForSessionSave(start) {
-			continue
-		}
 		record.Violations = append(record.Violations, storage.Violation{
 			RuleName:      v.RuleName,
 			Description:   v.Description,
@@ -601,7 +588,7 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 	}
 	// Same ending-instance rule as the violations above. The records carry
 	// no content, so they need no redaction.
-	record.SemanticDecisions = storage.SemanticDecisionsFromPolicy(flagged.SemanticDecisions, start)
+	record.SemanticDecisions = storage.SemanticDecisionsFromPolicy(flagged.SemanticDecisions, record.StartTime)
 	record.SemanticDecisionsDropped = flagged.SemanticDecisionsDropped
 }
 
@@ -1046,6 +1033,12 @@ func (a *app) setupPolicyEngine() error {
 	}
 
 	a.policyEngine = policy.NewEngine(policy.Config{
+		ActiveResume: func(id string) (time.Time, uint64) {
+			if a.manager == nil {
+				return time.Time{}, 0
+			}
+			return a.manager.ActiveResume(id)
+		},
 		Enabled:        a.cfg.Policy.Enabled,
 		Mode:           a.cfg.Policy.Mode,
 		CaptureContent: a.cfg.Policy.CaptureContent,
@@ -1064,7 +1057,7 @@ func (a *app) setupPolicyEngine() error {
 	})
 
 	// Wire anomaly callback for real-time OCSF 2004 emission
-	a.policyEngine.SetAnomalyCallback(func(sessionID string, v policy.Violation, _ *policy.SessionDetector) {
+	a.policyEngine.SetAnomalyCallback(func(sessionID string, v policy.Violation) {
 		if a.ocsfEmitter == nil {
 			return
 		}

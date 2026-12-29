@@ -185,6 +185,27 @@ endings or 8 MiB of serialized data per process, whichever comes first.
 Graceful shutdown makes one final attempt. A crash or a restart during
 a storage outage can lose buffered endings.
 
+#### Recover unreadable session history
+
+When ELIDA needs stored evidence to merge a session ending, invalid JSON in
+that evidence aborts the transaction. The existing row and audit events stay
+intact. Treating a damaged field as empty could permanently erase evidence.
+Retries keep failing until the field is repaired.
+
+The in-memory buffer retries in order per session ID. A damaged row can
+delay later endings for that ID. The durable queue replays in one sequence,
+so a damaged row at the front can delay other sessions too.
+
+1. Check the write error for the affected history field and preserve the
+   damaged data. Follow the [storage outage procedure](#respond-to-a-storage-outage)
+   to protect pending endings. Restarting can lose the in-memory buffer.
+2. Recover the affected field from a verified copy of the same session
+   record. Keep the recovery queue and its replay position intact. Avoid
+   clearing the field or deleting the row to make retries succeed.
+3. Let ELIDA retry queued endings. Check `history.pending`, `history.recovered`
+   and `history.dropped` in [`/control/stats`](api.md). Confirm the recovered
+   findings and their event IDs in [session history](session-records.md#evidence-after-a-resume).
+
 #### Enable durable recovery
 
 Set `storage.recovery.enabled` to write each completed session to a local

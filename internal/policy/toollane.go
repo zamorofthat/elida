@@ -126,13 +126,14 @@ type toolSession struct {
 }
 
 type toolJob struct {
-	sessionID string
-	state     *toolSession
-	corr      *correlation.Engine
-	taxonomy  *correlation.Taxonomy
-	at        time.Time
-	calls     []ToolCall
-	bytes     int64
+	sessionID  string
+	generation sessionGeneration
+	state      *toolSession
+	corr       *correlation.Engine
+	taxonomy   *correlation.Taxonomy
+	at         time.Time
+	calls      []ToolCall
+	bytes      int64
 }
 
 type toolLane struct {
@@ -211,6 +212,10 @@ func (e *Engine) enqueueToolCalls(sessionID string, taxonomy *correlation.Taxono
 		return
 	}
 
+	var generation sessionGeneration
+	if e.activeResume != nil {
+		generation.startedAt, generation.resumeCount = e.activeResume(sessionID)
+	}
 	e.mu.Lock()
 	corr := e.correlation
 	if corr == nil || e.taxonomy != taxonomy || e.retained[sessionID] != 0 {
@@ -246,7 +251,7 @@ func (e *Engine) enqueueToolCalls(sessionID string, taxonomy *correlation.Taxono
 	}
 
 	e.tools.once.Do(e.startToolLane)
-	job := toolJob{sessionID: sessionID, state: state, corr: corr, taxonomy: taxonomy, at: time.Now(), calls: batch, bytes: held}
+	job := toolJob{sessionID: sessionID, generation: generation, state: state, corr: corr, taxonomy: taxonomy, at: time.Now(), calls: batch, bytes: held}
 	e.tools.pending.Add(1)
 	if e.tools.closed.Load() {
 		e.finishToolJob(&job)
@@ -528,11 +533,7 @@ func (e *Engine) processToolJob(job *toolJob) {
 		e.correlationDiscarded.Add(uint64(len(matches)))
 		return
 	}
-	mv := make([]Violation, len(matches))
-	for i, m := range matches {
-		mv[i] = e.matchViolationLocked(m)
-	}
-	e.recordViolationsLocked(job.sessionID, mv, nil)
+	e.recordMatchesLocked(job.sessionID, matches, job.generation)
 }
 
 // identify returns the call ID to build a tool event ID from ("" for the

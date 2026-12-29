@@ -170,6 +170,18 @@ Each policy violation includes source attribution and SIEM classification:
 
 `correlation` holds the retained match per rule: a later firing of the rule in the session replaces the earlier evidence, so the column is not a ledger of every match.
 
+### Evidence after a resume
+
+When a killed session resumes, `GET /control/history/{id}` keeps the later
+session state and totals even if the kill report arrives last. SQLite
+combines the findings, enabled captures, semantic decisions and shadow
+matches from both endings within the history limits. A resumed completion
+does not reissue a `violation_detected` event for a finding the kill
+already reported. Match each reported finding to its event by `event_id`.
+
+An SDR proof verifies that an event belongs to the recorded event set.
+It does not cover captured bodies or prove the session row is complete.
+
 ### Anomaly evidence
 
 With SQLite enabled, look up `violations[].anomaly` in
@@ -192,6 +204,8 @@ resumed session does not generate a second audit event for the old finding.
 Both store `detected_at`, `metric`, `score`, `comparison`, `threshold`,
 `samples` and `min_samples`. A score of zero is a measured value. The
 snapshot contains no request text, response text or byte frequencies.
+If a producer supplies a non-finite measurement, ELIDA logs a warning
+and keeps the finding and risk score without the numeric snapshot.
 [Capture settings](#capture-modes) govern stored content separately.
 
 For evidence that must survive a history outage and restart, enable

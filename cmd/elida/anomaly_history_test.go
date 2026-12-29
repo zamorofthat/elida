@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -245,5 +246,113 @@ func TestResumePreservesAnomalyHistory(t *testing.T) {
 				t.Fatalf("got %d audit findings after resume, want one: %v", len(events), err)
 			}
 		})
+	}
+}
+
+// Deliver the notification synchronously to force a resume between the
+// committed kill and its report, before the exporter even starts.
+type killNotificationStore struct {
+	*session.MemoryStore
+	notify func() error
+}
+
+func (s *killNotificationStore) PublishKill(*session.Session) error {
+	return s.notify()
+}
+
+func TestKillNotificationResume(t *testing.T) {
+	quietLogs(t)
+	for _, name := range []string{"metric", "instruction", "anomaly"} {
+		t.Run(name, func(t *testing.T) {
+			history := name == "anomaly"
+			a := detectorApp(t, history)
+			store := &killNotificationStore{MemoryStore: session.NewMemoryStore()}
+			a.manager = session.NewManager(store, time.Minute)
+			a.initSessionEndCallback()
+			s := a.manager.GetOrCreate("resume-before-export", "backend", "client")
+			if history {
+				triggerCompoundFinding(t, a, s)
+			}
+			var risk float64
+			var detector *policy.SessionDetector
+			store.notify = func() error {
+				if !a.manager.Resume(s.ID) {
+					return errors.New("resume failed")
+				}
+				if history {
+					for range 5 {
+						detectorTurn(a, s)
+					}
+					detector = a.policyEngine.GetDetector(s.ID)
+					if detector == nil {
+						return errors.New("missing resumed detector")
+					}
+					return nil
+				}
+				if name == "instruction" {
+					a.policyEngine.RecordInstructionViolation(s.ID, policy.Violation{RuleName: "after_resume", Severity: policy.SeverityWarning})
+				} else {
+					a.policyEngine.Evaluate(policy.SessionMetrics{SessionID: s.ID, StartTime: s.StartTime, ResumeCount: s.ResumeCount(), RequestCount: 10000})
+				}
+				risk, _, _ = a.policyEngine.GetFlaggedSessionRisk(s.ID)
+				if risk <= 0 || a.policyEngine.GetDetector(s.ID) != nil {
+					return errors.New("expected risk without a detector")
+				}
+				return nil
+			}
+			if !a.manager.Kill(s.ID) || !s.IsActive() {
+				t.Fatal("expected kill and resume")
+			}
+			if got, _, ok := a.policyEngine.GetFlaggedSessionRisk(s.ID); !history && (!ok || got != risk) {
+				t.Errorf("delayed kill changed resumed risk from %v to %v", risk, got)
+			}
+			if a.policyEngine.GetDetector(s.ID) != detector {
+				t.Error("lost resumed detector")
+			}
+			a.manager.Complete(s.ID)
+			if history {
+				checkCompoundHistory(t, a.sqliteStore, s.ID)
+			}
+			if a.policyEngine.GetDetector(s.ID) != nil || a.policyEngine.IsFlagged(s.ID) {
+				t.Error("completed session leaked live policy state")
+			}
+		})
+	}
+}
+
+func TestKillNotificationClaimsEachFindingOnce(t *testing.T) {
+	quietLogs(t)
+	a := detectorApp(t, true)
+	store := &killNotificationStore{MemoryStore: session.NewMemoryStore()}
+	a.manager = session.NewManager(store, time.Minute)
+	a.initSessionEndCallback()
+	s := a.manager.GetOrCreate("ordinary-overlap", "backend", "client")
+	a.policyEngine.RecordInstructionViolation(s.ID, policy.Violation{RuleName: "before", Severity: policy.SeverityWarning})
+	store.notify = func() error {
+		if !a.manager.Resume(s.ID) {
+			return errors.New("resume failed")
+		}
+		a.policyEngine.RecordInstructionViolation(s.ID, policy.Violation{RuleName: "after", Severity: policy.SeverityWarning})
+		return nil
+	}
+	if !a.manager.Kill(s.ID) || !s.IsActive() {
+		t.Fatal("expected a resumed session")
+	}
+	a.manager.Complete(s.ID)
+	row, err := a.sqliteStore.GetSession(s.ID)
+	if err != nil || row == nil || len(row.Violations) != 2 || row.Violations[0].RuleName != "before" || row.Violations[1].RuleName != "after" {
+		t.Fatalf("missing findings in completed session: %+v, %v", row, err)
+	}
+	events, err := a.sqliteStore.ListEvents(storage.ListEventsOptions{SessionID: s.ID, Type: storage.EventViolationDetected})
+	if err != nil || len(events) != 2 {
+		t.Fatalf("got %d violation events, want exactly one per finding: %v", len(events), err)
+	}
+	want := map[string]string{"before": row.Violations[0].EventID, "after": row.Violations[1].EventID}
+	for _, event := range events {
+		var v storage.ViolationDetectedData
+		if err := json.Unmarshal(event.Data, &v); err != nil || v.EventID == "" || want[v.RuleName] != v.EventID {
+			t.Fatalf("unmatched or repeated finding %s: %v", event.Data, err)
+		}
+		delete(want, v.RuleName)
 	}
 }

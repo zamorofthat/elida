@@ -227,3 +227,75 @@ func TestKillReportKeepsOriginalLifetime(t *testing.T) {
 		t.Fatal("kill report picked up the resumed lifetime")
 	}
 }
+
+type completeBeforeReportStore struct {
+	*MemoryStore
+	manager *Manager
+}
+
+func (s *completeBeforeReportStore) PublishKill(killed *Session) error {
+	if !s.manager.Resume(killed.ID) {
+		return errors.New("resume failed")
+	}
+	s.manager.Complete(killed.ID)
+	return nil
+}
+
+func TestLateKillKeepsCompletionMark(t *testing.T) {
+	store := &completeBeforeReportStore{MemoryStore: NewMemoryStore()}
+	m := NewManager(store, time.Minute)
+	store.manager = m
+	m.retentionPeriod = -time.Second
+	var killed, completed int
+	m.SetSessionEndCallback(func(s *Session) {
+		switch s.GetState() {
+		case Killed:
+			killed++
+		case Completed:
+			completed++
+		}
+	})
+	s := m.GetOrCreate("late-kill", "backend", "client")
+	if !m.Kill(s.ID) {
+		t.Fatal("kill failed")
+	}
+	m.cleanup()
+	if killed != 1 || completed != 1 {
+		t.Errorf("kill reports = %d, completion reports = %d, want one each", killed, completed)
+	}
+}
+
+func TestTrackedRequestObservesPeerResume(t *testing.T) {
+	store := NewCopyStore()
+	m, peer := NewManager(store, time.Minute), NewManager(store, time.Minute)
+	s, err := m.AcquireByClient("192.0.2.1", "backend", "http://backend")
+	if err != nil || s == nil || !m.Kill(s.ID) || !peer.Resume(s.ID) {
+		t.Fatal("could not resume on peer")
+	}
+	current, err := m.AcquireByClient("192.0.2.1", "backend", "http://backend")
+	if err != nil || current == nil || current.ID != s.ID {
+		t.Fatal("could not reacquire resumed session")
+	}
+	finish := m.TrackRequest(current)
+	if start, resumes := m.ActiveResume(s.ID); !start.Equal(s.StartTime) || resumes != 1 {
+		t.Errorf("peer resume missing before request evaluation: %v %d", start, resumes)
+	}
+	finish()
+	m.Complete(s.ID)
+	if _, resumes := m.ActiveResume(s.ID); resumes != 0 {
+		t.Error("completion left an active resume")
+	}
+}
+
+func TestResumeThenTerminateReportsBothEndings(t *testing.T) {
+	bothStores(t, func(t *testing.T, store Store) {
+		m, rec := endManager(store)
+		s := m.GetOrCreate("resume-terminate", "backend", "client")
+		if !m.Kill(s.ID) || !m.Resume(s.ID) || !m.Terminate(s.ID) {
+			t.Fatal("kill, resume, terminate failed")
+		}
+		if got := len(rec.ends(s.ID)); got != 2 {
+			t.Fatalf("reported %d endings, want both kill and termination", got)
+		}
+	})
+}

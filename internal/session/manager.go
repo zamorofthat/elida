@@ -88,27 +88,29 @@ type Manager struct {
 }
 
 // endMark is the end-reporting state of one end of one session. The start
-// time tells instances apart (an ID can be reused) and the end time tells
-// one instance's ends apart (a killed session can be resumed and end again).
+// time distinguishes reused IDs. The resume count orders successive kills even
+// when the clock repeats. Termination can move the end within one generation.
 type endMark struct {
 	start   time.Time
+	resumes uint64
 	end     time.Time
 	waiting bool      // timed out with a request in flight; not reported yet
 	at      time.Time // when the mark was set, for dropping stale marks
 }
 
-// reportedFor reports whether the mark records that sess's current end,
-// which happened at end, has been reported.
-func (mk endMark) reportedFor(sess *Session, end time.Time) bool {
-	return !mk.waiting && mk.start.Equal(sess.StartTime) && mk.end.Equal(end)
+func (mk endMark) reportedFor(other endMark) bool {
+	// An active resume has no end yet and cannot suppress its termination.
+	return !mk.waiting && !mk.end.IsZero() && mk.start.Equal(other.start) &&
+		mk.resumes == other.resumes && mk.end.Equal(other.end)
 }
 
-// endTimeOf returns when sess ended, or the zero time if it has not.
-func endTimeOf(sess *Session) time.Time {
-	if l := sess.lifecycleState(); l.EndTime != nil {
-		return *l.EndTime
+func endMarkOf(sess *Session) endMark {
+	l := sess.lifecycleState()
+	mk := endMark{start: sess.StartTime, resumes: l.ResumeCount}
+	if l.EndTime != nil {
+		mk.end = *l.EndTime
 	}
-	return time.Time{}
+	return mk
 }
 
 // NewManager creates a new session manager with default kill block settings
@@ -202,7 +204,13 @@ func (m *Manager) TrackRequest(sess *Session) (end func()) {
 	if sess == nil {
 		return func() {}
 	}
+	resumes := sess.ResumeCount()
 	m.inflightMu.Lock()
+	// A different replica may have resumed this session. Both HTTP and
+	// WebSocket requests pass here before a content rule can stop them.
+	if resumes > 0 {
+		m.noteResumeLocked(sess, resumes)
+	}
 	if m.persistInterval > 0 {
 		if m.inflight == nil {
 			m.inflight = make(map[*Session]struct{})
@@ -242,9 +250,9 @@ func (m *Manager) TrackRequest(sess *Session) (end func()) {
 // is not safe to repeat: it drains the session's captured content, so a
 // second run replaces the saved record with one that has lost it.
 func (m *Manager) reportEnd(sess *Session) bool {
-	end := endTimeOf(sess)
+	end := endMarkOf(sess)
 	m.inflightMu.Lock()
-	if mk, ok := m.ends[sess.ID]; ok && mk.reportedFor(sess, end) {
+	if mk, ok := m.ends[sess.ID]; ok && mk.reportedFor(end) {
 		m.inflightMu.Unlock()
 		return false
 	}
@@ -260,18 +268,18 @@ func (m *Manager) reportEnd(sess *Session) bool {
 
 // endReported reports whether sess's current end has been reported.
 func (m *Manager) endReported(sess *Session) bool {
-	end := endTimeOf(sess)
+	end := endMarkOf(sess)
 	m.inflightMu.Lock()
 	defer m.inflightMu.Unlock()
 	mk, ok := m.ends[sess.ID]
-	return ok && mk.reportedFor(sess, end)
+	return ok && mk.reportedFor(end)
 }
 
 // keepEndReported re-marks sess as reported after its end time moved
 // (terminating a killed session restarts its retention period), so the end
 // already reported is not reported again.
 func (m *Manager) keepEndReported(sess *Session) {
-	end := endTimeOf(sess)
+	end := endMarkOf(sess)
 	m.inflightMu.Lock()
 	defer m.inflightMu.Unlock()
 	m.markEndLocked(sess, end, false)
@@ -279,17 +287,24 @@ func (m *Manager) keepEndReported(sess *Session) {
 
 // markEndLocked records sess's end as reported, or as waiting on a request.
 // The caller holds inflightMu.
-func (m *Manager) markEndLocked(sess *Session, end time.Time, waiting bool) {
+func (m *Manager) markEndLocked(sess *Session, end endMark, waiting bool) {
 	if m.ends == nil {
 		m.ends = make(map[string]endMark)
 	}
-	m.ends[sess.ID] = endMark{start: sess.StartTime, end: end, waiting: waiting, at: time.Now()}
+	// The original kill still gets its callback, but a slow notification
+	// must not roll back a newer report or its pending timeout.
+	if cur, ok := m.ends[sess.ID]; ok && (cur.start.After(end.start) ||
+		(cur.start.Equal(end.start) && cur.resumes > end.resumes)) {
+		return
+	}
+	end.waiting, end.at = waiting, time.Now()
+	m.ends[sess.ID] = end
 }
 
 // waitForInflight leaves sess's end to the request this process is still
 // serving for it, and reports whether there is one.
 func (m *Manager) waitForInflight(sess *Session) bool {
-	end := endTimeOf(sess)
+	end := endMarkOf(sess)
 	m.inflightMu.Lock()
 	defer m.inflightMu.Unlock()
 	if m.inflightIDs[sess.ID] == 0 {
@@ -308,10 +323,10 @@ func (m *Manager) reportWaitingEnd(id string) {
 	if !ok {
 		return
 	}
-	end := endTimeOf(cur)
+	end := endMarkOf(cur)
 	m.inflightMu.Lock()
 	mk, ok := m.ends[id]
-	if !ok || !mk.waiting || !mk.start.Equal(cur.StartTime) {
+	if !ok || !mk.waiting || !mk.start.Equal(end.start) || mk.resumes != end.resumes {
 		m.inflightMu.Unlock()
 		return
 	}
@@ -702,9 +717,10 @@ func (m *Manager) KillWithBlockChecked(id string, kb *KillBlockConfig) (bool, er
 	if kb == nil || kb.Mode == "" {
 		kb = &m.killBlockConfig
 	}
-	var ended *Session
+	var ended, live *Session
 	sess, err = m.changeSession(sess, func(s *Session) {
 		if s == sess {
+			live = s
 			ended = s.killForReport(kb)
 		} else {
 			// A copy-backed store already gives the transaction its own session.
@@ -712,6 +728,9 @@ func (m *Manager) KillWithBlockChecked(id string, kb *KillBlockConfig) (bool, er
 			ended = s
 		}
 	})
+	if live != nil {
+		defer live.finishKillReport(ended)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -769,6 +788,9 @@ func (m *Manager) ResumeWithCheck(id string, check func(time.Time, uint64) error
 	if !resumed {
 		return false, ErrSessionChanged
 	}
+	m.inflightMu.Lock()
+	m.noteResumeLocked(sess, l.ResumeCount+1)
+	m.inflightMu.Unlock()
 	m.live.Load().publish(sess.ID, LiveEvent{Type: "session_resumed"})
 
 	slog.Info("session resumed",
@@ -778,6 +800,25 @@ func (m *Manager) ResumeWithCheck(id string, check func(time.Time, uint64) error
 	)
 
 	return true, nil
+}
+
+// noteResumeLocked marks an active resume with no end time, preserving any newer ending.
+func (m *Manager) noteResumeLocked(sess *Session, resumes uint64) {
+	if cur, ok := m.ends[sess.ID]; ok && cur.start.Equal(sess.StartTime) && cur.resumes >= resumes {
+		return
+	}
+	m.markEndLocked(sess, endMark{start: sess.StartTime, resumes: resumes}, false)
+}
+
+// ActiveResume identifies resumed requests before metric evaluation, including
+// ones denied by a content or tool rule. It never reads the backing store.
+func (m *Manager) ActiveResume(id string) (time.Time, uint64) {
+	m.inflightMu.Lock()
+	defer m.inflightMu.Unlock()
+	if cur, ok := m.ends[id]; ok && cur.end.IsZero() && cur.resumes != 0 {
+		return cur.start, cur.resumes
+	}
+	return time.Time{}, 0
 }
 
 // Unpin removes a session's failover pin, so its next request goes through

@@ -204,6 +204,16 @@ type AnomalyEvidence struct {
 	ObservedRequests int     `json:"observed_requests,omitempty"`
 }
 
+// Finite reports whether all measurements can be represented in JSON.
+func (a *AnomalyEvidence) Finite() bool {
+	for _, value := range [...]float64{a.Score, a.Threshold, a.RateScore, a.EntropyScore, a.ExpectedRequests} {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *AnomalyEvidence) clone() *AnomalyEvidence {
 	if a == nil {
 		return nil
@@ -214,8 +224,9 @@ func (a *AnomalyEvidence) clone() *AnomalyEvidence {
 
 // Violation represents a policy violation
 type Violation struct {
-	Anomaly         *AnomalyEvidence `json:"anomaly,omitempty"`
-	reportedAnomaly bool             // retained for enforcement after the original ending
+	Anomaly       *AnomalyEvidence `json:"anomaly,omitempty"`
+	reportedAtEnd bool             // the original ending already claimed this finding
+	generation    sessionGeneration
 
 	RuleName       string    `json:"rule_name"`
 	Description    string    `json:"description"`
@@ -290,14 +301,18 @@ type SessionMetrics struct {
 	ToolFanout int // Distinct tools used
 }
 
-// ForSessionSave excludes earlier instances and already reported anomalies.
+// ForSessionSave excludes earlier instances and findings claimed by an ending.
 // SQLite carries those findings, including across resume with the same start.
 func (v Violation) ForSessionSave(start time.Time) bool {
-	return !v.reportedAnomaly && (v.Timestamp.IsZero() || !v.Timestamp.Before(start))
+	return !v.reportedAtEnd && (v.Timestamp.IsZero() || !v.Timestamp.Before(start))
 }
 
 // FlaggedSession tracks a session that has policy violations
 type FlaggedSession struct {
+	generation sessionGeneration // latest findings, including rules without a detector
+	// A retained display decision can outrank every new decision after
+	// resume. Keep at most one unreported representative per such rule.
+	pendingSemantic map[string]Violation
 	SessionID       string            `json:"session_id"`
 	Violations      []Violation       `json:"violations"`
 	MaxSeverity     Severity          `json:"max_severity"`
@@ -522,16 +537,24 @@ func semanticOutranks(a, b Violation) bool {
 // describes a decision (severity, effective severity, description, source
 // role, message index, event ID, evidence flag, would-contribute points,
 // Semantic) taken from that decision together. Only Timestamp is not a
-// decision field: it stays "when the rule last fired", which the
-// session-end path relies on (enrichRecordFromPolicy). The full history is
-// FlaggedSession.SemanticDecisions.
-func mergeSemanticViolation(existing *Violation, v Violation) {
+// decision field: it records when the rule last fired. A resumed ending
+// claims its own representative even when the retained decision wins.
+func (fs *FlaggedSession) mergeSemanticViolation(existing *Violation, v Violation) {
 	lastFired := existing.Timestamp
 	if v.Timestamp.After(lastFired) {
 		lastFired = v.Timestamp
 	}
 	if semanticOutranks(v, *existing) {
+		delete(fs.pendingSemantic, v.RuleName)
 		*existing = v
+	} else if existing.EventID != v.EventID && (existing.reportedAtEnd ||
+		v.generation.newerThan(existing.generation.startedAt, existing.generation.resumeCount)) {
+		if fs.pendingSemantic == nil {
+			fs.pendingSemantic = make(map[string]Violation)
+		}
+		if pending, ok := fs.pendingSemantic[v.RuleName]; !ok || semanticOutranks(v, pending) {
+			fs.pendingSemantic[v.RuleName] = v
+		}
 	}
 	existing.Timestamp = lastFired
 }
@@ -624,6 +647,7 @@ type CompiledToolRule struct {
 
 // Engine evaluates sessions against policy rules
 type Engine struct {
+	activeResume      func(string) (time.Time, uint64)
 	onRiskChange      func(string, float64)
 	mu                sync.RWMutex
 	rules             []Rule
@@ -666,7 +690,7 @@ type Engine struct {
 
 	// Anomaly callback — invoked when compound/rate anomaly violations fire.
 	// Allows real-time OCSF emission without coupling policy to telemetry.
-	anomalyCallback func(sessionID string, violation Violation, detector *SessionDetector)
+	anomalyCallback func(sessionID string, violation Violation)
 
 	// correlation evaluates accepted violation events. It contains no
 	// content and is independently bounded by its configured limits.
@@ -709,11 +733,13 @@ type Engine struct {
 
 // Config for the policy engine
 type Config struct {
-	Enabled        bool   `yaml:"enabled" json:"enabled"`
-	Mode           string `yaml:"mode" json:"mode"` // "enforce" (default) or "audit"
-	CaptureContent bool   `yaml:"capture_flagged" json:"capture_content"`
-	MaxCaptureSize int    `yaml:"max_capture_size" json:"max_capture_size"`
-	Rules          []Rule `yaml:"rules" json:"rules"`
+	// ActiveResume resolves the generation of findings recorded by ID alone.
+	ActiveResume   func(string) (time.Time, uint64) `json:"-" yaml:"-"`
+	Enabled        bool                             `yaml:"enabled" json:"enabled"`
+	Mode           string                           `yaml:"mode" json:"mode"` // "enforce" (default) or "audit"
+	CaptureContent bool                             `yaml:"capture_flagged" json:"capture_content"`
+	MaxCaptureSize int                              `yaml:"max_capture_size" json:"max_capture_size"`
+	Rules          []Rule                           `yaml:"rules" json:"rules"`
 
 	// Risk ladder configuration
 	RiskLadder  RiskLadderConfig  `yaml:"risk_ladder" json:"risk_ladder"`
@@ -921,6 +947,7 @@ func NewEngine(cfg Config) *Engine {
 		rules:             cfg.Rules,
 		compiledRules:     make([]CompiledRule, 0),
 		flaggedSessions:   make(map[string]*FlaggedSession),
+		activeResume:      cfg.ActiveResume,
 		captureContent:    cfg.CaptureContent,
 		maxCaptureSize:    cfg.MaxCaptureSize,
 		auditMode:         auditMode,
@@ -1105,22 +1132,32 @@ func (e *Engine) Evaluate(metrics SessionMetrics) []Violation {
 
 	for _, rule := range rules {
 		if violation := e.evaluateRule(rule, metrics); violation != nil {
+			violation.generation = sessionGeneration{metrics.StartTime, metrics.ResumeCount}
 			violations = append(violations, *violation)
 		}
 	}
 
 	if len(violations) > 0 {
-		e.recordViolations(metrics.SessionID, violations)
-		// Record first so the real-time alert has the same event ID as
-		// history, even if the exporter blocks while the session ends.
-		for _, v := range violations {
-			if v.Anomaly != nil {
-				e.notifyAnomaly(metrics, v)
-			}
+		e.recordEvaluation(metrics.SessionID, violations)
+	}
+	return violations
+}
+
+// Record first so live alerts and history share a single event ID, even
+// when the session ends while the exporter is blocked.
+func (e *Engine) recordEvaluation(sessionID string, violations []Violation) {
+	e.recordViolations(sessionID, violations)
+	for _, v := range violations {
+		if v.isAnomaly() {
+			e.notifyAnomaly(sessionID, v)
 		}
 	}
+}
 
-	return violations
+// The measurement is optional. Its absence must not suppress the alert.
+func (v *Violation) isAnomaly() bool {
+	return v.Anomaly != nil || v.EventCategory == string(RuleTypeCompoundAnomaly) ||
+		v.EventCategory == string(RuleTypeRateAnomaly)
 }
 
 // evaluateRule checks a single rule against session metrics
@@ -1372,19 +1409,13 @@ func (e *Engine) evaluateCompoundAnomaly(rule Rule, metrics SessionMetrics) *Vio
 	return nil
 }
 
-func (e *Engine) notifyAnomaly(m SessionMetrics, v Violation) {
+func (e *Engine) notifyAnomaly(sessionID string, v Violation) {
 	e.mu.RLock()
 	cb := e.anomalyCallback
-	var det *SessionDetector
-	if v.EventCategory == "compound_anomaly" {
-		if d := e.detectors[m.SessionID]; d != nil && d.startedAt.Equal(m.StartTime) && d.resumeCount == m.ResumeCount {
-			det = d
-		}
-	}
 	e.mu.RUnlock()
 	if cb != nil {
 		v.Anomaly = v.Anomaly.clone()
-		cb(m.SessionID, v, det)
+		cb(sessionID, v)
 	}
 }
 
@@ -1416,9 +1447,9 @@ func (e *Engine) CleanupDetector(sessionID string) {
 }
 
 // SetAnomalyCallback registers a callback invoked when compound or rate anomaly
-// violations fire. This enables real-time OCSF 2004 emission from the app layer
-// without coupling the policy engine to the telemetry package.
-func (e *Engine) SetAnomalyCallback(cb func(sessionID string, violation Violation, detector *SessionDetector)) {
+// violations fire. A non-finite measurement leaves Violation.Anomaly nil
+// while the finding and its event ID remain available.
+func (e *Engine) SetAnomalyCallback(cb func(sessionID string, violation Violation)) {
 	e.mu.Lock()
 	e.anomalyCallback = cb
 	e.mu.Unlock()
@@ -1874,6 +1905,12 @@ func eventWeight(severity Severity, sourceRole string) float64 {
 // e.mu); correlation never calls back. Matches are then recorded through the
 // same per-violation path under the lock again, deduplicated by match ID.
 func (e *Engine) recordViolations(sessionID string, violations []Violation) {
+	if e.activeResume != nil && len(violations) > 0 && violations[0].generation.startedAt.IsZero() {
+		start, resumes := e.activeResume(sessionID)
+		for i := range violations {
+			violations[i].generation = sessionGeneration{start, resumes}
+		}
+	}
 	e.mu.Lock()
 	corr := e.correlation
 	inputs := e.recordViolationsLocked(sessionID, violations, corr)
@@ -1912,9 +1949,16 @@ func (e *Engine) recordViolations(sessionID string, violations []Violation) {
 		e.correlationDiscarded.Add(uint64(len(matches)))
 		return
 	}
+	e.recordMatchesLocked(sessionID, matches, violations[0].generation)
+}
+
+// recordMatchesLocked attributes a match to the batch that completed it,
+// even if the session resumed again while the correlator was running.
+func (e *Engine) recordMatchesLocked(sessionID string, matches []correlation.Match, generation sessionGeneration) {
 	matchViolations := make([]Violation, len(matches))
 	for i, m := range matches {
 		matchViolations[i] = e.matchViolationLocked(m)
+		matchViolations[i].generation = generation
 	}
 	e.recordViolationsLocked(sessionID, matchViolations, nil)
 }
@@ -2046,9 +2090,17 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 		if v.EventID == "" {
 			v.EventID = eventIDFor(sessionID, flagged.ViolationCounts[v.RuleName], v)
 		}
-		if v.Anomaly != nil {
+		if v.generation.newerThan(flagged.generation.startedAt, flagged.generation.resumeCount) {
+			flagged.generation = v.generation
+		}
+		if v.isAnomaly() {
 			violations[i].EventID = v.EventID
-			v.Anomaly = v.Anomaly.clone()
+			if v.Anomaly != nil && !v.Anomaly.Finite() {
+				slog.Warn("omitting non-finite anomaly measurement", "rule", v.RuleName, "event_id", v.EventID)
+				v.Anomaly, violations[i].Anomaly = nil, nil
+			} else {
+				v.Anomaly = v.Anomaly.clone()
+			}
 		}
 
 		// A semantic decision is one event however many times it arrives:
@@ -2151,10 +2203,10 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 					if v.Semantic != nil {
 						// A semantic entry describes one decision, never a
 						// mix of two (see mergeSemanticViolation).
-						mergeSemanticViolation(existing, v)
+						flagged.mergeSemanticViolation(existing, v)
 						break
 					}
-					if v.Anomaly != nil || existing.Anomaly != nil || existing.reportedAnomaly {
+					if v.isAnomaly() || existing.isAnomaly() || existing.reportedAtEnd {
 						// Keep the evidence, rule configuration and event ID from one
 						// firing, even when a rule changes type on reload.
 						if (!v.EvidenceOnly || existing.EvidenceOnly) && !v.Timestamp.Before(existing.Timestamp) {
@@ -2171,6 +2223,7 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 					// firing must not relabel the entry as evidence-only.
 					if !v.EvidenceOnly || existing.EvidenceOnly {
 						existing.EventID = v.EventID
+						existing.generation = v.generation
 						existing.EvidenceOnly = v.EvidenceOnly
 						existing.WouldContributePoints = v.WouldContributePoints
 						existing.Semantic = v.Semantic
@@ -2465,6 +2518,38 @@ func (e *Engine) GetFlaggedSession(sessionID string) *FlaggedSession {
 	return nil
 }
 
+// ClaimSessionFindings snapshots the ending and claims its findings
+// atomically. A concurrent completion can retain the risk without exporting
+// the same event again. Newer findings belong to the resumed session.
+func (e *Engine) ClaimSessionFindings(id string, start time.Time, resumes uint64) *FlaggedSession {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	fs := e.flaggedSessions[id]
+	if fs == nil {
+		return nil
+	}
+	snapshot := fs.clone()
+	eligible := func(v Violation) bool {
+		return !v.generation.newerThan(start, resumes) && v.ForSessionSave(start)
+	}
+	keep := snapshot.Violations[:0]
+	for i, v := range snapshot.Violations {
+		if eligible(v) {
+			keep = append(keep, v)
+			fs.Violations[i].reportedAtEnd = true
+		}
+	}
+	clear(snapshot.Violations[len(keep):])
+	snapshot.Violations = keep
+	for rule, v := range fs.pendingSemantic {
+		if eligible(v) {
+			snapshot.Violations = append(snapshot.Violations, v)
+			delete(fs.pendingSemantic, rule)
+		}
+	}
+	return snapshot
+}
+
 // clone returns a deep copy of fs. The caller holds the engine's lock (read
 // is enough). Every slice, map and pointer is copied: a shallow struct copy
 // would share Violations, ViolationEvents and CapturedContent backing arrays
@@ -2472,6 +2557,7 @@ func (e *Engine) GetFlaggedSession(sessionID string) *FlaggedSession {
 // capture methods keep appending to and updating in place.
 func (fs *FlaggedSession) clone() *FlaggedSession {
 	c := *fs
+	c.pendingSemantic = nil // private to the engine until claimed
 	if fs.Violations != nil {
 		c.Violations = make([]Violation, len(fs.Violations))
 		copy(c.Violations, fs.Violations)
@@ -2614,13 +2700,16 @@ func (e *Engine) ReleaseSession(sessionID string, start time.Time, resumes uint6
 		}
 		delete(e.detectors, sessionID)
 	}
+	flagged, ok := e.flaggedSessions[sessionID]
+	if ok && !start.IsZero() && flagged.generation.newerThan(start, resumes) {
+		return false
+	}
 	if e.correlation != nil {
 		e.correlation.Forget(sessionID)
 	}
 	// Tool batches still queued for this session instance are discarded.
 	e.endToolSessionLocked(sessionID)
 
-	flagged, ok := e.flaggedSessions[sessionID]
 	if !ok {
 		delete(e.seenSemanticEvents, sessionID)
 		delete(e.seenMatchEvents, sessionID)
@@ -2678,16 +2767,15 @@ func (e *Engine) slimRetainedLocked(sessionID string, flagged *FlaggedSession) {
 	for i, v := range flagged.Violations {
 		v.MatchedText = ""
 		v.SourceContent = ""
-		if v.Anomaly != nil {
-			v.reportedAnomaly = true
-			v.Anomaly = nil
-		}
+		v.reportedAtEnd = true
+		v.Anomaly = nil
 		slim[i] = v
 	}
 	flagged.Violations = slim
 	flagged.CapturedContent = nil
 	flagged.ViolationEvents = nil
 	flagged.SemanticDecisions = nil
+	flagged.pendingSemantic = nil
 	flagged.SemanticDecisionsDropped = 0
 	delete(e.seenSemanticEvents, sessionID)
 	delete(e.seenMatchEvents, sessionID)
