@@ -4,15 +4,18 @@ package proxy
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"elida/internal/approval"
 	"elida/internal/config"
 	"elida/internal/pdp"
+	"elida/internal/policy"
 	"elida/internal/session"
 	"elida/internal/storage"
 	"elida/internal/toolauth"
@@ -64,10 +67,10 @@ func proposeCatalogRead(t *testing.T, p *Proxy, path, body string) dlpRun {
 
 const dlpPromptMarker = "synthetic-next-turn"
 
-func (run dlpRun) checkDestinationAudit(t *testing.T, p *Proxy, w *httptest.ResponseRecorder, denied bool) {
+func checkDestinationAudit(t *testing.T, p *Proxy, store *storage.SQLiteStore, raw string, w *httptest.ResponseRecorder, denied bool) {
 	t.Helper()
-	id := session.NamedSessionID("alice", run.node.JobID+".reader", "")
-	events, err := run.store.GetSessionEvents(id)
+	id := session.NamedSessionID("alice", raw, "")
+	events, err := store.GetSessionEvents(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +90,7 @@ func (run dlpRun) checkDestinationAudit(t *testing.T, p *Proxy, w *httptest.Resp
 	}
 	s, ok := p.manager.Get(id)
 	if !ok {
-		t.Fatal("missing reader session")
+		t.Fatal("missing session", raw)
 	}
 	f := s.Snapshot().LastTermsFinding
 	if !denied {
@@ -151,7 +154,7 @@ func TestSessionDLPModelDelivery(t *testing.T) {
 				t.Fatalf("after read: primary=%d fallback=%d status=%d body=%s", a, b, w.Code, w.Body.String())
 			}
 			if tc.status == http.StatusForbidden {
-				run.checkDestinationAudit(t, p, w, true)
+				checkDestinationAudit(t, p, run.store, run.node.JobID+".reader", w, true)
 			}
 		})
 	}
@@ -212,7 +215,7 @@ func TestSessionDLPReplicas(t *testing.T) {
 			if a, b := len(first.seen())-before, len(other()); a != tc.wantA || b != tc.wantB || w.Code != tc.status {
 				t.Errorf("after read: a=%d b=%d status=%d %s", a, b, w.Code, w.Body.String())
 			}
-			run.checkDestinationAudit(t, p, w, tc.status == http.StatusForbidden)
+			checkDestinationAudit(t, p, run.store, run.node.JobID+".reader", w, tc.status == http.StatusForbidden)
 		})
 	}
 }
@@ -338,5 +341,178 @@ func TestSessionDLPRechecksAfterApproval(t *testing.T) {
 	w := <-result
 	if w.Code != 403 || !strings.Contains(w.Body.String(), "sensitive_destination_denied") || len(first.seen()) != 2 {
 		t.Fatal(w.Code, w.Body.String(), first.seen())
+	}
+}
+
+func dlpFailoverPair(t *testing.T) (*Proxy, *switchBackend, *switchBackend) {
+	t.Helper()
+	private := newSwitchBackend(t, "application/json", catalogReply)
+	external := newSwitchBackend(t, "application/json", openAIReply)
+	p := newFailoverProxy(t, []failoverBackend{
+		{name: "private", srv: private.srv, cfg: config.BackendConfig{URL: private.srv.URL, Type: "openai", Default: true, Models: []string{"gemma"}}},
+		{name: "external", srv: external.srv, cfg: config.BackendConfig{URL: external.srv.URL, Type: "openai", Model: "fb-model", APIKey: "external-key"}},
+	})
+	p.config.AgentControls.Runners = []config.AgentRunner{{Name: "local", Client: "alice", BackendsAfterCatalogRead: []string{"private"}}}
+	p.config.Session.Agreement.FallbackModels = map[string]map[string]string{"alice": {"external": "fb-model"}}
+	return p, private, external
+}
+
+func TestSessionDLPFlaggedHistory(t *testing.T) {
+	p, private, external := dlpFailoverPair(t)
+	run := proposeCatalogRead(t, p, "/v1/chat/completions", catalogBody)
+	run.dispatch()
+	private.down.Store(true)
+	w := run.next(strings.Replace(catalogBody, `"read"`, `"`+dlpPromptMarker+`"`, 1))
+	raw := run.node.JobID + ".reader"
+	checkDestinationAudit(t, p, run.store, raw, w, true)
+
+	// A subsequent successful, flagged turn saves a snapshot before session end.
+	private.down.Store(false)
+	p.policy.ReloadConfig(policy.Config{
+		Enabled: true, Mode: "enforce", RiskLadder: policy.RiskLadderConfig{Enabled: true},
+		Rules: []policy.Rule{{Name: "probe", Type: policy.RuleTypeContentMatch, Target: policy.RuleTargetRequest,
+			Patterns: []string{"history-probe"}, Severity: policy.SeverityWarning, Action: "flag"}},
+	})
+	retry := run.next(strings.Replace(catalogBody, `"read"`, `"history-probe"`, 1))
+	if w.Code != 403 || retry.Code != 200 || len(external.seen()) != 0 {
+		t.Fatalf("denied=%d recovered=%d external=%v", w.Code, retry.Code, external.seen())
+	}
+	id := session.NamedSessionID("alice", raw, "")
+	saved, err := run.store.GetSession(id)
+	if err != nil || saved == nil || saved.State != "flagged" {
+		t.Fatalf("missing flagged history: %v", err)
+	}
+	evidence, err := json.Marshal(saved)
+	if err != nil || strings.Contains(string(evidence), dlpPromptMarker) {
+		t.Fatalf("expected a serializable record without the denied prompt: %v", err)
+	}
+	s, ok := p.manager.Get(id)
+	if !ok || saved.Agreement == nil || saved.Agreement.Hash == "" || saved.Agreement.Hash != s.AgreementHash() ||
+		saved.LastTermsFinding == nil || saved.LastTermsFinding.Reason != "sensitive_destination_denied" || saved.LastTermsFinding.Action != "deny" {
+		t.Fatalf("flagged save lost agreement or denial: %+v %+v", saved.Agreement, saved.LastTermsFinding)
+	}
+}
+
+func TestSessionDLPDelegatedRead(t *testing.T) {
+	for _, tc := range []struct {
+		name, events string
+		authorized   bool
+	}{
+		{"granted", "read_intent,read_authorized,read_succeeded", true},
+		{"history-failed", "read_intent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const path = "/v1/chat/completions"
+			p, private, external := dlpFailoverPair(t)
+			runs, parent, request := startToolRun(t, p, path, catalogBody)
+			bind, reads, store := catalogRunners(t, runs)
+			p.SetStorage(store)
+			principal := session.RunnerPrincipal{Runner: "local"}
+			bootstrap := func(q session.RegisterRequest) session.NodeView {
+				t.Helper()
+				req := request(catalogBody, "")
+				req.Header.Set("X-Session-ID", q.SessionID)
+				if w := serve(p, req); w.Code != 200 {
+					t.Fatalf("bootstrap %s: %d %s", q.SessionID, w.Code, w.Body.String())
+				}
+				n, err := runs.RegisterNode(t.Context(), principal, q)
+				if err != nil || n.ParentID != q.ParentID {
+					t.Fatalf("register %s: %+v %v", q.SessionID, n, err)
+				}
+				return n
+			}
+			child := func(suffix string) session.NodeView {
+				t.Helper()
+				return bootstrap(session.RegisterRequest{JobID: parent.JobID, SessionID: parent.JobID + "." + suffix, ParentID: parent.NodeID, Profile: "reader"})
+			}
+			reader, peer := child("delegated"), child("peer")
+			runner := bind(reader)
+			grant, err := runner.Reserve(t.Context(), path, []byte(catalogBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := request(catalogBody, grant.TurnID)
+			req.Header.Set("X-Session-ID", reader.JobID+".delegated")
+			if w := serve(p, req); w.Code != 200 {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			if !tc.authorized {
+				// Let intent persist, then fail just the mandatory grant write.
+				if _, setupErr := store.DB().Exec(`CREATE TRIGGER fail_grant BEFORE INSERT ON agent_events
+					WHEN NEW.kind='read_authorized' BEGIN SELECT RAISE(ABORT,'history unavailable'); END`); setupErr != nil {
+					t.Fatal(setupErr)
+				}
+			}
+			op := toolauth.NewRead(reader.JobID, reader.NodeID, grant.TurnID, "call_1")
+			receipt, err := runner.Dispatch(t.Context(), op)
+			if tc.authorized {
+				if err != nil || reads.Load() != 1 || receipt.Outcome != "succeeded" {
+					t.Fatal("expected one read", reads.Load(), receipt, err)
+				}
+			} else if !errors.Is(err, session.ErrToolUnavailable) || reads.Load() != 0 {
+				t.Fatal("grant write failure", reads.Load(), err)
+			}
+			var events string
+			err = store.DB().QueryRow(`SELECT group_concat(kind, ',' ORDER BY sequence)
+				FROM agent_events WHERE job_id=? AND node_id=? AND parent_id=? AND operation_id=?`,
+				reader.JobID, reader.NodeID, parent.NodeID, op.OperationID).Scan(&events)
+			if err != nil || events != tc.events {
+				t.Fatalf("reader history: %q, want %q, err=%v", events, tc.events, err)
+			}
+
+			late := child("late")
+			ticket, err := runs.Start(session.AgentInitiator{Issuer: "issuer", Subject: "op", Runner: "local", Client: "alice", Profile: "reader"}, time.Now().Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			other := bootstrap(session.RegisterRequest{JobID: ticket.JobID, SessionID: ticket.JobID + ".reader", Ticket: ticket.Ticket})
+			readerID := session.NamedSessionID("alice", reader.JobID+".delegated", "")
+			if !p.manager.Kill(readerID) || !p.manager.Resume(readerID) {
+				t.Fatal("reader resume")
+			}
+			p.policy.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce", RiskLadder: policy.RiskLadderConfig{Enabled: true}})
+
+			// All jobs have the same fallback mapping. Only the job that read
+			// the catalog should lose access when its private backend fails.
+			private.down.Store(true)
+			next := strings.Replace(catalogBody, `"content":"read"`, `"content":"`+dlpPromptMarker+`"`, 1)
+			turn := func(node session.NodeView, suffix string) *http.Request {
+				t.Helper()
+				g, reserveErr := bind(node).Reserve(t.Context(), path, []byte(next))
+				if reserveErr != nil {
+					t.Fatalf("reserve %s: %v", suffix, reserveErr)
+				}
+				r := request(next, g.TurnID)
+				r.Header.Set("X-Session-ID", node.JobID+"."+suffix)
+				return r
+			}
+			workers := []*http.Request{turn(parent, "reader"), turn(peer, "peer"), turn(late, "late")}
+			before := len(private.seen())
+			var wg sync.WaitGroup
+			responses := make([]*httptest.ResponseRecorder, len(workers))
+			for i, r := range workers {
+				wg.Go(func() { responses[i] = serve(p, r) })
+			}
+			wg.Wait()
+			wantStatus, wantExternal := 200, len(workers)
+			if tc.authorized {
+				wantStatus, wantExternal = 403, 0
+			}
+			for i, w := range responses {
+				raw := workers[i].Header.Get("X-Session-ID")
+				if w.Code != wantStatus {
+					t.Fatalf("%s: %d %s", raw, w.Code, w.Body.String())
+				}
+				checkDestinationAudit(t, p, store, raw, w, tc.authorized)
+			}
+			if a, b := len(private.seen())-before, len(external.seen()); a != len(workers) || b != wantExternal {
+				t.Fatalf("delegated job attempts: private=%d external=%d", a, b)
+			}
+			w := serve(p, turn(other, "reader"))
+			if w.Code != 200 || len(private.seen()) != before+len(workers)+1 || len(external.seen()) != wantExternal+1 {
+				t.Fatalf("independent job: %d private=%v external=%v", w.Code, private.seen(), external.seen())
+			}
+			checkDestinationAudit(t, p, store, ticket.JobID+".reader", w, false)
+		})
 	}
 }
