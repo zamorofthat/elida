@@ -495,6 +495,9 @@ func BuildToolChainAnomalyDetection(sessionID string, percentile, perplexity flo
 // score fields for consumers of the real-time feed.
 func BuildAnomalyAlert(sessionID string, v policy.Violation) OCSFDetectionFinding {
 	a := v.Anomaly
+	if a != nil && !a.Finite() {
+		a = nil
+	}
 	var finding OCSFDetectionFinding
 	if v.EventCategory == "compound_anomaly" && a != nil {
 		finding = BuildCompoundAnomalyDetection(sessionID, a.Score, a.RateScore, a.EntropyScore, v.RuleName)

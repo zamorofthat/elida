@@ -204,7 +204,8 @@ type AnomalyEvidence struct {
 	ObservedRequests int     `json:"observed_requests,omitempty"`
 }
 
-func (a *AnomalyEvidence) finite() bool {
+// Finite reports whether all measurements can be represented in JSON.
+func (a *AnomalyEvidence) Finite() bool {
 	for _, value := range [...]float64{a.Score, a.Threshold, a.RateScore, a.EntropyScore, a.ExpectedRequests} {
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return false
@@ -1136,17 +1137,26 @@ func (e *Engine) Evaluate(metrics SessionMetrics) []Violation {
 	}
 
 	if len(violations) > 0 {
-		e.recordViolations(metrics.SessionID, violations)
-		// Record first so the real-time alert has the same event ID as
-		// history, even if the exporter blocks while the session ends.
-		for _, v := range violations {
-			if v.Anomaly != nil {
-				e.notifyAnomaly(metrics.SessionID, v)
-			}
+		e.recordEvaluation(metrics.SessionID, violations)
+	}
+	return violations
+}
+
+// Record first so live alerts and history share a single event ID, even
+// when the session ends while the exporter is blocked.
+func (e *Engine) recordEvaluation(sessionID string, violations []Violation) {
+	e.recordViolations(sessionID, violations)
+	for _, v := range violations {
+		if v.isAnomaly() {
+			e.notifyAnomaly(sessionID, v)
 		}
 	}
+}
 
-	return violations
+// The measurement is optional. Its absence must not suppress the alert.
+func (v *Violation) isAnomaly() bool {
+	return v.Anomaly != nil || v.EventCategory == string(RuleTypeCompoundAnomaly) ||
+		v.EventCategory == string(RuleTypeRateAnomaly)
 }
 
 // evaluateRule checks a single rule against session metrics
@@ -1436,8 +1446,8 @@ func (e *Engine) CleanupDetector(sessionID string) {
 }
 
 // SetAnomalyCallback registers a callback invoked when compound or rate anomaly
-// violations fire. This enables real-time OCSF 2004 emission from the app layer
-// without coupling the policy engine to the telemetry package.
+// violations fire. A non-finite measurement leaves Violation.Anomaly nil
+// while the finding and its event ID remain available.
 func (e *Engine) SetAnomalyCallback(cb func(sessionID string, violation Violation)) {
 	e.mu.Lock()
 	e.anomalyCallback = cb
@@ -2081,15 +2091,14 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 		if v.generation.newerThan(flagged.generation.startedAt, flagged.generation.resumeCount) {
 			flagged.generation = v.generation
 		}
-		if v.Anomaly != nil && !v.Anomaly.finite() {
-			// Keep enforcement and the audit event even if a producer supplies
-			// an unencodable measurement. Never invent a score for it.
-			slog.Warn("omitting non-finite anomaly measurement", "rule", v.RuleName, "event_id", v.EventID)
-			v.Anomaly, violations[i].Anomaly = nil, nil
-		}
-		if v.Anomaly != nil {
+		if v.isAnomaly() {
 			violations[i].EventID = v.EventID
-			v.Anomaly = v.Anomaly.clone()
+			if v.Anomaly != nil && !v.Anomaly.Finite() {
+				slog.Warn("omitting non-finite anomaly measurement", "rule", v.RuleName, "event_id", v.EventID)
+				v.Anomaly, violations[i].Anomaly = nil, nil
+			} else {
+				v.Anomaly = v.Anomaly.clone()
+			}
 		}
 
 		// A semantic decision is one event however many times it arrives:
@@ -2195,7 +2204,7 @@ func (e *Engine) recordViolationsLocked(sessionID string, violations []Violation
 						flagged.mergeSemanticViolation(existing, v)
 						break
 					}
-					if v.Anomaly != nil || existing.Anomaly != nil || existing.reportedAtEnd {
+					if v.isAnomaly() || existing.isAnomaly() || existing.reportedAtEnd {
 						// Keep the evidence, rule configuration and event ID from one
 						// firing, even when a rule changes type on reload.
 						if (!v.EvidenceOnly || existing.EvidenceOnly) && !v.Timestamp.Before(existing.Timestamp) {

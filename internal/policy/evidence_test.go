@@ -211,6 +211,8 @@ func TestResumedCorrelationBelongsToNewEnding(t *testing.T) {
 				e = lockTestEngine(t, 1)
 				e.activeResume = resume
 				e.recordViolations(id, []Violation{lockInput("ev_a", start)})
+				// Resume again after collecting the batch but before the match.
+				e.beforeObserve = func() { resumes++ }
 				e.recordViolations(id, []Violation{lockInput("ev_b", start.Add(time.Millisecond))})
 			} else {
 				cfg := toolLaneConfig(0, 64)
@@ -275,6 +277,9 @@ func TestResumedSemanticDecisionAfterRetainedBlock(t *testing.T) {
 			resumes++
 			record("weak", 0.4)
 			record("second", probability)
+			if late := e.ClaimSessionFindings(id, start, 0); late == nil || len(late.Violations) != 0 {
+				t.Fatal("late kill claimed the resumed semantic finding")
+			}
 			after := e.ClaimSessionFindings(id, start, resumes)
 			if after == nil || len(after.Violations) != 1 || after.Violations[0].Semantic.DecisionID != "second" ||
 				after.Violations[0].EventID == before.Violations[0].EventID || after.CurrentAction != string(ActionBlock) {
