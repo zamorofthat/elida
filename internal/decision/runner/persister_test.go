@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -49,6 +50,67 @@ func countingPersister(calls *atomic.Int32, got *atomic.Pointer[session.Session]
 		if got != nil {
 			got.Store(s)
 		}
+	}
+}
+
+// captureJobs lets a test deliver queued results in any order.
+type captureJobs []scheduler.Request
+
+func (jobs *captureJobs) AssessCandidates(_ context.Context, req scheduler.Request, _ decision.Input, _ []decision.Candidate, _ []decision.Signal) (decision.Assessment, error) {
+	*jobs = append(*jobs, req)
+	return decision.Assessment{Coverage: decision.Coverage{EligibleWindows: 1, QueuedAsync: 1}}, nil
+}
+
+func TestOnAsync_RebindKeepsItsOwnMessageClaim(t *testing.T) {
+	var calls atomic.Int32
+	var got atomic.Pointer[session.Session]
+	r := persisterRunner(t, config.DecisionModeShadow, countingPersister(&calls, &got))
+	var jobs captureJobs
+	r.assessor = &jobs
+	sess := lifecycleSession("rebound")
+	_, in := asyncDelivery(sess.ID)
+	assess := func(id string) {
+		r.AssessRequest(t.Context(), sess, id, []Message{{Role: in.SourceRole, Content: in.Content}})
+	}
+	assess("before")
+	r.Unbind(sess)
+	assess("after")
+	if len(jobs) != 2 {
+		t.Fatalf("queued %d jobs, want 2", len(jobs))
+	}
+
+	// An unanswered old job must not release the new job's identical claim.
+	r.OnAsync(jobs[0], in, decision.Assessment{})
+	assess("retry")
+	if len(jobs) != 2 || r.AlreadyAssessed() != 1 {
+		t.Fatalf("current claim lost: %d jobs, %d duplicates", len(jobs), r.AlreadyAssessed())
+	}
+
+	// A store refresh in the same lifetime should receive the answer.
+	fresh := sess.Snapshot()
+	r.Bind(&fresh)
+	r.OnAsync(jobs[1], in, answeredAssessment())
+	if calls.Load() != 1 || got.Load() != &fresh || len(fresh.GetSemanticShadow()) != 1 || r.AsyncDroppedNoSession() != 1 {
+		t.Fatalf("persists=%d fresh=%v shadows=%d drops=%d", calls.Load(), got.Load() == &fresh, len(fresh.GetSemanticShadow()), r.AsyncDroppedNoSession())
+	}
+}
+
+func TestOnAsync_UnboundJobCannotAdoptALaterBinding(t *testing.T) {
+	var calls atomic.Int32
+	r := persisterRunner(t, config.DecisionModeShadow, countingPersister(&calls, nil))
+	var jobs captureJobs
+	r.assessor = &jobs
+	sess := lifecycleSession("unbound")
+	sess.Kill()
+	_, in := asyncDelivery(sess.ID)
+	r.AssessRequest(t.Context(), sess, "unbound", []Message{{Role: in.SourceRole, Content: in.Content}})
+	if len(jobs) != 1 || r.Bound(sess.ID) || !sess.Resume() {
+		t.Fatal("expected one job submitted without a binding before resume")
+	}
+	r.Bind(sess)
+	r.OnAsync(jobs[0], in, answeredAssessment())
+	if calls.Load() != 0 || len(sess.GetSemanticShadow()) != 0 || r.AsyncDroppedNoSession() != 1 {
+		t.Fatalf("persists=%d shadows=%d drops=%d", calls.Load(), len(sess.GetSemanticShadow()), r.AsyncDroppedNoSession())
 	}
 }
 

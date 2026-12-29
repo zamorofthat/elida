@@ -448,10 +448,12 @@ Each entry says what is not caught or not guaranteed, and how it fails.
   for every live session (removed only when the session ends), capped at
   65,536 live bindings as a hard safety limit; there is no session-manager
   maximum to derive it from. Past the cap a new session is assessed without
-  per-session history and its async results are dropped. Every async result
-  that finds no bound session (ended, or refused at the cap) is counted in
-  `async_dropped_no_session` at `/control/decision` and logged at WARN at most
-  once a minute, without content.
+  per-session history and its async results are dropped. When a queued
+  result arrives, the runner checks the binding that submitted it. Resuming
+  a session or reusing its ID does not transfer pending jobs to the new
+  binding. Results dropped for a missing or replaced binding increment
+  `async_dropped_no_session` at `/control/decision`. The runner logs a
+  content-free warning at most once a minute.
 - **An inline window that misses the deadline is re-queued async.** On an
   inline build, a window whose inference does not finish inside
   `decision.inline_timeout` is handed to the async lane (bounded by

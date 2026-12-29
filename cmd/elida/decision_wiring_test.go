@@ -45,6 +45,7 @@ func quietLogs(t *testing.T) {
 // context ends while blocked is set, and otherwise answers high injection,
 // low human_directed for every text.
 type gatedPipeline struct {
+	wait    <-chan struct{}
 	blocked *atomic.Bool
 	calls   *atomic.Int64
 	counts  *atomic.Int64
@@ -52,6 +53,13 @@ type gatedPipeline struct {
 
 func (g gatedPipeline) Logits(ctx context.Context, texts []string) ([][]float64, error) {
 	g.calls.Add(1)
+	if g.wait != nil {
+		select {
+		case <-g.wait:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if g.blocked.Load() {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -70,6 +78,7 @@ func (g gatedPipeline) CountTokens(text string) int {
 func (g gatedPipeline) Close() error { return nil }
 
 type gate struct {
+	wait    <-chan struct{}
 	blocked atomic.Bool
 	calls   atomic.Int64
 	// counts is the exact-counter (tokenizer) calls.
@@ -78,7 +87,7 @@ type gate struct {
 
 func (g *gate) factory() embedded.PipelineFactory {
 	return func(context.Context, string, *embedded.Manifest) (embedded.Pipeline, error) {
-		return gatedPipeline{blocked: &g.blocked, calls: &g.calls, counts: &g.counts}, nil
+		return gatedPipeline{wait: g.wait, blocked: &g.blocked, calls: &g.calls, counts: &g.counts}, nil
 	}
 }
 
@@ -713,18 +722,13 @@ func TestDecisionWiring_ShutdownDrainsThenCloses(t *testing.T) {
 	}
 }
 
-// TestDecisionWiring_AuditEvidencePersistsAndSessionEndReleasesPolicy drives
-// an audit-mode finding through the production wiring: the policy engine is
-// the runner's recorder, both save paths (the proxy's flagged-session save
-// during the request, and the session-end callback) keep the evidence-only
-// flag, and session end releases the session from the engine and the
-// runner.
-func TestDecisionWiring_AuditEvidencePersistsAndSessionEndReleasesPolicy(t *testing.T) {
+func auditEvidenceApp(t *testing.T, g *gate, pin func(*app)) *app {
+	t.Helper()
 	quietLogs(t)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
-	defer backend.Close()
+	t.Cleanup(backend.Close)
 
 	cfg := decisionTestConfig(t)
 	cfg.Backend = backend.URL
@@ -733,7 +737,9 @@ func TestDecisionWiring_AuditEvidencePersistsAndSessionEndReleasesPolicy(t *test
 	cfg.Decision.Mode = config.DecisionModeAudit
 	cfg.Storage.Enabled = true
 	cfg.Storage.Path = filepath.Join(t.TempDir(), "elida.db")
-	a := newDecisionApp(t, cfg, &gate{}) // answers high injection, low human_directed
+	cfg.Decision.InlineTimeout = 5 * time.Second
+	a := newDecisionApp(t, cfg, g)
+	pin(a)
 
 	a.initSessionStore()
 	a.initSQLiteStorage()
@@ -745,12 +751,84 @@ func TestDecisionWiring_AuditEvidencePersistsAndSessionEndReleasesPolicy(t *test
 	if err := a.setupDecision(context.Background()); err != nil {
 		t.Fatalf("setupDecision: %v", err)
 	}
-	defer a.shutdownDecision(context.Background())
+	t.Cleanup(func() { a.shutdownDecision(context.Background()) })
 	if a.decisionRunner.EffectiveMode() != config.DecisionModeAudit {
 		t.Fatalf("fixture: effective mode %q", a.decisionRunner.EffectiveMode())
 	}
 	a.initSessionEndCallback()
 	a.initProxy()
+
+	return a
+}
+
+func TestDecisionWiring_DelayedAuditAcrossResume(t *testing.T) {
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	a := auditEvidenceApp(t, &gate{wait: release}, pinAsyncOnly)
+
+	const id = "delayed-audit"
+	send := func(body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Session-ID", id)
+		w := httptest.NewRecorder()
+		a.proxyHandler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d", w.Code)
+		}
+	}
+	const tool = `{"role":"tool","content":"The quarterly report lists every regional office."}`
+	send(`{"messages":[` + tool + `]}`)
+	if !a.manager.Kill(id) || !a.manager.Resume(id) {
+		t.Fatal("could not kill and resume the session")
+	}
+	// Only the resumed request has the tool at index 1.
+	send(`{"messages":[{"role":"assistant","content":"Looking up offices."},` + tool + `]}`)
+	if m := a.decisionScheduler.Metrics(); m.InlineAttempted != 0 || m.AsyncQueued != 2 {
+		t.Fatalf("want one async job per lifetime, got %+v", m)
+	}
+	if a.policyEngine.GetFlaggedSession(id) != nil {
+		t.Fatal("unexpected finding before inference completed")
+	}
+	unblock()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := a.decisionScheduler.Shutdown(ctx); err != nil {
+		t.Fatalf("drain scheduler: %v", err)
+	}
+	if n := a.decisionRunner.AsyncDroppedNoSession(); n != 1 {
+		t.Errorf("dropped %d old results, want 1", n)
+	}
+	if score, _, _ := a.policyEngine.GetSessionRiskScore(id); score != 0 {
+		t.Errorf("audit mode added risk %v", score)
+	}
+	if n := a.manager.DrainActiveSessions(); n != 1 {
+		t.Fatalf("drained %d sessions, want 1", n)
+	}
+	rec, err := a.sqliteStore.GetSession(id)
+	if err != nil || rec == nil {
+		t.Fatalf("read resumed session: %v, err=%v", rec, err)
+	}
+	if len(rec.SemanticDecisions) != 1 || len(rec.SemanticShadow) != 1 {
+		t.Fatalf("want only the resumed decision, got %d decisions and %d shadow records", len(rec.SemanticDecisions), len(rec.SemanticShadow))
+	}
+	d := rec.SemanticDecisions[0]
+	if d.MessageIndex != 1 || !d.EvidenceOnly || d.Evidence.ExecutionMode != "async" || d.Evidence.ProtectionScope != string(decision.ScopeFutureActivity) ||
+		d.Evidence.DecisionID == "" || d.Evidence.DecisionID != rec.SemanticShadow[0].DecisionID {
+		t.Fatalf("unexpected resumed audit evidence: %+v", d)
+	}
+}
+
+// TestDecisionWiring_AuditEvidencePersistsAndSessionEndReleasesPolicy drives
+// an audit-mode finding through the production wiring: the policy engine is
+// the runner's recorder, both save paths (the proxy's flagged-session save
+// during the request, and the session-end callback) keep the evidence-only
+// flag, and session end releases the session from the engine and the
+// runner.
+func TestDecisionWiring_AuditEvidencePersistsAndSessionEndReleasesPolicy(t *testing.T) {
+	a := auditEvidenceApp(t, &gate{}, pinInline)
 
 	body, _ := json.Marshal(map[string]any{
 		"messages": []map[string]any{
