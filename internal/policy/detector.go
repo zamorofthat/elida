@@ -68,12 +68,14 @@ type SessionDetector struct {
 	cfg CompoundAnomalyConfig
 }
 
-// A resume keeps the start time but advances the counter.
+// sessionGeneration identifies one active period of a session.
 type sessionGeneration struct {
 	startedAt   time.Time
 	resumeCount uint64
 }
 
+// newerThan compares start times first. A resume keeps the start time
+// and advances the counter.
 func (d sessionGeneration) newerThan(start time.Time, resumes uint64) bool {
 	return d.startedAt.After(start) || (d.startedAt.Equal(start) && d.resumeCount > resumes)
 }

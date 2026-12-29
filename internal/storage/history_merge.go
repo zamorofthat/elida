@@ -52,6 +52,8 @@ type priorHistory struct {
 }
 
 // loadPriorHistory returns the history the session being saved must carry.
+// A decode error must abort the write. Treating unreadable evidence as
+// empty would let the replacement row erase it on the next save.
 // The boolean is true when a delayed ending must update only evidence.
 //   - No stored row: none.
 //   - A stored row from the same session (equal start_time): the prior

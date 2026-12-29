@@ -375,3 +375,114 @@ func TestResumedHistorySeparatesReusedIDAndOverlappingCaptures(t *testing.T) {
 		t.Error("history merge changed the caller's telemetry")
 	}
 }
+
+func TestCorruptHistoryRejectsOverwrite(t *testing.T) {
+	for _, column := range []string{"prior_history", "violations", "captured_content", "semantic_shadow", "semantic_decisions", "correlation_shadow"} {
+		t.Run(column, func(t *testing.T) {
+			db, err := NewSQLiteStore(filepath.Join(t.TempDir(), "history.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			rec := SessionRecord{ID: "agent", StartTime: time.Now().UTC(), State: "killed"}
+			if err := db.SaveSession(rec); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.DB().Exec("UPDATE sessions SET "+column+" = ? WHERE id = ?", "{", rec.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			rec.State = "completed"
+			rec.Metadata = map[string]string{"resumed": "true"}
+			for range 2 {
+				var malformed *json.SyntaxError
+				if err := db.SaveSession(rec); !errors.As(err, &malformed) {
+					t.Fatalf("expected a JSON error on each save, got %v", err)
+				}
+			}
+			var state, raw string
+			if err := db.DB().QueryRow("SELECT state, "+column+" FROM sessions WHERE id = ?", rec.ID).Scan(&state, &raw); err != nil {
+				t.Fatal(err)
+			}
+			if state != "killed" || raw != "{" {
+				t.Fatal("failed save replaced the stored row")
+			}
+		})
+	}
+}
+
+func TestCorruptHistoryReplayAfterRepair(t *testing.T) {
+	for _, mode := range []string{"memory", "durable"} {
+		t.Run(mode, func(t *testing.T) {
+			db, err := NewSQLiteStore(filepath.Join(t.TempDir(), "history.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if mode == "durable" {
+				if err := db.EnableRecovery(filepath.Join(t.TempDir(), "queue"), 1<<20, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			start := time.Now().UTC()
+			rec := SessionRecord{ID: "agent", State: "killed", StartTime: start, EndTime: start.Add(time.Second),
+				Violations: []Violation{{RuleName: "burst", EventID: "before", Timestamp: start}}}
+			if _, err := db.SaveSessionEnd(rec, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			var original string
+			if err := db.DB().QueryRow("SELECT violations FROM sessions WHERE id = ?", rec.ID).Scan(&original); err != nil {
+				t.Fatal(err)
+			}
+			const update = "UPDATE sessions SET violations = ? WHERE id = ?"
+			if _, err := db.DB().Exec(update, "{", rec.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			rec.State, rec.EndTime = "completed", start.Add(time.Minute)
+			rec.Metadata = map[string]string{"resumed": "true"}
+			rec.Violations = []Violation{{RuleName: "burst", EventID: "after", Timestamp: rec.EndTime}}
+			var malformed *json.SyntaxError
+			if _, err := db.SaveSessionEnd(rec, nil, nil); !errors.As(err, &malformed) {
+				t.Fatalf("expected queued ending with a JSON error, got %v", err)
+			}
+			events := ListEventsOptions{SessionID: rec.ID, Type: EventViolationDetected}
+			if got, err := db.ListEvents(events); err != nil || len(got) != 1 {
+				t.Fatalf("failed transaction changed the audit trail: %v, %v", got, err)
+			}
+			other := SessionRecord{ID: "other", State: "completed", StartTime: start, EndTime: rec.EndTime}
+			_, otherErr := db.SaveSessionEnd(other, nil, nil)
+			wantPending := 1
+			if mode == "durable" {
+				wantPending = 2
+				if !errors.Is(otherErr, errHistoryPending) {
+					t.Fatalf("durable replay must preserve queue order, got %v", otherErr)
+				}
+			} else if otherErr != nil {
+				t.Fatalf("unrelated session blocked: %v", otherErr)
+			}
+			if st := db.HistoryStats(); !st.Degraded || st.Pending != wantPending || st.Dropped != 0 {
+				t.Fatalf("unexpected backlog: %+v", st)
+			}
+
+			if _, err := db.DB().Exec(update, original, rec.ID); err != nil {
+				t.Fatal(err)
+			}
+			waitRecovery(t, db)
+			if st := db.HistoryStats(); st.Pending != 0 || st.Dropped != 0 || st.Recovered != uint64(wantPending) {
+				t.Fatalf("replay did not drain cleanly: %+v", st)
+			}
+			got, readErr := db.GetSession(rec.ID)
+			if readErr != nil || got == nil || got.State != "completed" || len(got.Violations) != 2 ||
+				got.Violations[0].EventID != "before" || got.Violations[1].EventID != "after" {
+				t.Fatalf("lost or duplicated session evidence: %+v, %v", got, readErr)
+			}
+			if got, err := db.ListEvents(events); err != nil || len(got) != 2 {
+				t.Fatalf("expected exactly two violation events after recovery: %v, %v", got, err)
+			}
+			if got, err := db.GetSession(other.ID); err != nil || got == nil || got.State != other.State {
+				t.Fatalf("missing unrelated ending: %+v, %v", got, err)
+			}
+		})
+	}
+}
