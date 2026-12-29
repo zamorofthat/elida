@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -151,7 +152,7 @@ func TestMCPRegisteredRunner(t *testing.T) {
 	if err = runs.EnableToolAuthorization(time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	reg := mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 1, ProtocolVersion: mcpcatalog.ProtocolVersion, SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: strings.Repeat("a", 64), ResourceSHA256: strings.Repeat("b", 64)}
+	reg := mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 2, ProtocolVersion: mcpcatalog.ProtocolVersion, SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: strings.Repeat("a", 64), ResourceSHA256: strings.Repeat("b", 64)}
 	managed := config.AgentRunner{Name: "managed", Client: "catalog", Operators: []string{"person-operator"}, Profiles: []string{"reader"}, MCPCatalog: &reg}
 	h := New(store, m, WithAuth("admin-key"), WithOIDC(jobLogin{}), WithAgentRuns(runs, "https://issuer.example", []config.AgentRunner{managed}))
 	defer h.StopStreams()
@@ -189,7 +190,11 @@ func TestMCPRegisteredRunner(t *testing.T) {
 		t.Fatal("control job silently selected local adapter")
 	}
 	turn.MCP = reg.NewBinding()
-	reg.Revision++
+	stale := turn
+	stale.MCP.Revision--
+	if _, err = runs.ReserveToolTurn(t.Context(), runner, stale); !errors.Is(err, session.ErrToolDenied) {
+		t.Fatalf("stale registration revision: got %v, want ErrToolDenied", err)
+	}
 	if _, err = runs.ReserveToolTurn(t.Context(), runner, turn); err != nil {
 		t.Fatal("lost configured registration", err)
 	}
