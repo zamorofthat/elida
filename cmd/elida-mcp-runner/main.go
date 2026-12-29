@@ -1,0 +1,251 @@
+//go:build darwin || linux
+
+// Command elida-mcp-runner handles one inference turn for a registered
+// reader. Its input and output pipes belong to the trusted operator.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"elida/internal/mcpcatalog"
+	"elida/internal/session"
+	"elida/internal/toolauth"
+	"elida/internal/toolrunner"
+	"elida/internal/translate"
+)
+
+const maxFrame = 1 << 20
+
+type bootstrap struct {
+	Socket         string         `json:"runner_socket"`
+	RunnerToken    string         `json:"runner_token"`
+	Job            string         `json:"job_id"`
+	Node           session.NodeID `json:"node_id"`
+	Session        string         `json:"session_id"`
+	ProxyKey       string         `json:"proxy_key"`
+	ProxyPort      int            `json:"proxy_port"`
+	Path           string         `json:"path"`
+	Executable     string         `json:"executable"`
+	Resource       string         `json:"resource"`
+	Revision       uint64         `json:"revision"`
+	BinarySHA256   string         `json:"binary_sha256"`
+	ResourceSHA256 string         `json:"resource_sha256"`
+}
+
+func (b bootstrap) reader() toolrunner.MCPReaderConfig {
+	return toolrunner.MCPReaderConfig{Socket: b.Socket, Token: b.RunnerToken, Job: b.Job, Node: b.Node,
+		Executable: b.Executable, Resource: b.Resource,
+		Registration: mcpcatalog.Registration{
+			ServerID: mcpcatalog.ServerID, ProtocolVersion: mcpcatalog.ProtocolVersion, SchemaSHA256: mcpcatalog.SchemaDigest(),
+			Revision: b.Revision, BinarySHA256: b.BinarySHA256, ResourceSHA256: b.ResourceSHA256,
+		},
+	}
+}
+
+func (b bootstrap) valid() bool {
+	return b.ProxyPort > 0 && b.ProxyPort <= 65535 && (b.Path == "/v1/messages" || b.Path == "/v1/chat/completions") &&
+		filepath.IsAbs(b.Socket) && filepath.Clean(b.Socket) == b.Socket &&
+		b.RunnerToken != "" && b.ProxyKey != "" && b.RunnerToken != b.ProxyKey &&
+		!strings.ContainsAny(b.ProxyKey+b.RunnerToken, "\r\n") &&
+		session.SafeID(b.Session) && strings.HasPrefix(b.Session, b.Job+".") &&
+		strings.HasPrefix(b.Job, "ar_") && toolauth.ValidReviewID(strings.TrimPrefix(b.Job, "ar_")) && toolauth.ValidReviewID(string(b.Node))
+}
+
+// An inherited stdin pipe can stay blocked in read after Close. On
+// cancellation this one-shot host abandons that read and closes its peer.
+// The blocked goroutine owns only stdin until the process exits.
+func readLine(ctx context.Context, in *bufio.Reader) []byte {
+	ready := make(chan []byte, 1)
+	go func() {
+		line, err := in.ReadSlice('\n')
+		if err != nil {
+			line = nil
+		}
+		ready <- line
+	}()
+	select {
+	case <-ctx.Done():
+		return nil
+	case line := <-ready:
+		return line
+	}
+}
+
+// Read exactly one newline-terminated object. Preserve whitespace for the
+// proxy's independent comparison with the reserved request digest.
+func readObject(ctx context.Context, in *bufio.Reader, limit int) []byte {
+	frame := readLine(ctx, in)
+	if len(frame) == 0 || len(frame) > limit+1 {
+		return nil
+	}
+	raw := jsontext.Value(frame[:len(frame)-1])
+	if raw.Kind() != '{' || !raw.IsValid() {
+		return nil
+	}
+	return bytes.Clone(raw)
+}
+
+// Only a local ELIDA listener receives the named client credential. Never
+// follow a redirect or use proxy settings inherited from the environment.
+func proposal(ctx context.Context, b bootstrap, turn string, body []byte) string {
+	endpoint := "http://127.0.0.1:" + strconv.Itoa(b.ProxyPort) + b.Path
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Elida-API-Key", b.ProxyKey)
+	req.Header.Set("X-Session-ID", b.Session)
+	req.Header.Set("X-Elida-Agent-Turn", turn)
+	client := http.Client{
+		Transport:     &http.Transport{DisableKeepAlives: true, DisableCompression: true},
+		Timeout:       2 * time.Minute,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK || len(resp.Header.Values("Content-Type")) != 1 || resp.ContentLength > maxFrame {
+		return ""
+	}
+	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || (media != "application/json" && media != "text/event-stream") {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxFrame+1))
+	if err != nil || len(data) > maxFrame {
+		return ""
+	}
+	call := translate.ProposedCall(data, b.Path == "/v1/messages", media == "text/event-stream")
+	if call.Name != mcpcatalog.Tool {
+		return ""
+	}
+	return call.ID
+}
+
+// Recovery deliberately has no dispatch method. A lost acknowledgment
+// can authorize only a repeat of the same confirmed receipt.
+type history interface {
+	Lookup(context.Context, string) (toolauth.Receipt, error)
+	Record(context.Context, toolauth.Receipt) error
+}
+
+func recoverReceipt(ctx context.Context, h history, rec toolauth.Receipt) bool {
+	if !rec.ValidRead() {
+		return false
+	}
+	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	state, err := h.Lookup(check, rec.OperationID)
+	if err != nil || state.OperationID != rec.OperationID {
+		return false
+	}
+	if state == rec {
+		return true
+	}
+	return state.Outcome == "unknown" && h.Record(check, rec) == nil
+}
+
+type result struct {
+	Outcome   string `json:"outcome"`
+	Operation string `json:"operation_id,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Withheld  bool   `json:"delivery_withheld,omitzero"`
+	Pending   bool   `json:"receipt_pending,omitzero"`
+}
+
+func run(ctx context.Context, in *bufio.Reader, out io.Writer) result {
+	denied := result{Outcome: "denied"}
+	var b bootstrap
+	if json.Unmarshal(readObject(ctx, in, toolauth.MaxBody), &b, json.RejectUnknownMembers(true)) != nil || !b.valid() {
+		return denied
+	}
+	body := readObject(ctx, in, maxFrame)
+	if body == nil || ctx.Err() != nil {
+		return denied
+	}
+	cfg := b.reader()
+	var status string
+	cfg.Deliver = func(value string) { status = value }
+	// The request context cancels in-flight work. Keep the peer alive
+	// through the bounded late-reply window before closing it.
+	reader, err := toolrunner.NewMCPReader(context.WithoutCancel(ctx), cfg)
+	if err != nil {
+		return denied
+	}
+	defer reader.Close()
+	binding, err := reader.MCPBinding()
+	if err != nil {
+		return denied
+	}
+	turn, err := reader.Reserve(ctx, b.Path, body)
+	if err != nil {
+		return denied
+	}
+	call := proposal(ctx, b, turn.TurnID, body)
+	if call == "" || ctx.Err() != nil {
+		return denied
+	}
+	op := toolauth.NewMCPRead(b.Job, b.Node, turn.TurnID, call, binding)
+	rec, err := reader.Dispatch(ctx, op)
+	var review *toolrunner.PendingReview
+	if errors.As(err, &review) {
+		if json.MarshalEncode(jsontext.NewEncoder(out), result{Outcome: "approval_required"}) != nil {
+			return denied
+		}
+		// A private signal merely requests a fresh ELIDA check. It cannot
+		// supply an approval ID, operation, destination or arguments.
+		retry := readLine(ctx, in)
+		if string(retry) != "retry\n" || ctx.Err() != nil {
+			return denied
+		}
+		rec, err = review.Retry(ctx)
+	}
+	if errors.Is(err, toolrunner.ErrMCPUnknown) {
+		return result{Outcome: "unknown", Operation: op.OperationID}
+	}
+	if !rec.ValidRead() {
+		return denied
+	}
+	pending := err != nil && !recoverReceipt(ctx, reader, rec)
+	return result{Outcome: rec.Outcome, Operation: rec.OperationID, Status: status, Withheld: rec.DeliveryWithheld, Pending: pending}
+}
+
+func pipe(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeNamedPipe != 0
+}
+
+func execute() int {
+	if len(os.Args) != 1 || !pipe(os.Stdin) || !pipe(os.Stdout) {
+		return 1
+	}
+	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(signals, 10*time.Minute)
+	defer cancel()
+	reply := run(ctx, bufio.NewReaderSize(os.Stdin, maxFrame+1), os.Stdout)
+	if json.MarshalEncode(jsontext.NewEncoder(os.Stdout), reply) != nil || reply.Outcome != "succeeded" || reply.Pending {
+		return 1
+	}
+	return 0
+}
+
+func main() { os.Exit(execute()) }

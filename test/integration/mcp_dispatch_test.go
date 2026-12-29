@@ -42,7 +42,7 @@ func TestMain(m *testing.M) {
 		if mode == "late" {
 			observer = waitForCancellation{entries}
 		}
-		if serveCatalog(os.Stdin, os.Stdout, observer, mode == "drop") != nil {
+		if serveCatalog(os.Stdin, os.Stdout, observer, mode) != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -68,7 +68,8 @@ func (o waitForCancellation) Write(b []byte) (int, error) {
 	return n, nil
 }
 
-func TestMCPDispatchOnce(t *testing.T) {
+func catalogPeer(t *testing.T) (string, string) {
+	t.Helper()
 	path, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +82,11 @@ func TestMCPDispatchOnce(t *testing.T) {
 	if err := os.WriteFile(exe, binary, 0500); err != nil {
 		t.Fatal(err)
 	}
-	binaryPin := fmt.Sprintf("%x", sha256.Sum256(binary))
+	return exe, fmt.Sprintf("%x", sha256.Sum256(binary))
+}
+
+func TestMCPDispatchOnce(t *testing.T) {
+	exe, binaryPin := catalogPeer(t)
 	for _, mode := range []string{"review", "drop", "late", "denied", "outage", "replaced", "losing_leg"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
