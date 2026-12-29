@@ -15,11 +15,19 @@ import (
 	"time"
 
 	"elida/internal/approval"
+	"elida/internal/mcpcatalog"
 	"elida/internal/session"
 	"elida/internal/toolauth"
 )
 
+type catalogReader interface {
+	Binding() mcpcatalog.Binding
+	dispatch(context.Context, *Runner, toolauth.Operation, time.Time) (toolauth.Receipt, error)
+	Close()
+}
+
 type Runner struct {
+	mcp              catalogReader
 	client           *http.Client
 	base, token, job string
 	node             session.NodeID
@@ -104,8 +112,32 @@ func (r *Runner) request(ctx context.Context, path string, q, reply any, reviewI
 	return nil
 }
 
+// Close stops the managed MCP peer. Local adapters remain caller-owned.
+func (r *Runner) Close() {
+	if r != nil && r.mcp != nil {
+		r.mcp.Close()
+	}
+}
+
+// MCPBinding is valid only while the pinned process is alive.
+func (r *Runner) MCPBinding() (mcpcatalog.Binding, error) {
+	if r != nil && r.mcp != nil {
+		if b := r.mcp.Binding(); b.Valid() {
+			return b, nil
+		}
+	}
+	return mcpcatalog.Binding{}, session.ErrToolDenied
+}
+
 func (r *Runner) Reserve(ctx context.Context, path string, body []byte) (session.ToolTurnGrant, error) {
 	q := session.ToolTurnRequest{JobID: r.job, NodeID: r.node, Method: "POST", Path: path, BodySHA256: fmt.Sprintf("%x", sha256.Sum256(body))}
+	if r.mcp != nil {
+		binding, err := r.MCPBinding()
+		if err != nil {
+			return session.ToolTurnGrant{}, err
+		}
+		q.MCP = binding
+	}
 	var grant session.ToolTurnGrant
 	if r.request(ctx, "/v1/tool-turns", q, &grant, "") != nil || grant.TurnID == "" || !time.Now().Before(grant.ExpiresAt) {
 		return session.ToolTurnGrant{}, errUnavailable
@@ -134,11 +166,16 @@ func (p *PendingReview) Retry(ctx context.Context) (toolauth.Receipt, error) {
 // Dispatch validates both first attempts and retries. Only PendingReview
 // can supply a handle, paired with the original operation captured by value.
 func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.Receipt, error) {
-	if r == nil || !op.Valid() || !op.MCP.IsZero() {
+	if r == nil || !op.Valid() || op.JobID != r.job || op.NodeID != r.node {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	draft := op.Tool == "draft.create"
-	if op.JobID != r.job || op.NodeID != r.node || draft && r.drafts == nil || !draft && r.read == nil {
+	if r.mcp != nil {
+		bound, err := r.MCPBinding()
+		if err != nil || bound != op.MCP {
+			return toolauth.Receipt{}, session.ErrToolDenied
+		}
+	} else if !op.MCP.IsZero() || draft && r.drafts == nil || !draft && r.read == nil {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	q := toolauth.Request{Operation: op, Nonce: rand.Text()}
@@ -160,6 +197,9 @@ func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.
 	}
 	if ctx.Err() != nil {
 		return toolauth.Receipt{}, session.ErrToolDenied
+	}
+	if r.mcp != nil {
+		return r.mcp.dispatch(ctx, r, op, deadline)
 	}
 	err := r.read(ctx, op.Arguments.ID)
 	receipt := toolauth.Receipt{OperationID: op.OperationID, Outcome: "succeeded"}

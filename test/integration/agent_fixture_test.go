@@ -23,6 +23,7 @@ import (
 	"elida/internal/approval"
 	"elida/internal/config"
 	"elida/internal/identity"
+	"elida/internal/mcpcatalog"
 	"elida/internal/pdp"
 	"elida/internal/policy"
 	"elida/internal/proxy"
@@ -67,6 +68,11 @@ func agentPolicy(mode string) policy.Config {
 
 func newAgentFixture(t *testing.T, id string) *agentFixture {
 	t.Helper()
+	return newAgentFixtureWithCatalog(t, id, nil)
+}
+
+func newAgentFixtureWithCatalog(t *testing.T, id string, catalog *mcpcatalog.Registration) *agentFixture {
+	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "sbc-")
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +98,10 @@ func newAgentFixture(t *testing.T, id string) *agentFixture {
 	t.Cleanup(func() { _ = f.observer.Close() })
 
 	decision := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if catalog != nil && id == "denied" {
+			_, _ = io.WriteString(w, `{"result":{"decision":"deny","revision":"fixture"}}`)
+			return
+		}
 		if f.outage.Load() {
 			f.failedChecks.Add(1)
 			w.WriteHeader(503)
@@ -132,6 +142,12 @@ func newAgentFixture(t *testing.T, id string) *agentFixture {
 	}
 	cfg.Routing.Methods = []string{"model", "default"}
 	cfg.Failover.Enabled = cross
+	actor := session.AgentInitiator{Issuer: "issuer", Subject: "operator", Runner: "local", Client: "dev", Profile: "supervisor"}
+	if catalog != nil {
+		cfg.AgentControls.Runners[0].Profiles = []string{"reader"}
+		cfg.AgentControls.Runners[0].MCPCatalog = catalog
+		actor.Profile, actor.MCPCatalog = "reader", *catalog
+	}
 	tokens, err := cfg.ResolveRunnerTokens()
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +188,7 @@ func newAgentFixture(t *testing.T, id string) *agentFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := toolauth.Service{Runs: f.runs, Queue: f.queue, Policy: remote, Drafts: f.history, Clients: map[string]string{"local": "dev"}}
+	service := toolauth.Service{ReviewAll: catalog != nil && id == "review", Runs: f.runs, Queue: f.queue, Policy: remote, Drafts: f.history, Clients: map[string]string{"local": "dev"}}
 	srv, err := runnerapi.Listen(cfg.AgentControls.Socket, service, tokens)
 	if err != nil {
 		t.Fatal(err)
@@ -192,7 +208,7 @@ func newAgentFixture(t *testing.T, id string) *agentFixture {
 	}}}
 	// The separate Dex/OPA suite exercises authentication. Start here at
 	// the verified control-plane identity and exercise the real runner socket.
-	f.ticket, err = f.runs.Start(session.AgentInitiator{Issuer: "issuer", Subject: "operator", Runner: "local", Client: "dev", Profile: "supervisor"}, time.Now().Add(time.Hour))
+	f.ticket, err = f.runs.Start(actor, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

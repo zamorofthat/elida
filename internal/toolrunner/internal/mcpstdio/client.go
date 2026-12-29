@@ -1,16 +1,18 @@
 //go:build darwin || linux
 
 // Package mcpstdio verifies one local catalog over a private stdio connection.
-// It has no tool execution or general JSON-RPC interface.
+// Its only tool operation is the fixed v1 catalog read.
 package mcpstdio
 
 import (
 	"bufio"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"elida/internal/mcpcatalog"
@@ -30,6 +32,9 @@ type Client struct {
 	stop    context.CancelFunc
 	done    chan struct{}
 	binding mcpcatalog.Binding
+	mu      sync.Mutex
+	input   io.Writer
+	active  *readCall
 }
 
 func (c *Client) Binding() mcpcatalog.Binding {
@@ -120,8 +125,7 @@ func start(ctx context.Context, stop context.CancelFunc, cfg Config) (*Client, e
 		c.Close()
 		return nil, errDiscovery
 	}
-	// No RPC remains outstanding. Any further data (including a list-change
-	// notification) or EOF invalidates this discovery-only connection.
-	go func() { _, _ = reader.ReadByte(); stop() }()
+	c.input = input
+	go c.watch(reader)
 	return c, nil
 }

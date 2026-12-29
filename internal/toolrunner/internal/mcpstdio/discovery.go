@@ -74,12 +74,16 @@ func readReply(r *bufio.Reader, id string, result discoveryResult) error {
 	return nil
 }
 
-func discover(in io.Writer, out *bufio.Reader) error {
-	meta := map[string]any{
+func clientMeta() map[string]any {
+	return map[string]any{
 		"io.modelcontextprotocol/protocolVersion":    mcpcatalog.ProtocolVersion,
 		"io.modelcontextprotocol/clientInfo":         map[string]string{"name": "elida-catalog", "version": "1.0.0"},
 		"io.modelcontextprotocol/clientCapabilities": struct{}{},
 	}
+}
+
+func discover(in io.Writer, out *bufio.Reader) error {
+	meta := clientMeta()
 	enc := jsontext.NewEncoder(in)
 	exchange := func(method string, result discoveryResult) error {
 		id := rand.Text()

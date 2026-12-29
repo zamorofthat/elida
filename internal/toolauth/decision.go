@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"elida/internal/mcpcatalog"
 	"elida/internal/session"
 )
 
@@ -51,6 +52,16 @@ func NewRead(job string, node session.NodeID, turn, call string) Operation {
 		ToolBinding: session.ToolBinding{JobID: job, NodeID: node, TurnID: turn, CallID: call, OperationID: job + "." + rand.Text()},
 		Tool:        "catalog.read", Version: 1, Schema: 1, Target: "catalog", Arguments: Arguments{ID: "dependency-01"},
 	}
+}
+
+// NewMCPRead never falls back to an unbound local read.
+func NewMCPRead(job string, node session.NodeID, turn, call string, binding mcpcatalog.Binding) Operation {
+	if !binding.Valid() {
+		return Operation{}
+	}
+	op := NewRead(job, node, turn, call)
+	op.MCP = binding
+	return op
 }
 
 func NewDraft(job string, node session.NodeID, turn, call string) Operation {
