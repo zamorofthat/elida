@@ -69,27 +69,49 @@ async function fits(page, selectors) {
   assert.deepEqual(overflow, [], 'Unexpected horizontal overflow in ' + selectors)
 }
 
-async function checkTimes(chart) {
+async function checkTimes(chart, previousWidth) {
   await chart.waitFor()
-  // On rotation the viewport can change before ResizeObserver updates the
-  // viewBox. Wait for the chart to stop scaling text down before measuring it.
-  await chart.page().waitForFunction(svg => svg.getScreenCTM()?.a >= 0.99, await chart.elementHandle())
-  const labels = await chart.evaluate(svg => {
+  const element = await chart.elementHandle()
+  // A portrait viewBox can scale up in landscape before ResizeObserver runs.
+  // Check the new width and measure the labels in the same browser frame.
+  const snapshot = await chart.page().waitForFunction(([svg, prior]) => {
+    const width = svg.viewBox.baseVal.width
+    if (width === prior || !(svg.getScreenCTM()?.a >= 0.99)) return false
     const bounds = svg.getBoundingClientRect()
-    return [...svg.querySelectorAll('text')].filter(el => el.textContent.includes(':')).map(el => {
+    const labels = [...svg.querySelectorAll('text')].filter(el => el.textContent.includes(':')).map(el => {
       const rect = el.getBoundingClientRect()
       return {
         clipped: rect.left < bounds.left - 1 || rect.right > bounds.right + 1,
         height: rect.height, x: rect.x, end: rect.right,
       }
     })
-  })
+    return { labels, width }
+  }, [element, previousWidth])
+  const { labels, width } = await snapshot.jsonValue()
+  await snapshot.dispose()
+  await element.dispose()
   assert.ok(labels.length >= 2)
   for (const [i, label] of labels.entries()) {
     assert.ok(!label.clipped, 'timestamp clipped by SVG')
     assert.ok(label.height >= 9, 'timestamp too small to read')
     if (i) assert.ok(labels[i - 1].end + 2 <= label.x, 'timestamps overlap')
   }
+  return width
+}
+
+async function checkRotation(chart) {
+  const page = chart.page()
+  const { width, height } = page.viewportSize()
+  const portrait = await checkTimes(chart)
+  let landscape
+  try {
+    await page.setViewportSize({ width: height, height: width })
+    landscape = await checkTimes(chart, portrait)
+    assert.ok(landscape > portrait, 'landscape measured the old portrait viewBox')
+  } finally {
+    await page.setViewportSize({ width, height })
+  }
+  assert.equal(await checkTimes(chart, landscape), portrait, 'portrait width did not recover')
 }
 
 for (const [device, width, height] of [
@@ -127,18 +149,17 @@ for (const [device, width, height] of [
       assert.ok(kill.x >= 0 && kill.x + kill.width <= width)
       if (touch) assert.ok(kill.height >= 40 && kill.width >= 40, 'touch target too small')
     })
-    await t.test('request timestamps fit', () => checkTimes(page.locator('.requests-chart')))
+    const requests = page.locator('.requests-chart')
+    await t.test('request timestamps fit', () => checkTimes(requests))
+    if (device === 'phone') {
+      await t.test('request timestamps fit after rotation', () => checkRotation(requests))
+    }
     await press(row.locator('td').first())
-    await t.test('risk timestamps fit', async () => {
-      const chart = page.locator('.risk-chart')
-      await checkTimes(chart)
-      if (device === 'phone') {
-        await page.setViewportSize({ width: height, height: width })
-        await checkTimes(chart)
-        await page.setViewportSize({ width, height })
-        await checkTimes(chart)
-      }
-    })
+    const risk = page.locator('.risk-chart')
+    await t.test('risk timestamps fit', () => checkTimes(risk))
+    if (device === 'phone') {
+      await t.test('risk timestamps fit after rotation', () => checkRotation(risk))
+    }
     await t.test('session details and close button stay on screen', async t => {
       t.after(async () => {
         if (await page.locator('.detail-modal').isVisible()) await page.keyboard.press('Escape')
