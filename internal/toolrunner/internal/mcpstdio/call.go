@@ -17,7 +17,7 @@ import (
 const cancelMethod = "notifications/cancelled" //nolint:misspell // Required spelling on the MCP stdio wire.
 
 var (
-	errNotSent = errors.New("MCP catalog read not sent")
+	ErrNotSent = errors.New("MCP catalog read not sent")
 	ErrUnknown = errors.New("MCP catalog read outcome unknown")
 )
 
@@ -93,13 +93,13 @@ func (c *Client) send(ctx context.Context, pinned mcpcatalog.Binding, sendBy tim
 	active := &exchange{id: rand.Text(), reply: make(chan []byte, 1)}
 	wire, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": active.id, "method": method, "params": params})
 	if err != nil {
-		return nil, errNotSent
+		return nil, ErrNotSent
 	}
 	wire = append(wire, '\n')
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.active != nil || pinned != c.binding || c.ctx.Err() != nil || ctx.Err() != nil || !time.Now().Before(sendBy) {
-		return nil, errNotSent
+		return nil, ErrNotSent
 	}
 	c.active = active
 	if n, err := c.input.Write(wire); err != nil || n != len(wire) {

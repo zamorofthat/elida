@@ -24,7 +24,7 @@ func parseResult(frame []byte, id string) Result {
 			Type       string         `json:"resultType"`
 			IsError    jsontext.Value `json:"isError"`
 			Structured jsontext.Value `json:"structuredContent"`
-			Content    jsontext.Value `json:"content"`
+			Content    []contentBlock `json:"content"`
 			Meta       jsontext.Value `json:"_meta"`
 		} `json:"result"`
 	}
@@ -33,8 +33,13 @@ func parseResult(frame []byte, id string) Result {
 		return unknown
 	}
 	r := reply.Result
-	if (r.Meta != nil && r.Meta.Kind() != '{') || !validContent(r.Content) {
+	if (r.Meta != nil && r.Meta.Kind() != '{') || r.Content == nil {
 		return unknown
+	}
+	for _, block := range r.Content {
+		if !block.valid() {
+			return unknown
+		}
 	}
 	switch string(r.IsError) {
 	case "true":
@@ -52,64 +57,43 @@ func parseResult(frame []byte, id string) Result {
 	if json.Unmarshal(r.Structured, &projection, strict) != nil || (projection.Status != "available" && projection.Status != "unavailable") {
 		return unknown
 	}
-	// Permit only an empty content list or the text mirror emitted by the
-	// pinned peer. Even then, return the structured status alone.
-	var content []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if r.Meta != nil || json.Unmarshal(r.Content, &content, strict) != nil || len(content) > 1 ||
-		len(content) == 1 && (content[0].Type != "text" || content[0].Text != `{"status":"`+projection.Status+`"}`) {
+	if r.Meta != nil || len(r.Content) > 1 || len(r.Content) == 1 && !r.Content[0].mirror(projection.Status) {
 		return Result{Outcome: "succeeded", DeliveryWithheld: true}
 	}
 	return Result{Outcome: "succeeded", Status: projection.Status}
 }
 
-// Validate the supplemental blocks before using even the execution outcome.
-// A well-formed block can still be unsafe to deliver. Only the exact text
-// mirror above is ever eligible alongside the structured status.
-func validContent(raw jsontext.Value) bool {
-	var blocks []struct {
-		Type     string  `json:"type"`
-		Text     *string `json:"text"`
-		URI      string  `json:"uri"`
-		Data     *string `json:"data"`
-		Mime     string  `json:"mimeType"`
-		Resource *struct {
+// Capture extra members even when their value is null. A valid supplementary
+// block can still be ineligible for delivery.
+type contentBlock struct {
+	Type   string                    `json:"type"`
+	Text   *string                   `json:"text"`
+	Fields map[string]jsontext.Value `json:",embed"`
+}
+
+func (b contentBlock) mirror(status string) bool {
+	return b.Type == "text" && len(b.Fields) == 0 && b.Text != nil && *b.Text == `{"status":"`+status+`"}`
+}
+
+func (b contentBlock) valid() bool {
+	if meta := b.Fields["_meta"]; meta != nil && meta.Kind() != '{' {
+		return false
+	}
+	switch b.Type {
+	case "text":
+		return b.Text != nil
+	case "resource_link":
+		return b.Fields["uri"].Kind() == '"' && string(b.Fields["uri"]) != `""`
+	case "resource":
+		var resource struct {
 			URI  string  `json:"uri"`
 			Text *string `json:"text"`
 			Blob *string `json:"blob"`
-		} `json:"resource"`
-		Meta jsontext.Value `json:"_meta"`
-	}
-	if raw.Kind() != '[' || json.Unmarshal(raw, &blocks) != nil {
+		}
+		return json.Unmarshal(b.Fields["resource"], &resource) == nil && resource.URI != "" && (resource.Text == nil) != (resource.Blob == nil)
+	case "audio", "image":
+		return b.Fields["data"].Kind() == '"' && b.Fields["mimeType"].Kind() == '"' && string(b.Fields["mimeType"]) != `""`
+	default:
 		return false
 	}
-	for _, block := range blocks {
-		if block.Meta != nil && block.Meta.Kind() != '{' {
-			return false
-		}
-		switch block.Type {
-		case "text":
-			if block.Text == nil {
-				return false
-			}
-		case "resource_link":
-			if block.URI == "" {
-				return false
-			}
-		case "resource":
-			r := block.Resource
-			if r == nil || r.URI == "" || (r.Text == nil) == (r.Blob == nil) {
-				return false
-			}
-		case "image", "audio":
-			if block.Data == nil || block.Mime == "" {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return true
 }

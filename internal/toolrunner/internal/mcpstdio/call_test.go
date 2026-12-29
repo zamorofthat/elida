@@ -46,6 +46,11 @@ func TestMCPResultBoundary(t *testing.T) {
 		{"missing_link", complete + good + `,"content":[{"type":"resource_link"}]`, unknown},
 		{"broken_meta", complete + good + "," + text + `,"_meta":[]`, unknown},
 		{"broken_block_meta", complete + `"isError":true,"content":[{"type":"text","text":"x","_meta":null}]`, unknown},
+		{"mirror_extension", complete + good + "," + strings.Replace(text, `}]`, `,"hint":"secret"}]`, 1), withheld},
+		{"mirror_extra_null", complete + good + "," + strings.Replace(text, `}]`, `,"uri":null}]`, 1), withheld},
+		{"null_content", complete + good + `,"content":null`, unknown},
+		{"missing_content", complete + good, unknown},
+		{"extra_error_field", complete + `"isError":true,"content":[],"structuredContent":null`, unknown},
 		{"unknown_status", complete + text + "," + `"structuredContent":{"status":"private"}`, unknown},
 		{"text_only", complete + text, unknown},
 		{"extra_field", complete + text + "," + `"structuredContent":{"status":"available","secret":"hidden"}`, unknown},
@@ -117,7 +122,7 @@ func TestMCPReadLifecycle(t *testing.T) {
 				}{
 					{ctx, b, start}, {ctx, mcpcatalog.Binding{}, deadline}, {canceled, b, deadline},
 				} {
-					if _, err := c.Read(invalid.ctx, invalid.binding, invalid.until); !errors.Is(err, errNotSent) || len(wire) != 0 {
+					if _, err := c.Read(invalid.ctx, invalid.binding, invalid.until); !errors.Is(err, ErrNotSent) || len(wire) != 0 {
 						t.Fatal("invalid send")
 					}
 				}
@@ -136,7 +141,7 @@ func TestMCPReadLifecycle(t *testing.T) {
 					t.Fatal("expected a call")
 				}
 
-				if _, err := c.Read(ctx, b, deadline); !errors.Is(err, errNotSent) || len(wire) != 0 {
+				if _, err := c.Read(ctx, b, deadline); !errors.Is(err, ErrNotSent) || len(wire) != 0 {
 					t.Fatal("concurrent send")
 				}
 				id := q.ID

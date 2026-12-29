@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"elida/internal/mcpcatalog"
+	"elida/internal/toolauth"
 )
 
 func TestMCPHost(t *testing.T) {
@@ -31,7 +32,33 @@ func TestMCPHost(t *testing.T) {
 		t.Fatalf("build host: %v: %s", err, out)
 	}
 	exe, pin := catalogPeer(t)
-	for _, mode := range []string{"read", "exit", "drift", "review", "review_drift", "review_unapproved", "review_cancel", "denied", "drop", "malformed", "malformed_error", "unsafe", "tool_error", "truncated_stream", "multiple_calls", "forged", "losing_leg", "stale", "redirect"} {
+	for _, tc := range []struct {
+		mode   string
+		access catalogPolicy
+	}{
+		{"read", catalogAllow},
+		{"exit", catalogAllow},
+		{"drift", catalogAllow},
+		{"review", catalogReview},
+		{"review_drift", catalogReview},
+		{"review_unapproved", catalogReview},
+		{"review_cancel", catalogReview},
+		{"denied", catalogDeny},
+		{"drop", catalogAllow},
+		{"malformed", catalogAllow},
+		{"malformed_error", catalogAllow},
+		{"unsafe", catalogAllow},
+		{"tool_error", catalogAllow},
+		{"lost_allow", catalogAllow},
+		{"expired_grant", catalogAllow},
+		{"truncated_stream", catalogAllow},
+		{"multiple_calls", catalogAllow},
+		{"forged", catalogAllow},
+		{"losing_leg", catalogAllow},
+		{"stale", catalogAllow},
+		{"redirect", catalogAllow},
+	} {
+		mode := tc.mode
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			entries, resource := filepath.Join(dir, "entries"), filepath.Join(dir, "resource")
@@ -44,11 +71,7 @@ func TestMCPHost(t *testing.T) {
 			}
 			reg := mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 3, ProtocolVersion: mcpcatalog.ProtocolVersion,
 				SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: pin, ResourceSHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
-			fixture := mode
-			if strings.HasPrefix(mode, "review_") {
-				fixture = "review"
-			}
-			f := newAgentFixtureWithCatalog(t, fixture, &reg)
+			f := newAgentFixtureWithCatalog(t, mode, &reg, tc.access)
 			f.bind(t, "reader", "")
 			f.reply.Store(mode)
 			if mode == "losing_leg" {
@@ -79,8 +102,8 @@ func TestMCPHost(t *testing.T) {
 			}
 			key := f.cfg.Proxy.Auth.Keys[0].Key
 			socket := f.cfg.AgentControls.Socket
-			if mode == "tool_error" {
-				socket = rejectReceiptLookup(t, f)
+			if mode == "tool_error" || mode == "lost_allow" || mode == "expired_grant" {
+				socket = faultSocket(t, f, mode)
 			}
 			bootstrap := map[string]any{
 				"runner_socket": socket, "runner_token": f.token,
@@ -124,7 +147,7 @@ func TestMCPHost(t *testing.T) {
 				t.Fatal(err)
 			}
 			lines := bufio.NewScanner(out)
-			if fixture == "review" {
+			if tc.access == catalogReview {
 				if !lines.Scan() || lines.Text() != `{"outcome":"approval_required"}` {
 					t.Fatal("missing bounded approval challenge")
 				}
@@ -168,6 +191,10 @@ func TestMCPHost(t *testing.T) {
 			switch mode {
 			case "read", "exit", "review", "unsafe", "losing_leg":
 				want, calls = "succeeded", 1
+			case "lost_allow":
+				want = "authorization_unknown"
+			case "expired_grant":
+				want = "not_sent"
 			case "tool_error":
 				want, calls = "failed", 1
 			case "drop", "malformed", "malformed_error":
@@ -183,6 +210,17 @@ func TestMCPHost(t *testing.T) {
 			}
 			if reply.Status != wantStatus || reply.Withheld != (mode == "unsafe") {
 				t.Fatal("unexpected projection or withholding")
+			}
+			if mode == "lost_allow" || mode == "expired_grant" {
+				state, lookupErr := f.runner["reader"].Lookup(t.Context(), reply.Operation)
+				if lookupErr != nil || state.OperationID != reply.Operation || state.Outcome != "unknown" || reply.Status != "" {
+					t.Fatal("missing recoverable operation", lookupErr)
+				}
+				var grants, receipts int
+				if err = f.history.DB().QueryRow("SELECT count(*) FILTER(WHERE kind='read_authorized'),count(*) FILTER(WHERE kind IN ('read_succeeded','read_failed')) FROM agent_events WHERE operation_id=?", reply.Operation).Scan(&grants, &receipts); err != nil || grants != 1 || receipts != 0 {
+					t.Fatal("unexpected evidence", err, grants, receipts)
+				}
+				return
 			}
 			if calls == 0 {
 				var grants int
@@ -212,9 +250,8 @@ func TestMCPHost(t *testing.T) {
 	}
 }
 
-// A failed tool can have a successfully recorded receipt. Refuse lookup
-// to prove the host does not second-guess a confirmed write.
-func rejectReceiptLookup(t *testing.T, f *agentFixture) string {
+// Intercept replies only after the real authority has handled the request.
+func faultSocket(t *testing.T, f *agentFixture, mode string) string {
 	t.Helper()
 	socket := filepath.Join(f.dir, "post-only.sock")
 	listener, err := net.Listen("unix", socket)
@@ -224,8 +261,32 @@ func rejectReceiptLookup(t *testing.T, f *agentFixture) string {
 	forward := &httputil.ReverseProxy{Transport: f.client.Transport, Rewrite: func(p *httputil.ProxyRequest) {
 		p.Out.URL.Scheme, p.Out.URL.Host = "http", "runner"
 	}}
+	forward.ModifyResponse = func(resp *http.Response) error {
+		if resp.Request.URL.Path != "/v1/tool-operations/authorize" || resp.StatusCode != http.StatusOK || mode == "tool_error" {
+			return nil
+		}
+		var grant toolauth.Decision
+		err := json.UnmarshalRead(resp.Body, &grant)
+		_ = resp.Body.Close()
+		if err != nil || grant.Decision != "allow" {
+			t.Error("missing authority decision")
+			return io.ErrUnexpectedEOF
+		}
+		data := []byte("{")
+		if mode == "expired_grant" {
+			grant.ExpiresAt = time.Now().Add(-time.Second)
+			data, err = json.Marshal(grant)
+			if err != nil {
+				return err
+			}
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(data))
+		resp.ContentLength = int64(len(data))
+		resp.Header.Set("Content-Length", fmt.Sprint(len(data)))
+		return nil
+	}
 	srv := &http.Server{ReadHeaderTimeout: 2 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
+		if mode == "tool_error" && r.Method == http.MethodGet {
 			t.Error("unnecessary lookup after acknowledged failure receipt")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return

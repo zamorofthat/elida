@@ -144,7 +144,19 @@ Launch one process per subsequent turn with no arguments. Give the trusted opera
 | `executable`, `resource` | Absolute paths to the pinned server and read-only catalog |
 | `revision`, `binary_sha256`, `resource_sha256` | Positive integer revision and lowercase hashes from the operator's catalog registration |
 
-Keep stdout private. The terminal object has an `outcome` of `denied`, `unknown`, `failed` or `succeeded`. Use `operation_id`, when present, to correlate with `agent_events`. Forward only a present `status` to the worker, as untrusted tool data. A successful read can have `delivery_withheld: true` and no status. If `receipt_pending` is true, the host could not confirm storage after bounded recovery. Reconcile the same receipt through the private API. Never repeat the inference or invoke the tool to recover evidence. The process exits zero only for a confirmed success with its receipt stored.
+Keep stdout private. The terminal object distinguishes these outcomes.
+
+| Outcome | What the operator knows |
+|---|---|
+| `denied` | No accepted proposal or grant. No invocation. |
+| `authorization_unknown` | ELIDA may have stored a grant before the authorization reply was lost or invalid. The host sent no tool call. |
+| `not_sent` | The host received a grant, but the deadline, caller or peer prevented the first write. |
+| `unknown` | A tool call may have reached the peer. No valid result was confirmed. |
+| `failed` or `succeeded` | The peer confirmed the execution outcome. |
+
+For all three unresolved outcomes the host returns the original `operation_id`. Look it up on the private runner API while the job is live. A grant can already have restricted later model destinations. Never infer execution from a grant alone or issue a new operation to recover a missing reply.
+
+Use `operation_id`, when present, to correlate with `agent_events`. Forward only a present `status` to the worker, as untrusted tool data. A successful read can have `delivery_withheld: true` and no status. If `receipt_pending` is true, the host could not confirm storage after bounded recovery. Reconcile the same receipt through the private API. Never repeat the inference or invoke the tool to recover evidence. The process exits zero only for a confirmed success with its receipt stored.
 
 ## Review a tool operation
 

@@ -69,6 +69,9 @@ func (m *mcpReader) begin(ctx context.Context, pinned mcpcatalog.Binding) (func(
 func (m *mcpReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operation, sendBy time.Time) (toolauth.Receipt, error) {
 	result, err := m.Read(ctx, op.MCP, sendBy)
 	if err != nil {
+		if errors.Is(err, mcpstdio.ErrNotSent) {
+			return toolauth.Receipt{}, ErrMCPNotSent
+		}
 		return toolauth.Receipt{}, err
 	}
 	receipt := toolauth.Receipt{OperationID: op.OperationID, Outcome: result.Outcome, DeliveryWithheld: result.DeliveryWithheld}

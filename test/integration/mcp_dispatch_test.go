@@ -87,7 +87,19 @@ func catalogPeer(t *testing.T) (string, string) {
 
 func TestMCPDispatchOnce(t *testing.T) {
 	exe, binaryPin := catalogPeer(t)
-	for _, mode := range []string{"review", "drop", "late", "denied", "outage", "replaced", "losing_leg"} {
+	for _, tc := range []struct {
+		mode   string
+		access catalogPolicy
+	}{
+		{"review", catalogReview},
+		{"drop", catalogAllow},
+		{"late", catalogAllow},
+		{"denied", catalogDeny},
+		{"outage", catalogAllow},
+		{"replaced", catalogAllow},
+		{"losing_leg", catalogAllow},
+	} {
+		mode := tc.mode
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			entries, resource := filepath.Join(dir, "entries"), filepath.Join(dir, "resource")
@@ -107,7 +119,7 @@ func TestMCPDispatchOnce(t *testing.T) {
 			}
 			reg := mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 3, ProtocolVersion: mcpcatalog.ProtocolVersion,
 				SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: binaryPin, ResourceSHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
-			f := newAgentFixtureWithCatalog(t, mode, &reg)
+			f := newAgentFixtureWithCatalog(t, mode, &reg, tc.access)
 			f.bind(t, "reader", "")
 			var deliveries atomic.Int32
 			cfg := toolrunner.MCPReaderConfig{Socket: f.cfg.AgentControls.Socket, Token: f.token, Job: f.ticket.JobID, Node: f.nodes["reader"],

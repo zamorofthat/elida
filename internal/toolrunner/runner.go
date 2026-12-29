@@ -52,6 +52,13 @@ func New(socket, token, job string, node session.NodeID, read func(context.Conte
 
 var errUnavailable = errors.New("runner authority unavailable")
 
+// ErrMCPAuthorizationUnknown means the private API may have committed
+// the grant, but the runner received no trustworthy decision.
+var ErrMCPAuthorizationUnknown = errors.New("MCP authorization unknown")
+
+// ErrMCPNotSent preserves a confirmed grant when the read could not start.
+var ErrMCPNotSent = errors.New("MCP read not sent after authorization")
+
 func (r *Runner) request(ctx context.Context, path string, q, reply any, reviewID string) error {
 	method := "POST"
 	var body io.Reader
@@ -184,11 +191,22 @@ func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.
 	var d toolauth.Decision
 	deadline := time.Now().Add(2 * time.Second)
 	if err := r.request(ctx, "/v1/tool-operations/authorize", q, &d, r.reviewID); err != nil {
+		if r.mcp != nil && errors.Is(err, errUnavailable) {
+			return toolauth.Receipt{}, ErrMCPAuthorizationUnknown
+		}
 		return toolauth.Receipt{}, err
 	}
 	now := time.Now()
-	if d.Decision != "allow" || d.OperationID != op.OperationID || d.NodeID != r.node || d.Binding != q.Binding() ||
-		!now.Before(deadline) || !now.Before(d.ExpiresAt) || d.ExpiresAt.After(now.Add(2*time.Second)) || draft && !toolauth.ValidReviewID(r.reviewID) {
+	if d.Decision != "allow" || d.OperationID != op.OperationID || d.NodeID != r.node || d.Binding != q.Binding() || d.ExpiresAt.After(now.Add(2*time.Second)) {
+		if r.mcp != nil {
+			return toolauth.Receipt{}, ErrMCPAuthorizationUnknown
+		}
+		return toolauth.Receipt{}, session.ErrToolDenied
+	}
+	if !now.Before(deadline) || !now.Before(d.ExpiresAt) || draft && !toolauth.ValidReviewID(r.reviewID) {
+		if r.mcp != nil {
+			return toolauth.Receipt{}, ErrMCPNotSent
+		}
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	if d.ExpiresAt.Before(deadline) {
@@ -197,11 +215,11 @@ func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.
 	if draft {
 		return r.createDraft(ctx, op, deadline)
 	}
-	if ctx.Err() != nil {
-		return toolauth.Receipt{}, session.ErrToolDenied
-	}
 	if r.mcp != nil {
 		return r.mcp.dispatch(ctx, r, op, deadline)
+	}
+	if ctx.Err() != nil {
+		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	err := r.read(ctx, op.Arguments.ID)
 	receipt := toolauth.Receipt{OperationID: op.OperationID, Outcome: "succeeded"}

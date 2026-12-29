@@ -68,10 +68,18 @@ func agentPolicy(mode string) policy.Config {
 
 func newAgentFixture(t *testing.T, id string) *agentFixture {
 	t.Helper()
-	return newAgentFixtureWithCatalog(t, id, nil)
+	return newAgentFixtureWithCatalog(t, id, nil, catalogAllow)
 }
 
-func newAgentFixtureWithCatalog(t *testing.T, id string, catalog *mcpcatalog.Registration) *agentFixture {
+type catalogPolicy int
+
+const (
+	catalogAllow catalogPolicy = iota
+	catalogDeny
+	catalogReview
+)
+
+func newAgentFixtureWithCatalog(t *testing.T, id string, catalog *mcpcatalog.Registration, access catalogPolicy) *agentFixture {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "sbc-")
 	if err != nil {
@@ -98,7 +106,7 @@ func newAgentFixtureWithCatalog(t *testing.T, id string, catalog *mcpcatalog.Reg
 	t.Cleanup(func() { _ = f.observer.Close() })
 
 	decision := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if catalog != nil && id == "denied" {
+		if access == catalogDeny {
 			_, _ = io.WriteString(w, `{"result":{"decision":"deny","revision":"fixture"}}`)
 			return
 		}
@@ -188,7 +196,7 @@ func newAgentFixtureWithCatalog(t *testing.T, id string, catalog *mcpcatalog.Reg
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := toolauth.Service{ReviewAll: catalog != nil && id == "review", Runs: f.runs, Queue: f.queue, Policy: remote, Drafts: f.history, Clients: map[string]string{"local": "dev"}}
+	service := toolauth.Service{ReviewAll: access == catalogReview, Runs: f.runs, Queue: f.queue, Policy: remote, Drafts: f.history, Clients: map[string]string{"local": "dev"}}
 	srv, err := runnerapi.Listen(cfg.AgentControls.Socket, service, tokens)
 	if err != nil {
 		t.Fatal(err)

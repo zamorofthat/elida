@@ -218,7 +218,12 @@ func run(ctx context.Context, in *bufio.Reader, out io.Writer) result {
 		}
 		rec, err = review.Retry(ctx)
 	}
-	if errors.Is(err, toolrunner.ErrMCPUnknown) {
+	switch {
+	case errors.Is(err, toolrunner.ErrMCPAuthorizationUnknown):
+		return result{Outcome: "authorization_unknown", Operation: op.OperationID}
+	case errors.Is(err, toolrunner.ErrMCPNotSent):
+		return result{Outcome: "not_sent", Operation: op.OperationID}
+	case errors.Is(err, toolrunner.ErrMCPUnknown):
 		return result{Outcome: "unknown", Operation: op.OperationID}
 	}
 	if !rec.ValidRead() {
