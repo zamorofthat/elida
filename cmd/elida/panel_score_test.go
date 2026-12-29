@@ -16,6 +16,7 @@ import (
 	"elida/internal/config"
 	"elida/internal/fingerprint"
 	"elida/internal/panel"
+	"elida/internal/policy"
 	"elida/internal/session"
 	"elida/internal/storage"
 	"elida/internal/telemetry"
@@ -164,10 +165,10 @@ func captureRecords(t *testing.T) func() []capturedRecord {
 	}
 }
 
-func countRecords(recs []capturedRecord, msg string) int {
+func countFingerprintScores(recs []capturedRecord) int {
 	n := 0
 	for _, r := range recs {
-		if r.Message == msg {
+		if r.Message == "fingerprint score" {
 			n++
 		}
 	}
@@ -245,7 +246,7 @@ func TestScoreFingerprint_DefaultConfigEmitsExactlyOneScoreLine(t *testing.T) {
 			t.Fatalf("warm-up %d opinions = %+v, want one bucket-less m3-lite opinion", i, res.Opinions)
 		}
 	}
-	if n := countRecords(recs(), "fingerprint score"); n != 0 {
+	if n := countFingerprintScores(recs()); n != 0 {
 		t.Fatalf("warm-up logged %d fingerprint score records, want 0", n)
 	}
 
@@ -254,7 +255,7 @@ func TestScoreFingerprint_DefaultConfigEmitsExactlyOneScoreLine(t *testing.T) {
 		t.Fatalf("the warm session must be scored: %+v", res)
 	}
 	got := recs()
-	if n := countRecords(got, "fingerprint score"); n != 1 {
+	if n := countFingerprintScores(got); n != 1 {
 		t.Fatalf("a scored session logged %d fingerprint score records, want exactly 1: %v", n, got)
 	}
 	for _, r := range got {
@@ -326,7 +327,7 @@ func TestScoreFingerprint_OpinionsAndLogAreContentFree(t *testing.T) {
 	for _, r := range recs() {
 		assertNoSentinel(t, "log record "+r.Message, r.String())
 	}
-	if n := countRecords(recs(), "fingerprint score"); n != 1 {
+	if n := countFingerprintScores(recs()); n != 1 {
 		t.Fatalf("fingerprint score records = %d, want 1", n)
 	}
 
@@ -533,8 +534,7 @@ func TestScoreFingerprint_EmitsPerMemberOCSFFindings(t *testing.T) {
 	}
 }
 
-// R5: a shadow M3-lite score is persisted but never reported — no risk
-// points, no findings, whatever the bucket.
+// When both detectors are in shadow, even a high percentile emits no finding.
 func TestScoreFingerprint_ShadowEmitsNoFindings(t *testing.T) {
 	quietLogs(t)
 	a := panelScoreApp(t, func(c *config.Config) {
@@ -542,7 +542,7 @@ func TestScoreFingerprint_ShadowEmitsNoFindings(t *testing.T) {
 		c.Fingerprint.WarmUp = 1
 	})
 	a.panel.Seat(stubMember{name: "tool-chain", anomaly: 0.99,
-		detail: map[string]any{"perplexity": 12.5, "percentile": 0.99, "class_used": "global"}}, false, 1.0)
+		detail: map[string]any{"perplexity": 12.5, "percentile": 0.99, "class_used": "global"}}, true, 1.0)
 	nozzle := &recordingNozzle{}
 	a.ocsfEmitter = telemetry.NewOCSFEmitterForTest([]telemetry.OCSFNozzle{nozzle})
 
@@ -552,5 +552,145 @@ func TestScoreFingerprint_ShadowEmitsNoFindings(t *testing.T) {
 	}
 	if n := nozzle.count(`"class_uid":2004`); n != 0 {
 		t.Fatalf("a shadow session emitted %d findings, want 0", n)
+	}
+}
+
+func TestScoreFingerprint_IndependentMembers(t *testing.T) {
+	quietLogs(t)
+	for _, tc := range []struct {
+		name                          string
+		warmUp                        int
+		wantScored                    bool
+		fingerprintShadow, toolShadow bool
+		wantRisk                      float64
+		wantM3, wantTool              int
+	}{
+		{name: "warming up with live tool-chain", warmUp: 3, wantScored: false, wantRisk: 10, wantTool: 1},
+		{name: "shadow fingerprint with live tool-chain", warmUp: 2, wantScored: true, fingerprintShadow: true, wantRisk: 10, wantTool: 1},
+		{name: "both shadow", warmUp: 2, wantScored: true, fingerprintShadow: true, toolShadow: true},
+		{name: "live fingerprint with shadow tool-chain", warmUp: 2, wantScored: true, toolShadow: true, wantRisk: 20, wantM3: 1},
+		{name: "both live", warmUp: 2, wantScored: true, wantRisk: 20, wantM3: 1, wantTool: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := panelScoreApp(t, func(c *config.Config) {
+				c.Fingerprint.Shadow = tc.fingerprintShadow
+				c.Fingerprint.WarmUp = tc.warmUp
+				c.Fingerprint.Thresholds = config.FingerprintThresholds{Minor: .01, Notable: .02, Anomalous: .03, Severe: .04}
+				c.Panel.ToolChainArtifact = filepath.Join("..", "..", "internal", "panel", "testdata", "tool-chain.golden.json")
+				c.Panel.ToolChainShadow = tc.toolShadow
+				c.Panel.ToolChainWeight = .5
+			})
+			a.policyEngine = policy.NewEngine(policy.Config{Enabled: true})
+			nozzle := &recordingNozzle{}
+			a.ocsfEmitter = telemetry.NewOCSFEmitterForTest([]telemetry.OCSFNozzle{nozzle})
+
+			seed := panelScoreSession("baseline", 1)
+			seed.Backend = "primary"
+			if err := a.fingerprinter.Ingest(seed); err != nil {
+				t.Fatal(err)
+			}
+			snap := panelScoreSession("scored", 6)
+			snap.Backend = seed.Backend
+			// An unknown tool reaches the fixture's 99th percentile, worth 10 points at half weight.
+			snap.ToolCallHistory = []session.ToolCallRecord{
+				{ToolName: "read", Timestamp: snap.StartTime},
+				{ToolName: planCToolArgSentinel, Timestamp: snap.LastActivity, Arguments: map[string]any{"path": planCSentinel}},
+			}
+			logs := captureRecords(t)
+			res := a.scoreFingerprint(snap)
+			if len(res.Opinions) != 2 || res.Opinions[1].Percentile != .99 || res.Opinions[1].Shadow != tc.toolShadow {
+				t.Fatalf("unexpected panel opinions %+v", res.Opinions)
+			}
+			if !tc.wantScored {
+				if res.Scored || res.Class != "" || res.Bucket != "" || res.Distance != 0 || countFingerprintScores(logs()) != 0 {
+					t.Errorf("warm-up produced a fingerprint score %+v", res)
+				}
+			} else if !res.Scored || res.Bucket != fingerprint.BucketSevere || res.Class != snap.Backend {
+				t.Errorf("unexpected fingerprint result %+v", res)
+			}
+			if risk, _, _ := a.policyEngine.GetSessionRiskScore(snap.ID); risk != tc.wantRisk {
+				t.Errorf("risk = %v, want %v", risk, tc.wantRisk)
+			}
+			if m3, tool := nozzle.count(`"M3-lite"`), nozzle.count(`"tool-chain Markov"`); m3 != tc.wantM3 || tool != tc.wantTool {
+				t.Errorf("M3-lite/tool-chain findings = %d/%d, want %d/%d", m3, tool, tc.wantM3, tc.wantTool)
+			}
+			if got := nozzle.count(`"title":"primary"`); got != tc.wantM3+tc.wantTool {
+				t.Errorf("findings with the session class = %d, want %d", got, tc.wantM3+tc.wantTool)
+			}
+			assertNoSentinel(t, "findings", strings.Join(planCNozzleEvents(nozzle), ""))
+			assertNoSentinel(t, "opinions and logs", fmt.Sprint(res.Opinions, logs()))
+		})
+	}
+}
+
+func TestPanelRiskAfterKillNotification(t *testing.T) {
+	quietLogs(t)
+	for _, mode := range []string{"current", "terminated during export", "resumed", "resumed with findings", "resumed and completed"} {
+		t.Run(mode, func(t *testing.T) {
+			a := panelScoreApp(t, func(c *config.Config) {
+				c.Fingerprint.Shadow = true
+				c.Fingerprint.WarmUp = 3
+				c.Panel.ToolChainArtifact = filepath.Join("..", "..", "internal", "panel", "testdata", "tool-chain.golden.json")
+				c.Panel.ToolChainShadow = false
+				c.Policy.Enabled = true
+				c.Policy.RiskLadder.Enabled = true
+				c.Policy.RiskLadder.Thresholds = []config.RiskThresholdConfig{{Score: 20, Action: "block"}}
+			})
+			store := &killNotificationStore{MemoryStore: session.NewMemoryStore()}
+			a.manager = session.NewManager(store, time.Minute)
+			a.initSessionEndCallback()
+			if err := a.setupPolicyEngine(); err != nil {
+				t.Fatal(err)
+			}
+			nozzle := &recordingNozzle{}
+			a.ocsfEmitter = telemetry.NewOCSFEmitterForTest([]telemetry.OCSFNozzle{nozzle})
+			s := a.manager.GetOrCreate("panel-kill", "primary", "client")
+			s.RecordToolCall("read", "function", "one", "{}")
+			s.RecordToolCall("unknown", "function", "two", "{}")
+			if mode == "terminated during export" {
+				report := a.manager.GetSessionEndCallback()
+				a.manager.SetSessionEndCallback(func(ended *session.Session) {
+					if !a.manager.Terminate(s.ID) {
+						t.Fatal("upgrade to permanent termination failed")
+					}
+					report(ended)
+				})
+			}
+			var wantRisk float64
+			store.notify = func() error {
+				if mode == "current" || mode == "terminated during export" {
+					wantRisk = 20
+					return nil
+				}
+				if !a.manager.Resume(s.ID) {
+					t.Fatal("resume failed")
+				}
+				switch mode {
+				case "resumed with findings":
+					a.policyEngine.RecordInstructionViolation(s.ID, policy.Violation{RuleName: "after_resume", Severity: policy.SeverityWarning})
+					wantRisk, _, _ = a.policyEngine.GetSessionRiskScore(s.ID)
+					if wantRisk <= 0 || wantRisk >= 20 {
+						t.Fatalf("invalid control risk %v", wantRisk)
+					}
+				case "resumed and completed":
+					a.manager.Complete(s.ID)
+					wantRisk = 20 // Only the resumed completion can contribute.
+				}
+				return nil
+			}
+			if !a.manager.Kill(s.ID) {
+				t.Fatal("kill failed")
+			}
+			if got, action, _ := a.policyEngine.GetSessionRiskScore(s.ID); got != wantRisk {
+				t.Errorf("risk %v (%s) after kill report, want %v", got, action, wantRisk)
+			}
+			wantFindings := 1
+			if mode == "resumed and completed" {
+				wantFindings++
+			}
+			if got := nozzle.count(`"tool-chain Markov"`); got != wantFindings {
+				t.Errorf("got %d historical findings, want %d", got, wantFindings)
+			}
+		})
 	}
 }

@@ -167,6 +167,36 @@ func TestSeenDecisionIDs_CapEvictsOldest(t *testing.T) {
 	}
 }
 
+func TestSessionEndRiskPoints(t *testing.T) {
+	const id = "reused"
+	e := NewEngine(Config{Enabled: true})
+	old := SessionEnd{StartTime: time.Now()}
+	e.AddExternalRiskPoints(id, 20, "tool-chain", &old)
+	if e.IsFlagged(id) {
+		t.Fatal("unverified ending contributed risk")
+	}
+
+	// A replacement can reach the policy engine before its first ending.
+	old.Current = func(string, time.Time, uint64) bool { return true }
+	next := SessionEnd{StartTime: old.StartTime.Add(time.Second), Current: old.Current}
+	e.detectors[id] = &SessionDetector{sessionGeneration: sessionGeneration{startedAt: next.StartTime}}
+	e.AddExternalRiskPoints(id, 20, "tool-chain", &old)
+	if e.IsFlagged(id) {
+		t.Fatal("old report scored a replacement detector")
+	}
+	e.ReleaseSession(id, next.StartTime, 0)
+
+	// A newer ending can also have points without any detector.
+	prior := next
+	next.ResumeCount = 1
+	e.AddExternalRiskPoints(id, 5, "tool-chain", &next)
+	e.AddExternalRiskPoints(id, 20, "tool-chain", &prior)
+	e.ReleaseSession(id, prior.StartTime, prior.ResumeCount)
+	if risk, _, _ := e.GetSessionRiskScore(id); risk != 5 {
+		t.Errorf("old report changed newer risk to %v", risk)
+	}
+}
+
 func TestClaimSessionFindingsAcrossResume(t *testing.T) {
 	e := NewEngine(Config{Enabled: true, Rules: []Rule{
 		{Name: "requests", Type: RuleTypeRequestCount, Severity: SeverityWarning, Threshold: 1},

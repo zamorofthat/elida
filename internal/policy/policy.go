@@ -3025,14 +3025,35 @@ func (e *Engine) EvidenceEvents(sessionID string) []ViolationEvent {
 	return out
 }
 
-// AddExternalRiskPoints adds risk points from an external source (e.g., M3-lite behavioral fingerprinting).
-// Unlike policy violations, these are one-time additions (no decay, no violation events).
-func (e *Engine) AddExternalRiskPoints(sessionID string, points int, source string) {
+// SessionEnd identifies a delayed score. Current checks the local end mark
+// under the policy lock, before a resumed session has necessarily produced
+// findings of its own. It must not call the policy engine or perform I/O.
+type SessionEnd struct {
+	StartTime   time.Time
+	ResumeCount uint64
+	Current     func(string, time.Time, uint64) bool
+}
+
+// AddExternalRiskPoints adds a one-time score without creating a violation.
+// Pass the ending generation for a delayed score, or nil for an immediate update.
+func (e *Engine) AddExternalRiskPoints(sessionID string, points int, source string, end *SessionEnd) {
 	if points <= 0 {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	if end != nil {
+		if end.Current == nil || !end.Current(sessionID, end.StartTime, end.ResumeCount) {
+			return
+		}
+		if det := e.detectors[sessionID]; det != nil && det.newerThan(end.StartTime, end.ResumeCount) {
+			return
+		}
+		if fs := e.flaggedSessions[sessionID]; fs != nil && fs.generation.newerThan(end.StartTime, end.ResumeCount) {
+			return
+		}
+	}
 
 	flagged, exists := e.flaggedSessions[sessionID]
 	if !exists {
@@ -3042,6 +3063,9 @@ func (e *Engine) AddExternalRiskPoints(sessionID string, points int, source stri
 			ViolationCounts: make(map[string]int),
 		}
 		e.flaggedSessions[sessionID] = flagged
+	}
+	if end != nil {
+		flagged.generation = sessionGeneration{end.StartTime, end.ResumeCount}
 	}
 	flagged.LastFlagged = time.Now()
 	previous := flagged.RiskScore

@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Explicitly enabled tool-chain scoring now contributes points and findings
+  during M3-lite warm-up and shadow mode. Set `panel.tool_chain_shadow: true`
+  before upgrading to keep the detector in observation mode. Defaults are
+  unchanged. Late kill reports no longer add points to resumed sessions.
 - `GET /control/flagged` and `GET /control/flagged/{id}` served a flagged
   session's captured request and response bodies, and its violations' match and
   source text, as captured. Redaction ran only when the record was saved to

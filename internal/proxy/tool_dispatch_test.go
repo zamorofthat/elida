@@ -163,7 +163,7 @@ func TestToolTurnDispatch(t *testing.T) {
 				p.policy.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})
 			case "risk":
 				sid := session.NamedSessionID("alice", node.JobID+".reader", "")
-				p.policy.AddExternalRiskPoints(sid, 100, "late finding")
+				p.policy.AddExternalRiskPoints(sid, 100, "late finding", nil)
 				if !p.policy.ShouldBlockByRisk(sid) {
 					t.Fatal("test did not engage the risk ladder")
 				}

@@ -266,6 +266,16 @@ func (m *Manager) reportEnd(sess *Session) bool {
 	return true
 }
 
+// IsCurrentEnd checks the generation being scored without store I/O. A
+// permanent termination can move the end time of an already reported kill
+// without starting another generation or running another end callback.
+func (m *Manager) IsCurrentEnd(id string, start time.Time, resumes uint64) bool {
+	m.inflightMu.Lock()
+	defer m.inflightMu.Unlock()
+	mark, ok := m.ends[id]
+	return ok && !mark.waiting && !mark.end.IsZero() && mark.start.Equal(start) && mark.resumes == resumes
+}
+
 // endReported reports whether sess's current end has been reported.
 func (m *Manager) endReported(sess *Session) bool {
 	end := endMarkOf(sess)

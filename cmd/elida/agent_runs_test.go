@@ -310,7 +310,7 @@ func agentRunEndToEnd(t *testing.T, mode string) {
 			}
 			if i == 2 {
 				sid := session.NamedSessionID("dev", childID, "")
-				a.policyEngine.AddExternalRiskPoints(sid, 100, "late finding")
+				a.policyEngine.AddExternalRiskPoints(sid, 100, "late finding", nil)
 				if !a.policyEngine.ShouldBlockByRisk(sid) {
 					t.Fatal("expected a live block")
 				}

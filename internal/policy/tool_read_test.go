@@ -28,7 +28,7 @@ func TestToolReadPolicy(t *testing.T) {
 			}
 			engine := NewEngine(cfg)
 			if mode == "parent" || mode == "worker" {
-				engine.AddExternalRiskPoints(mode, 100, "late finding")
+				engine.AddExternalRiskPoints(mode, 100, "late finding", nil)
 			}
 			var allowed bool
 			err := engine.WithAgentToolPolicy([]string{"worker", "parent"}, "catalog_read", `{"id":"dependency-01"}`, func(epoch, revision uint64) error {

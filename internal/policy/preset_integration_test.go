@@ -115,7 +115,7 @@ func TestCodingAgentPresetPIIObservedNotBlocked(t *testing.T) {
 func TestCodingAgentPresetLadderStillTerminates(t *testing.T) {
 	e := codingAgentEngine(t)
 
-	e.AddExternalRiskPoints("sess-ladder", 100, "test")
+	e.AddExternalRiskPoints("sess-ladder", 100, "test", nil)
 	if !e.ShouldTerminateByRisk("sess-ladder") {
 		t.Error("ShouldTerminateByRisk = false, want true after 100 external risk points")
 	}

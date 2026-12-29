@@ -1024,7 +1024,7 @@ func TestReloadConfig_Concurrent(t *testing.T) {
 func TestAddExternalRiskPoints_CreatesSession(t *testing.T) {
 	engine := newTestPolicyEngine(nil)
 
-	engine.AddExternalRiskPoints("sess-1", 10, "m3-lite")
+	engine.AddExternalRiskPoints("sess-1", 10, "m3-lite", nil)
 
 	flagged := engine.GetFlaggedSession("sess-1")
 	if flagged == nil {
@@ -1039,8 +1039,8 @@ func TestAddExternalRiskPoints_CreatesSession(t *testing.T) {
 func TestAddExternalRiskPoints_Accumulates(t *testing.T) {
 	engine := newTestPolicyEngine(nil)
 
-	engine.AddExternalRiskPoints("sess-1", 5, "m3-lite")
-	engine.AddExternalRiskPoints("sess-1", 10, "m3-lite")
+	engine.AddExternalRiskPoints("sess-1", 5, "m3-lite", nil)
+	engine.AddExternalRiskPoints("sess-1", 10, "m3-lite", nil)
 
 	flagged := engine.GetFlaggedSession("sess-1")
 	if flagged == nil {
@@ -1055,7 +1055,7 @@ func TestAddExternalRiskPoints_Accumulates(t *testing.T) {
 func TestAddExternalRiskPoints_CapsAtMax(t *testing.T) {
 	engine := newTestPolicyEngine(nil)
 
-	engine.AddExternalRiskPoints("sess-1", 200, "m3-lite")
+	engine.AddExternalRiskPoints("sess-1", 200, "m3-lite", nil)
 
 	flagged := engine.GetFlaggedSession("sess-1")
 	if flagged == nil {
@@ -1070,8 +1070,8 @@ func TestAddExternalRiskPoints_CapsAtMax(t *testing.T) {
 func TestAddExternalRiskPoints_ZeroIgnored(t *testing.T) {
 	engine := newTestPolicyEngine(nil)
 
-	engine.AddExternalRiskPoints("sess-1", 0, "m3-lite")
-	engine.AddExternalRiskPoints("sess-1", -5, "m3-lite")
+	engine.AddExternalRiskPoints("sess-1", 0, "m3-lite", nil)
+	engine.AddExternalRiskPoints("sess-1", -5, "m3-lite", nil)
 
 	flagged := engine.GetFlaggedSession("sess-1")
 	if flagged != nil {
@@ -1092,7 +1092,7 @@ func TestAddExternalRiskPoints_WithRiskLadder(t *testing.T) {
 		},
 	})
 
-	engine.AddExternalRiskPoints("sess-1", 20, "m3-lite")
+	engine.AddExternalRiskPoints("sess-1", 20, "m3-lite", nil)
 
 	flagged := engine.GetFlaggedSession("sess-1")
 	if flagged == nil {
