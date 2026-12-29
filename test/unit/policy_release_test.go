@@ -34,7 +34,7 @@ func ladderSession(t *testing.T, pe *policy.Engine, sid string, points int) {
 		})
 		return
 	}
-	pe.AddExternalRiskPoints(sid, points, "test")
+	pe.AddExternalRiskPoints(sid, points, "test", nil)
 }
 
 func TestReleaseFlaggedSession_RemovesBelowBlock(t *testing.T) {
@@ -158,7 +158,7 @@ func TestReleaseFlaggedSession_RetainedEntryHoldsNoContent(t *testing.T) {
 		t.Fatal("fixture: the marker must fire baseline_marker")
 	}
 	pe.CaptureRequest(sid, policy.CapturedRequest{Method: "POST", Path: "/v1", RequestBody: body})
-	pe.AddExternalRiskPoints(sid, 60, "test")
+	pe.AddExternalRiskPoints(sid, 60, "test", nil)
 
 	before := pe.GetFlaggedSession(sid)
 	if len(before.CapturedContent) == 0 || len(before.ViolationEvents) == 0 {
@@ -217,7 +217,7 @@ func TestReleaseAlsoForgetsCompoundDetector(t *testing.T) {
 				t.Fatal("expected detector")
 			}
 			if tc.points > 0 {
-				pe.AddExternalRiskPoints(id, tc.points, "test")
+				pe.AddExternalRiskPoints(id, tc.points, "test", nil)
 			}
 			retain := tc.action == "block" || tc.action == "terminate"
 			if pe.ReleaseFlaggedSession(id) != retain {

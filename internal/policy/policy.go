@@ -3035,16 +3035,15 @@ type SessionEnd struct {
 }
 
 // AddExternalRiskPoints adds a one-time score without creating a violation.
-// A session-end scorer supplies its generation to reject stale updates.
-func (e *Engine) AddExternalRiskPoints(sessionID string, points int, source string, ending ...SessionEnd) {
-	if points <= 0 || len(ending) > 1 {
+// Pass the ending generation for a delayed score, or nil for an immediate update.
+func (e *Engine) AddExternalRiskPoints(sessionID string, points int, source string, end *SessionEnd) {
+	if points <= 0 {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if len(ending) == 1 {
-		end := ending[0]
+	if end != nil {
 		if end.Current == nil || !end.Current(sessionID, end.StartTime, end.ResumeCount) {
 			return
 		}
@@ -3065,8 +3064,8 @@ func (e *Engine) AddExternalRiskPoints(sessionID string, points int, source stri
 		}
 		e.flaggedSessions[sessionID] = flagged
 	}
-	if len(ending) == 1 {
-		flagged.generation = sessionGeneration{ending[0].StartTime, ending[0].ResumeCount}
+	if end != nil {
+		flagged.generation = sessionGeneration{end.StartTime, end.ResumeCount}
 	}
 	flagged.LastFlagged = time.Now()
 	previous := flagged.RiskScore

@@ -967,7 +967,7 @@ func TestHandler_ListSessions_RiskFieldsMatchFlaggedSession(t *testing.T) {
 
 	flagged := manager.GetOrCreate("sess-flagged", "http://backend", "127.0.0.1")
 	plain := manager.GetOrCreate("sess-plain", "http://backend", "127.0.0.1")
-	engine.AddExternalRiskPoints(flagged.ID, 10, "test_risk")
+	engine.AddExternalRiskPoints(flagged.ID, 10, "test_risk", nil)
 	want := engine.GetFlaggedSession(flagged.ID)
 	if want == nil || want.RiskScore <= 0 {
 		t.Fatalf("fixture: the session must be flagged with a score: %+v", want)
@@ -1022,7 +1022,7 @@ func TestHandler_BuildSessionInfo_WithPolicy(t *testing.T) {
 	sess.AddTokens(500, 1000)
 
 	// Add external risk points to generate risk score
-	engine.AddExternalRiskPoints(sess.ID, 10, "test_risk")
+	engine.AddExternalRiskPoints(sess.ID, 10, "test_risk", nil)
 
 	req := httptest.NewRequest("GET", "/control/sessions/"+sess.ID, nil)
 	w := httptest.NewRecorder()

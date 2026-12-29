@@ -246,7 +246,7 @@ func TestToolPolicyPrecedence(t *testing.T) {
 		}
 	}
 	blocked := reviewFixture(t, false)
-	blocked.engine.AddExternalRiskPoints(session.NamedSessionID("dev", blocked.op.JobID+".root", ""), 100, "test")
+	blocked.engine.AddExternalRiskPoints(session.NamedSessionID("dev", blocked.op.JobID+".root", ""), 100, "test", nil)
 	if blocked.attempt(blocked.op).Code == 200 || blocked.queries.Load() != 0 {
 		t.Fatal("local denial reached external policy")
 	}

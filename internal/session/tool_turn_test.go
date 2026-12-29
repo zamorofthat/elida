@@ -81,7 +81,7 @@ func TestReadReservationInvalidation(t *testing.T) {
 			case "audit-store":
 				r.SetEventSink(func([]AgentEvent) error { return errors.New("full") })
 			case "off-policy":
-				engine.AddExternalRiskPoints(NamedSessionID("dev", root.JobID+".parent", ""), 100, "late risk")
+				engine.AddExternalRiskPoints(NamedSessionID("dev", root.JobID+".parent", ""), 100, "late risk", nil)
 			case "cross-node":
 				q.NodeID = sibling.NodeID
 			case "unbound":

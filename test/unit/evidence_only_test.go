@@ -392,7 +392,7 @@ func TestEvidenceOnly_DoesNotEraseExternalPointsOrStepDownTheLadder(t *testing.T
 	// stored score also holds AddExternalRiskPoints, which an event-only
 	// recompute would erase (60/terminate -> 0/observe).
 	e := newRiskLadderEngine(baselineRules(), baselineThresholds())
-	e.AddExternalRiskPoints("sess-ext", 60, "m3-lite")
+	e.AddExternalRiskPoints("sess-ext", 60, "m3-lite", nil)
 	before, beforeAction, beforeThrottle := e.GetSessionRiskScore("sess-ext")
 	if before != 60 || beforeAction != string(policy.ActionTerminate) {
 		t.Fatalf("setup: score=%v action=%s, want 60/terminate", before, beforeAction)
@@ -420,7 +420,7 @@ func TestEvidenceOnly_DuplicateDecisionDoesNotTouchTheSession(t *testing.T) {
 	v := semanticViolation("semantic_injection", policy.SeverityWarning, false, 0.82)
 	v.Semantic.DecisionID = "dec_dup_ext"
 	e.RecordSemanticViolation("sess-dup-ext", v)
-	e.AddExternalRiskPoints("sess-dup-ext", 40, "m3-lite")
+	e.AddExternalRiskPoints("sess-dup-ext", 40, "m3-lite", nil)
 
 	before, beforeAction, _ := e.GetSessionRiskScore("sess-dup-ext")
 	if beforeAction != string(policy.ActionBlock) {

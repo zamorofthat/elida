@@ -171,7 +171,7 @@ func TestSessionEndRiskPoints(t *testing.T) {
 	const id = "reused"
 	e := NewEngine(Config{Enabled: true})
 	old := SessionEnd{StartTime: time.Now()}
-	e.AddExternalRiskPoints(id, 20, "tool-chain", old)
+	e.AddExternalRiskPoints(id, 20, "tool-chain", &old)
 	if e.IsFlagged(id) {
 		t.Fatal("unverified ending contributed risk")
 	}
@@ -180,7 +180,7 @@ func TestSessionEndRiskPoints(t *testing.T) {
 	old.Current = func(string, time.Time, uint64) bool { return true }
 	next := SessionEnd{StartTime: old.StartTime.Add(time.Second), Current: old.Current}
 	e.detectors[id] = &SessionDetector{sessionGeneration: sessionGeneration{startedAt: next.StartTime}}
-	e.AddExternalRiskPoints(id, 20, "tool-chain", old)
+	e.AddExternalRiskPoints(id, 20, "tool-chain", &old)
 	if e.IsFlagged(id) {
 		t.Fatal("old report scored a replacement detector")
 	}
@@ -189,8 +189,8 @@ func TestSessionEndRiskPoints(t *testing.T) {
 	// A newer ending can also have points without any detector.
 	prior := next
 	next.ResumeCount = 1
-	e.AddExternalRiskPoints(id, 5, "tool-chain", next)
-	e.AddExternalRiskPoints(id, 20, "tool-chain", prior)
+	e.AddExternalRiskPoints(id, 5, "tool-chain", &next)
+	e.AddExternalRiskPoints(id, 20, "tool-chain", &prior)
 	e.ReleaseSession(id, prior.StartTime, prior.ResumeCount)
 	if risk, _, _ := e.GetSessionRiskScore(id); risk != 5 {
 		t.Errorf("old report changed newer risk to %v", risk)

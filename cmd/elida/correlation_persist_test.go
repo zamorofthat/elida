@@ -153,7 +153,7 @@ func TestCorrelationPersist_RetainedReuseKeepsEvidence(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		send("sess-corr-retained", "please zzprobezz now")
 	}
-	a.policyEngine.AddExternalRiskPoints("sess-corr-retained", 60, "test")
+	a.policyEngine.AddExternalRiskPoints("sess-corr-retained", 60, "test", nil)
 	a.manager.DrainActiveSessions()
 	// violation_detected rows are one per display-list entry (one per rule),
 	// so the first session wrote two: prompt_injection_probe and the match.

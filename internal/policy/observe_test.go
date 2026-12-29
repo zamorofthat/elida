@@ -212,7 +212,7 @@ func TestReloadConfigSwitchesAuditClamp(t *testing.T) {
 		RiskLadder: RiskLadderConfig{Enabled: true},
 	})
 
-	e.AddExternalRiskPoints("sess-preexisting", 100, "test")
+	e.AddExternalRiskPoints("sess-preexisting", 100, "test", nil)
 	if !e.ShouldBlockByRisk("sess-preexisting") {
 		t.Fatal("enforce mode: ShouldBlockByRisk = false, want true")
 	}
@@ -224,13 +224,13 @@ func TestReloadConfigSwitchesAuditClamp(t *testing.T) {
 	})
 
 	// A brand new session flagged post-reload must be clamped immediately.
-	e.AddExternalRiskPoints("sess-postreload", 100, "test")
+	e.AddExternalRiskPoints("sess-postreload", 100, "test", nil)
 	if e.ShouldBlockByRisk("sess-postreload") {
 		t.Error("audit mode post-reload: ShouldBlockByRisk = true for new session, want false")
 	}
 
 	// The pre-existing session's next recompute must also clamp.
-	e.AddExternalRiskPoints("sess-preexisting", 1, "test")
+	e.AddExternalRiskPoints("sess-preexisting", 1, "test", nil)
 	if e.ShouldBlockByRisk("sess-preexisting") {
 		t.Error("audit mode post-reload: ShouldBlockByRisk = true for pre-existing session on recompute, want false")
 	}

@@ -855,8 +855,8 @@ func TestSessionEnd_TerminatedSessionIDStaysTerminatedOnReuse(t *testing.T) {
 	if send("sess-term") != http.StatusOK || send("sess-throttle") != http.StatusOK {
 		t.Fatal("fixture: first requests must pass")
 	}
-	a.policyEngine.AddExternalRiskPoints("sess-term", 60, "test")
-	a.policyEngine.AddExternalRiskPoints("sess-throttle", 16, "test")
+	a.policyEngine.AddExternalRiskPoints("sess-term", 60, "test", nil)
+	a.policyEngine.AddExternalRiskPoints("sess-throttle", 16, "test", nil)
 	if _, action, _ := a.policyEngine.GetSessionRiskScore("sess-term"); action != "terminate" {
 		t.Fatalf("fixture: action = %q", action)
 	}
@@ -1019,7 +1019,7 @@ func TestSessionEnd_RetainedReuseKeepsHistoryAndEmitsNoDuplicateEvents(t *testin
 	if code := send("sess-term-hist", "please zzprobezz now"); code != http.StatusOK {
 		t.Fatalf("status = %d", code)
 	}
-	a.policyEngine.AddExternalRiskPoints("sess-term-hist", 60, "test")
+	a.policyEngine.AddExternalRiskPoints("sess-term-hist", 60, "test", nil)
 	a.manager.DrainActiveSessions()
 	if n := violationEvents(t, a, "sess-term-hist"); n != 1 {
 		t.Fatalf("fixture: violation_detected events = %d, want 1", n)
@@ -1100,7 +1100,7 @@ func TestSessionEnd_RetainedReuseExportsNoCarriedViolations(t *testing.T) {
 	if code := send("sess-term-otel", "please zzprobezz now"); code != http.StatusOK {
 		t.Fatalf("status = %d", code)
 	}
-	a.policyEngine.AddExternalRiskPoints("sess-term-otel", 60, "test")
+	a.policyEngine.AddExternalRiskPoints("sess-term-otel", 60, "test", nil)
 	a.manager.DrainActiveSessions()
 	if n := nozzle.count(`"probe_rule"`); n != 1 {
 		t.Fatalf("fixture: the first session exports its finding once, got %d", n)

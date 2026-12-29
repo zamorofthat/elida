@@ -104,7 +104,7 @@ func TestLiveEventsReplay(t *testing.T) {
 	s := m.GetOrCreate("secret-prompt", "https://secret-key@localhost", "secret-client")
 	done := m.TrackRequest(s)
 	m.RecordSwitch(s, session.FailoverEvent{From: "one", To: "two", Translated: true, Reason: "secret-arguments"})
-	engine.AddExternalRiskPoints(s.ID, 7, "secret-matched-text")
+	engine.AddExternalRiskPoints(s.ID, 7, "secret-matched-text", nil)
 	done()
 	m.Terminate(s.ID)
 	var cursor string

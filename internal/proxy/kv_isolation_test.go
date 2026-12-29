@@ -151,7 +151,7 @@ func TestKVRiskOnlyTightens(t *testing.T) {
 		return d
 	}
 	original := current()
-	p.policy.AddExternalRiskPoints(s.ID, 10, "test")
+	p.policy.AddExternalRiskPoints(s.ID, 10, "test", nil)
 	after := current()
 	p.policy = policy.NewEngine(policy.Config{})
 	if original.mode != "tenant" || after.mode != "session" || after.salt == original.salt || current() != after {
