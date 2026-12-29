@@ -4,6 +4,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,12 @@ const catalogStream = "data: " + `{"choices":[{"index":0,"delta":{"role":"assist
 	"data: " + `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"dependency-01\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\ndata: [DONE]\n\n"
 
 func readFixture(t *testing.T, runs *session.AgentRuns, n session.NodeView) (*toolrunner.Runner, *atomic.Int32, *storage.SQLiteStore) {
+	t.Helper()
+	bind, reads, store := catalogRunners(t, runs)
+	return bind(n), reads, store
+}
+
+func catalogRunners(t *testing.T, runs *session.AgentRuns) (func(session.NodeView) *toolrunner.Runner, *atomic.Int32, *storage.SQLiteStore) {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "t1-")
 	if err != nil {
@@ -64,14 +71,17 @@ func readFixture(t *testing.T, runs *session.AgentRuns, n session.NodeView) (*to
 	})
 	var reads atomic.Int32
 	catalog := map[string]string{"dependency-01": "fixture-42"}
-	runner := toolrunner.New(socket, "runner-key", n.JobID, n.NodeID, func(_ context.Context, id string) error {
+	read := func(_ context.Context, id string) error {
 		reads.Add(1)
 		if catalog[id] != "fixture-42" {
-			t.Error("unexpected catalog lookup")
+			return errors.New("unexpected catalog lookup")
 		}
 		return nil
-	})
-	return runner, &reads, store
+	}
+	bind := func(n session.NodeView) *toolrunner.Runner {
+		return toolrunner.New(socket, "runner-key", n.JobID, n.NodeID, read)
+	}
+	return bind, &reads, store
 }
 
 func TestToolTurnDispatch(t *testing.T) {
