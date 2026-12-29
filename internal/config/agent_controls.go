@@ -24,12 +24,13 @@ type AgentControlsConfig struct {
 }
 
 type AgentRunner struct {
-	MCPCatalog *mcpcatalog.Registration `yaml:"mcp_catalog,omitempty" json:"mcp_catalog,omitempty"`
-	Name       string                   `yaml:"name"`
-	Client     string                   `yaml:"client"`
-	TokenEnv   string                   `yaml:"token_env"`
-	Operators  []string                 `yaml:"operators"`
-	Profiles   []string                 `yaml:"profiles"`
+	BackendsAfterCatalogRead []string                 `yaml:"backends_after_catalog_read,omitempty" json:"backends_after_catalog_read,omitempty"`
+	MCPCatalog               *mcpcatalog.Registration `yaml:"mcp_catalog,omitempty" json:"mcp_catalog,omitempty"`
+	Name                     string                   `yaml:"name"`
+	Client                   string                   `yaml:"client"`
+	TokenEnv                 string                   `yaml:"token_env"`
+	Operators                []string                 `yaml:"operators"`
+	Profiles                 []string                 `yaml:"profiles"`
 }
 
 // Reject unknown catalog settings instead of silently accepting a path or
@@ -47,6 +48,16 @@ func (r *AgentRunner) UnmarshalYAML(n *yaml.Node) error {
 	}
 	for key := range fieldsByName {
 		switch key {
+		case "backends_after_catalog_read":
+			list := fieldsByName[key]
+			if list.Kind != yaml.SequenceNode || len(list.Content) == 0 {
+				return errors.New("backends_after_catalog_read requires a nonempty list")
+			}
+			for _, item := range list.Content {
+				if item.Tag != "!!str" {
+					return errors.New("backends_after_catalog_read accepts only backend names")
+				}
+			}
 		case "name", "client", "token_env", "operators", "profiles", "mcp_catalog":
 		default:
 			return errors.New("unknown agent runner setting")
@@ -90,6 +101,18 @@ func (c *Config) validateAgentControls(tokens map[string]string) error {
 	cfg := c.AgentControls
 	registered := false
 	for _, runner := range cfg.Runners {
+		if names := runner.BackendsAfterCatalogRead; names != nil {
+			if cfg.Mode != "enforce" || len(names) == 0 {
+				return errors.New("backends_after_catalog_read requires enforce mode and at least one backend")
+			}
+			seen := make(map[string]bool, len(names))
+			for _, name := range names {
+				if _, ok := c.Backends[name]; !ok || name == "" || name == "*" || strings.TrimSpace(name) != name || seen[name] {
+					return errors.New("backends_after_catalog_read requires distinct configured backend names")
+				}
+				seen[name] = true
+			}
+		}
 		if r := runner.MCPCatalog; r != nil {
 			if registered || cfg.Mode != "enforce" || !r.Valid() || len(runner.Profiles) != 1 || runner.Profiles[0] != "reader" {
 				return errors.New("MCP catalog requires one pinned reader runner in enforce mode")

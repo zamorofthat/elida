@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"elida/internal/config"
 	"elida/internal/router"
 	"elida/internal/session"
 	"elida/internal/storage"
@@ -19,13 +20,34 @@ import (
 
 type termsKey struct{}
 
+const sensitiveDestinationDenied = "sensitive_destination_denied"
+
 // A guard travels with the request, including retries. It cannot be
 // overwritten by a simultaneous turn or a change to the session pin.
 type termsGuard struct {
 	offer, limit session.Terms
 	client       string
+	dlp          *config.AgentRunner
 	enforce      bool
 	skipped      string
+}
+
+// Health paths normally skip authentication. A dedicated runner key must
+// still be recognized there, before a probe can reach a provider.
+func (p *Proxy) catalogDLP(r *http.Request, client string) *config.AgentRunner {
+	if len(p.config.AgentControls.Runners) == 0 {
+		return nil
+	}
+	if client == "" && isHealthEndpoint(r.URL.Path) {
+		client, _ = p.authenticateClient(r)
+	}
+	for i := range p.config.AgentControls.Runners {
+		runner := &p.config.AgentControls.Runners[i]
+		if client != "" && runner.Client == client && runner.BackendsAfterCatalogRead != nil {
+			return runner
+		}
+	}
+	return nil
 }
 
 func (p *Proxy) agreementMode() string {
@@ -71,7 +93,7 @@ func termsError(w http.ResponseWriter, reason string) (int, int64) {
 		field = "stream"
 	case "session_unavailable", "ambiguous_identity", "unsupported_agreement":
 		field = "session"
-	case "backend_changed", "destination_not_approved":
+	case "backend_changed", "destination_not_approved", sensitiveDestinationDenied:
 		field = "backend"
 	case "invalid_offer":
 		field = "request"
@@ -236,9 +258,22 @@ func (p *Proxy) applyTerms(w http.ResponseWriter, r *http.Request, s *session.Se
 	return true
 }
 
+func (g *termsGuard) destination(p *Proxy, s *session.Session, b *router.Backend, raw []byte) string {
+	if g.dlp != nil {
+		exposed, valid := p.manager.CatalogExposure(s, g.client, g.dlp.Name)
+		if !valid {
+			return "session_unavailable"
+		}
+		if exposed && !slices.Contains(g.dlp.BackendsAfterCatalogRead, b.Name) {
+			return sensitiveDestinationDenied
+		}
+	}
+	return g.destinationTerms(p, s, b, raw)
+}
+
 // Check the exact outgoing body against the admitted client offer. Only an
 // explicit per-client/backend mapping can change the model on a new leg.
-func (g *termsGuard) destination(p *Proxy, s *session.Session, b *router.Backend, raw []byte) string {
+func (g *termsGuard) destinationTerms(p *Proxy, s *session.Session, b *router.Backend, raw []byte) string {
 	caps := p.config.Backends[b.Name]
 	expected := g.offer.Model
 	if b.Name != g.offer.Backend {

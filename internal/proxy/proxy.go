@@ -414,6 +414,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}()
 		}
 	}
+	dlp := p.catalogDLP(r, authClient)
+	if dlp != nil && (!enforceTools || r.Method != http.MethodPost ||
+		(r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/chat/completions") ||
+		r.URL.RawPath != "" || r.URL.RawQuery != "" || len(r.Header.Values("Upgrade")) != 0 || len(r.Header.Values("Content-Encoding")) != 0) {
+		termsError(w, "unsupported_agreement")
+		return
+	}
 	governed := p.config.GovernsInference()
 	if governed && !p.governedEndpoint(w, r, authClient) {
 		return
@@ -554,6 +561,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.URL.Path == "/v1/chat/completions" && apiFormat(backend.Type) == formatOpenAI) &&
 		p.clearIdentity(r, authClient, sessionID)
 	termsMode := p.agreementMode()
+	if dlp != nil && (!agentChat || termsMode != "enforce") {
+		termsError(w, "ambiguous_identity")
+		return
+	}
 	if termsMode == "enforce" && (isChatRequest(r, formatAnthropic) || isChatRequest(r, "openai")) {
 		if !isChatRequest(r, apiFormat(backend.Type)) {
 			termsError(w, "invalid_offer")
@@ -883,6 +894,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ctx = context.WithValue(ctx, termsKey{}, guard)
 		}
 	}
+	if dlp != nil {
+		if guard == nil || !guard.enforce {
+			termsError(w, "unsupported_agreement")
+			return
+		}
+		guard.dlp = dlp
+	}
 	var review bool
 	if governed {
 		var ok bool
@@ -899,6 +917,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		lab.decided(&p.kv.lab, route, sess.ID)
 		if route != nil {
 			if route.backend == nil {
+				if route.denial != "" {
+					p.termsFinding(ctx, sess, route.denial, "deny")
+					termsError(w, route.denial)
+					return
+				}
 				http.Error(w, "No eligible replica", http.StatusServiceUnavailable)
 				return
 			}

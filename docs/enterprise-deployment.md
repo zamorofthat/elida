@@ -654,6 +654,7 @@ docker compose up -d --no-deps --build elida
 ### Experimental
 
 - [OIDC and control API roles, approvals, customer-hosted fleet management and external policy](enterprise-controls.md)
+- [Agent lineage, tool authorization and session-aware data loss prevention](agent-controls.md#restrict-model-destinations-after-a-catalog-read) for enrolled local runners. The first protected operation is `catalog.read`.
 
 ### Planned
 - 🔜 Webhook notifications for policy violations

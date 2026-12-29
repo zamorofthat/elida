@@ -128,6 +128,7 @@ type kvRoute struct {
 	prefix     [][32]byte
 	key        kvKey
 	reason     string
+	denial     string
 	affinity   float64
 	epoch      uint64
 }
@@ -143,6 +144,8 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 	guard, _ := r.Context().Value(termsKey{}).(*termsGuard)
 	backends := p.router.Backends()
 	options := make([]*router.Backend, 0, len(backends))
+	var baseDenial string
+	var restrictedPeers []string
 	for name, b := range backends {
 		if p.config.Backends[name].KVGroup != group || b.Type != base.Type || !router.ModelMatches(b.Models, model) {
 			continue
@@ -156,8 +159,17 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 			}
 		}
 		// A replica is still a distinct destination under an enforced agreement.
-		if guard != nil && guard.enforce && b != base && guard.destination(p, s, b, body) != "" {
-			continue
+		// A read grant can also disqualify the original, still-warm backend.
+		if guard != nil && guard.enforce && (b != base || guard.dlp != nil) {
+			if reason := guard.destination(p, s, b, body); reason != "" {
+				if b == base {
+					baseDenial = reason
+				} else if reason == sensitiveDestinationDenied && guard.destinationTerms(p, s, b, body) == "" {
+					// Only an otherwise eligible peer can make DLP the cause of a failed route.
+					restrictedPeers = append(restrictedPeers, name)
+				}
+				continue
+			}
 		}
 		options = append(options, b)
 	}
@@ -257,7 +269,15 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 			route.epoch = k.epoch[b.Name]
 		}
 	}
-	if route.backend != nil {
+	if route.backend == nil {
+		// A denial explains the failed route only if the replica could
+		// otherwise serve this turn. Check cooldowns under the scoring lock.
+		if baseDenial != "" && !k.unavailableLocked(base.Name) {
+			route.denial = baseDenial
+		} else if slices.ContainsFunc(restrictedPeers, func(name string) bool { return !k.unavailableLocked(name) }) {
+			route.denial = sensitiveDestinationDenied
+		}
+	} else {
 		if route.affinity > 0 {
 			route.reason = kind
 		} else if overloaded && route.backend.Name != warm && matches[route.backend.Name].strength == 0 {

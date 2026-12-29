@@ -91,8 +91,9 @@ type agentJob struct {
 	ticket              [32]byte
 	deadline, expiresAt time.Time
 	agentNode
-	nodes      []*agentNode
-	operations map[string]*toolOperation
+	nodes                 []*agentNode
+	operations            map[string]*toolOperation
+	catalogReadAuthorized bool
 }
 
 // AgentRuns is process-local. No job, ticket or incarnation comes from history.
