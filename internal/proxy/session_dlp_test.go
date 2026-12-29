@@ -167,6 +167,10 @@ func TestSessionDLPReplicas(t *testing.T) {
 		{"approved-peer", "b", nil, 200, 0, 1},
 		{"neither-approved", "outside", nil, 403, 0, 0},
 		{"primary-cooling", "a", []string{"a"}, 403, 0, 0},
+		{"missing-mapping", "a", []string{"a"}, 503, 0, 0},
+		{"missing-key", "a", []string{"a"}, 503, 0, 0},
+		{"wrong-model", "a", []string{"a"}, 503, 0, 0},
+		{"unsupported-tool", "a", []string{"a"}, 503, 0, 0},
 		{"peer-cooling", "b", []string{"b"}, 403, 0, 0},
 		{"all-cooling", "a", []string{"a", "b"}, 503, 0, 0},
 		{"all-cooling-peer-approved", "b", []string{"a", "b"}, 503, 0, 0},
@@ -176,8 +180,18 @@ func TestSessionDLPReplicas(t *testing.T) {
 			p, _, other := kvFixture(t, func(c *config.Config) {
 				a, b := c.Backends["a"], c.Backends["b"]
 				a.URL, b.APIKey = first.srv.URL, "other-key"
-				c.Backends["a"], c.Backends["b"] = a, b
 				c.Session.Agreement.FallbackModels = map[string]map[string]string{"alice": {"b": "x"}}
+				switch tc.name {
+				case "missing-mapping":
+					c.Session.Agreement.FallbackModels = nil
+				case "missing-key":
+					b.APIKey = ""
+				case "wrong-model":
+					c.Session.Agreement.FallbackModels["alice"]["b"] = "different"
+				case "unsupported-tool":
+					b.SupportedTools = []string{"other_tool"}
+				}
+				c.Backends["a"], c.Backends["b"] = a, b
 				c.AgentControls.Runners = []config.AgentRunner{{Name: "local", Client: "alice", BackendsAfterCatalogRead: []string{tc.approved}}}
 			})
 			defer p.StopKV()

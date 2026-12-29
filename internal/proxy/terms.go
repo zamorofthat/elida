@@ -258,8 +258,6 @@ func (p *Proxy) applyTerms(w http.ResponseWriter, r *http.Request, s *session.Se
 	return true
 }
 
-// Check the exact outgoing body against the admitted client offer. Only an
-// explicit per-client/backend mapping can change the model on a new leg.
 func (g *termsGuard) destination(p *Proxy, s *session.Session, b *router.Backend, raw []byte) string {
 	if g.dlp != nil {
 		exposed, valid := p.manager.CatalogExposure(s, g.client, g.dlp.Name)
@@ -270,6 +268,12 @@ func (g *termsGuard) destination(p *Proxy, s *session.Session, b *router.Backend
 			return sensitiveDestinationDenied
 		}
 	}
+	return g.destinationTerms(p, s, b, raw)
+}
+
+// Check the exact outgoing body against the admitted client offer. Only an
+// explicit per-client/backend mapping can change the model on a new leg.
+func (g *termsGuard) destinationTerms(p *Proxy, s *session.Session, b *router.Backend, raw []byte) string {
 	caps := p.config.Backends[b.Name]
 	expected := g.offer.Model
 	if b.Name != g.offer.Backend {

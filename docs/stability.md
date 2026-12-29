@@ -145,8 +145,7 @@ Minor releases may include the following changes.
 
 | Feature | Excluded configuration, API and data |
 |---|---|
-| [Agent controls](agent-controls.md) | `agent_controls.*`, run registration and revocation, local tool grants, catalog discovery, [session-aware data loss prevention](agent-controls.md#restrict-model-destinations-after-a-catalog-read), receipts and agent events |
-| [Enterprise controls](enterprise-controls.md) | `control.auth.oidc.*`, `approvals.*`, `external_policy.*`, `fleet.*`, their role mappings, operations and decision records |
+| [Session-aware data loss prevention](agent-controls.md#restrict-model-destinations-after-a-catalog-read) | `agent_controls.runners[].backends_after_catalog_read`, the job's catalog read marker and `sensitive_destination_denied` findings |
 | [Semantic detection](semantic-detection.md) | `decision.*`, `ELIDA_DECISION_*`, `/control/decision`, model artifacts, thresholds, semantic decisions, shadow exports and the deprecated health compatibility switch |
 | Temporal correlation | `correlation.*`, its engine settings and rules, matches, evidence and counters |
 | Instruction integrity and provenance | `policy.instruction_integrity.*`, `/control/instructions` and its subpaths, instruction evidence and channel-specific rules |

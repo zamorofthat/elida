@@ -164,7 +164,8 @@ func (p *Proxy) chooseKV(r *http.Request, s *session.Session, base *router.Backe
 			if reason := guard.destination(p, s, b, body); reason != "" {
 				if b == base {
 					baseDenial = reason
-				} else if reason == sensitiveDestinationDenied {
+				} else if reason == sensitiveDestinationDenied && guard.destinationTerms(p, s, b, body) == "" {
+					// Only an otherwise eligible peer can make DLP the cause of a failed route.
 					restrictedPeers = append(restrictedPeers, name)
 				}
 				continue
