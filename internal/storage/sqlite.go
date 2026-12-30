@@ -128,6 +128,9 @@ type TTSRequest struct {
 }
 
 type SessionRecord struct {
+	// Stored on the individual session_ended event, never merged across generations.
+	A2A *session.A2ALink `json:"a2a,omitempty"`
+
 	ID           string    `json:"id"`
 	State        string    `json:"state"`
 	StartTime    time.Time `json:"start_time"`

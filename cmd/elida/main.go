@@ -489,6 +489,7 @@ func (a *app) initSessionEndCallback() {
 			endTime = time.Now()
 		}
 		record := storage.SessionRecord{
+			A2A:          snap.A2ALink(),
 			ID:           snap.ID,
 			State:        snap.State.String(),
 			StartTime:    snap.StartTime,
@@ -818,6 +819,7 @@ func (a *app) telemetryRecord(record *storage.SessionRecord, snap *session.Sessi
 // session instance (enrichRecordFromPolicy).
 func telemetryRecordFrom(record *storage.SessionRecord, snap *session.Session, endTime time.Time, integrity *storage.SDRIntegrity) telemetry.SessionRecord {
 	telemRecord := telemetry.SessionRecord{
+		A2A:          record.A2A,
 		SessionID:    snap.ID,
 		State:        snap.State.String(),
 		Backend:      snap.Backend,

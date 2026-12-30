@@ -449,8 +449,10 @@ func (r *AgentRuns) attachLocked(j *agentJob, q RegisterRequest, s *Session, par
 	s.agentAttached = true
 	jobID, nodeID := j.id, n.nodeID
 	s.agentClose = func(reason string) { r.closeBranch(jobID, nodeID, reason) }
+	view := n.view(q.JobID, j.nodeID)
+	s.a2aLink = newA2ALink(jobID, nodeID, view.ParentID, j.initiator.A2ACatalog.PolicySHA256)
 	r.record(j, &n, "registered", "")
-	return n.view(q.JobID, j.nodeID), nil
+	return view, nil
 }
 
 // Root recovers a lost registration reply. A reference is never a grant.

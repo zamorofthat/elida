@@ -130,6 +130,12 @@ Each managed event records the reviewed agent and policy digest and the job's re
 
 This live view expires with the job. It cannot restore authority after restart.
 
+#### Correlate a session ending with the agent run
+
+A registered managed session carries an `a2a` object in its `session_ended` SDR event. The session record span carries the same fields under `a2a.*`. Match `run_ref` and `node_ref` to the managed history. A child includes `parent_ref`. The reviewed policy digest is `policy_sha256`. These fields contain no task IDs, card text, operator names or credentials. The existing proxy session ID stays unchanged.
+
+The SDR proof covers the link at that ending. The separate `agent_events` history can receive late observations after the worker stops. The proof does not attest to those observations. Consult individual endings when a session ID has been reused. Resuming a killed session clears its old link. Older records and sessions without a managed A2A registration omit it.
+
 #### Dispatch one A2A catalog read
 
 A trusted Go host can construct `toolrunner.NewA2AReader` with the private runner socket, credentials, job, node and approved route. Its `Policy` callback must read a fresh snapshot of the operator file, honor cancellation, enforce the 16 KiB limit and return an error if review is withdrawn. `Roots` defaults to system TLS trust. Keep this host, the policy file and the remote network path out of worker control.
