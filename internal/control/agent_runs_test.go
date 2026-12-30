@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"elida/internal/a2a"
 	"elida/internal/config"
 	"elida/internal/identity"
 	"elida/internal/mcpcatalog"
@@ -140,7 +141,8 @@ func TestAgentRunVisibility(t *testing.T) {
 	}
 }
 
-func TestMCPRegisteredRunner(t *testing.T) {
+func catalogControl(t *testing.T, managed config.AgentRunner) (*Handler, *session.Manager, *session.AgentRuns) {
+	t.Helper()
 	store := session.NewMemoryStore()
 	m := session.NewManager(store, time.Minute)
 	runs, err := m.EnableAgentRuns()
@@ -152,11 +154,17 @@ func TestMCPRegisteredRunner(t *testing.T) {
 	if err = runs.EnableToolAuthorization(time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	reg := mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 2, ProtocolVersion: mcpcatalog.ProtocolVersion, SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: strings.Repeat("a", 64), ResourceSHA256: strings.Repeat("b", 64)}
-	managed := config.AgentRunner{Name: "managed", Client: "catalog", Operators: []string{"person-operator"}, Profiles: []string{"reader"}, MCPCatalog: &reg}
 	h := New(store, m, WithAuth("admin-key"), WithOIDC(jobLogin{}), WithAgentRuns(runs, "https://issuer.example", []config.AgentRunner{managed}))
-	defer h.StopStreams()
+	t.Cleanup(h.StopStreams)
+	return h, m, runs
+}
+
+func configuredCatalogTurn(t *testing.T, managed config.AgentRunner, pin string) (*session.AgentRuns, session.RunnerPrincipal, session.ToolTurnRequest) {
+	t.Helper()
+	h, m, runs := catalogControl(t, managed)
 	for body, want := range map[string]int{
+		`{"runner":"managed","profile":"reader","a2a":{}}`:         400,
+		`{"runner":"managed","profile":"reader","a2a_catalog":{}}`: 400,
 		`{"runner":"managed","profile":"writer"}`:                  403,
 		`{"runner":"managed","profile":"reader","mcp":{}}`:         400,
 		`{"runner":"managed","profile":"reader","client":"other"}`: 400,
@@ -168,15 +176,21 @@ func TestMCPRegisteredRunner(t *testing.T) {
 	}
 	w := opRequest(h, "operator", "POST", "agent-runs", `{"runner":"managed","profile":"reader"}`, "")
 	var ticket session.AgentTicket
-	if w.Code != 201 || strings.Contains(w.Body.String(), reg.BinarySHA256) || json.Unmarshal(w.Body.Bytes(), &ticket) != nil {
+	if w.Code != 201 || strings.Contains(w.Body.String(), pin) || json.Unmarshal(w.Body.Bytes(), &ticket) != nil {
 		t.Fatal("expected a private ticket without registration pins")
+	}
+	if managed.A2ACatalog != nil {
+		limit, ok := managed.A2ACatalog.Deadline()
+		if !ok || strings.Contains(w.Body.String(), managed.A2ACatalog.PolicySHA256) || ticket.ExpiresAt.After(limit) || time.Until(ticket.ExpiresAt) > time.Minute {
+			t.Fatal("leaked route or exceeded policy deadline")
+		}
 	}
 	raw := ticket.JobID + ".root"
 	s, err := m.AcquireWithClient(session.NamedSessionID(managed.Client, raw, ""), "model", "", managed.Client)
 	if err != nil {
 		t.Fatal(err)
 	}
-	terms := session.Terms{Model: "model", Tools: map[string]string{mcpcatalog.Tool: reg.SchemaSHA256}}
+	terms := session.Terms{Model: "model", Tools: map[string]string{mcpcatalog.Tool: mcpcatalog.SchemaDigest()}}
 	s.TouchAndRecord(1, terms.Model)
 	m.CheckTerms(s, terms, terms, true)
 	s.BeginAgentChat()(true)
@@ -189,13 +203,63 @@ func TestMCPRegisteredRunner(t *testing.T) {
 	if _, err = runs.ReserveToolTurn(t.Context(), runner, turn); err == nil {
 		t.Fatal("control job silently selected local adapter")
 	}
+	return runs, runner, turn
+}
+
+func TestA2ARegisteredRunner(t *testing.T) {
+	route := a2a.CatalogRoute{AgentID: "stock-private", PolicySHA256: strings.Repeat("a", 64), ExpiresAt: time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339Nano)}
+	managed := config.AgentRunner{Name: "managed", Client: "catalog", Operators: []string{"person-operator"}, Profiles: []string{"reader"}, A2ACatalog: &route, BackendsAfterCatalogRead: []string{"private"}}
+	runs, runner, turn := configuredCatalogTurn(t, managed, route.AgentID)
+	turn.A2A = route
+	changed := turn
+	changed.A2A.PolicySHA256 = strings.Repeat("b", 64)
+	if _, err := runs.ReserveToolTurn(t.Context(), runner, changed); !errors.Is(err, session.ErrToolDenied) {
+		t.Fatal("substituted agent", err)
+	}
+	if _, err := runs.ReserveToolTurn(t.Context(), runner, turn); err != nil {
+		t.Fatal("lost configured A2A route", err)
+	}
+}
+
+func TestA2ACatalogCannotStartLocalJob(t *testing.T) {
+	active := a2a.CatalogRoute{AgentID: "stock", PolicySHA256: strings.Repeat("a", 64), ExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)}
+	expired := active
+	expired.ExpiresAt = time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
+	for _, tc := range []struct {
+		pin      *a2a.CatalogRoute
+		backends []string
+		want     int
+	}{
+		{&a2a.CatalogRoute{}, []string{"private"}, 403},
+		{&expired, []string{"private"}, 403},
+		{&active, nil, 403},
+		{&active, []string{"private"}, 201},
+	} {
+		managed := config.AgentRunner{Name: "managed", Client: "catalog", Operators: []string{"person-operator"}, Profiles: []string{"reader"}, A2ACatalog: tc.pin, BackendsAfterCatalogRead: tc.backends}
+		h, _, _ := catalogControl(t, managed)
+		const body = `{"runner":"managed","profile":"reader"}`
+		w := opRequest(h, "operator", "POST", "agent-runs", body, "")
+		if w.Code != tc.want {
+			t.Fatalf("expected %d got %d", tc.want, w.Code)
+		}
+		var ticket session.AgentTicket
+		if w.Code == 201 && (json.Unmarshal(w.Body.Bytes(), &ticket) != nil || time.Until(ticket.ExpiresAt) > time.Minute) {
+			t.Fatal("job outlived OIDC token")
+		}
+	}
+}
+
+func TestMCPRegisteredRunner(t *testing.T) {
+	reg := mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 2, ProtocolVersion: mcpcatalog.ProtocolVersion, SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: strings.Repeat("a", 64), ResourceSHA256: strings.Repeat("b", 64)}
+	managed := config.AgentRunner{Name: "managed", Client: "catalog", Operators: []string{"person-operator"}, Profiles: []string{"reader"}, MCPCatalog: &reg}
+	runs, runner, turn := configuredCatalogTurn(t, managed, reg.BinarySHA256)
 	turn.MCP = reg.NewBinding()
 	stale := turn
 	stale.MCP.Revision--
-	if _, err = runs.ReserveToolTurn(t.Context(), runner, stale); !errors.Is(err, session.ErrToolDenied) {
+	if _, err := runs.ReserveToolTurn(t.Context(), runner, stale); !errors.Is(err, session.ErrToolDenied) {
 		t.Fatalf("stale registration revision: got %v, want ErrToolDenied", err)
 	}
-	if _, err = runs.ReserveToolTurn(t.Context(), runner, turn); err != nil {
+	if _, err := runs.ReserveToolTurn(t.Context(), runner, turn); err != nil {
 		t.Fatal("lost configured registration", err)
 	}
 }

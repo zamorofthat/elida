@@ -91,6 +91,22 @@ SQLite `agent_events` records `read_intent` before authorization, `read_authoriz
 
 To stop the pilot, suspend the runner, reconcile any missing receipts, switch to `observe` or `off` and restart. Keep the adapter isolated. To run the synthetic Unix socket fixture without provider keys, use `go test -race ./internal/proxy -run 'TestToolTurn'`.
 
+### Enroll a managed A2A reader
+
+**Experimental and opt-in.** For a dedicated `reader` runner in enforce mode, copy the three values from `catalog_route` in the output of `elida a2a check POLICY.json`. The reviewed policy must select `catalog.read/v1`. Add the following fields to the runner and replace the placeholders with the checked values and a permitted model backend.
+
+```yaml
+backends_after_catalog_read: [private]
+a2a_catalog:
+  agent_id: "<reviewed alias>"
+  policy_sha256: "<64 lowercase hex characters>"
+  expires_at: "<canonical UTC timestamp>"
+```
+
+Only an assigned OIDC operator can start the job. The request accepts the configured runner and profile. The runner cannot supply a different destination, select a local adapter or combine this route with `mcp_catalog`. Job and grant lifetimes end no later than the pin expiry. An expired pin denies new jobs on that runner. Change the pin through operator configuration and start a fresh job after review.
+
+Enrollment binds the private authorization API. It does not send remote messages. Existing A2A proxy traffic retains its session IDs and does not enroll automatically.
+
 ### Bind catalog reads to a registered MCP server
 
 **Experimental and off by default.** Leave `mcp_catalog` unset for existing adapters. Adding it reserves one dedicated runner with `profiles: [reader]` in enforce mode. ELIDA issues a job ticket only for the configured operator, named client and reader profile. The dedicated runner cannot reconcile local drafts. Finish outstanding drafts before repurposing a writer. Unknown keys in runner entries are rejected to prevent a misspelled registration from activating a local adapter. Starting ELIDA does not launch a server. On Linux and macOS, the trusted host calls `toolrunner.OpenMCPCatalog(ctx, registration, executable, resource)` with the configured registration and its own file paths. Keep the context alive and defer `Close()`. Check `Binding()` for a live generation and watch `Done()` for process exit. Discovery alone never grants permission to call a tool.

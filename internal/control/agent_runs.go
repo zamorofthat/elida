@@ -48,6 +48,12 @@ func (a *agentRegistration) start(w http.ResponseWriter, r *http.Request) {
 		operator := session.AgentInitiator{
 			Issuer: a.issuer, Subject: subject, Client: runner.Client, Runner: runner.Name, Profile: req.Profile,
 		}
+		if route := runner.A2ACatalog; route != nil {
+			if !route.Valid() || len(runner.BackendsAfterCatalogRead) == 0 || runner.MCPCatalog != nil {
+				continue
+			}
+			operator.A2ACatalog = *route
+		}
 		if runner.MCPCatalog != nil {
 			if !runner.MCPCatalog.Valid() {
 				continue
