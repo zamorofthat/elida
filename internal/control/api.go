@@ -2743,6 +2743,11 @@ func (h *Handler) handleInstructionFiles(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if h.redactor != nil && h.redactor.IsEnabled() {
+		for i := range files {
+			files[i].Redact(h.redactor.RedactStored)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"files": files,
 		"total": len(files),
@@ -2778,6 +2783,9 @@ func (h *Handler) handleInstructionFile(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if h.redactor != nil && h.redactor.IsEnabled() {
+		file.Redact(h.redactor.RedactStored)
+	}
 	writeJSON(w, http.StatusOK, file)
 }
 

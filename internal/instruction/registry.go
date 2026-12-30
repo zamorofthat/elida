@@ -8,6 +8,7 @@ import (
 
 // Redactor redacts sensitive content before persistence.
 type Redactor interface {
+	IsEnabled() bool
 	Redact(content string) string
 }
 
@@ -302,22 +303,20 @@ func (r *Registry) processJob(job asyncJob) {
 	red := r.redactor
 	r.mu.RUnlock()
 
-	content := file.Content
-	if red != nil {
-		content = red.Redact(content)
-	}
-
 	record := Record{
 		Hash:         file.Hash,
 		FileType:     file.Type.String(),
 		Confidence:   string(file.Confidence),
 		SourcePath:   file.SourcePath,
-		Content:      content,
+		Content:      file.Content,
 		ScanStatus:   status,
 		ScanResults:  job.result.Violations,
 		FirstSeen:    now,
 		LastSeen:     now,
 		SessionCount: 1,
+	}
+	if red != nil && red.IsEnabled() {
+		record.Redact(red.Redact)
 	}
 
 	if r.store != nil {

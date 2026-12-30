@@ -6,10 +6,13 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // Redactor handles redaction of sensitive data
 type Redactor interface {
+	IsEnabled() bool
+	RedactStored(content string) string
 	Redact(content string) string
 	// RedactBody redacts a request/response body while preserving JSON
 	// structure when the body is (or contains) JSON — see PatternRedactor.RedactBody.
@@ -227,12 +230,19 @@ func defaultPatterns(redactPrivateIPs bool) []Pattern {
 			MayMatch:    anyFold("password", "passwd", "pwd"),
 			Regex:       regexp.MustCompile(`(?i)"(password|passwd|pwd)":\s*"([^"]{4,})"`),
 			Replacement: `"$1": "[REDACTED_PASSWORD]"`,
+			Validate: func(m string) bool {
+				_, value, _ := strings.Cut(m, ":")
+				return value != ` "[REDACTED_PASSWORD]"`
+			},
 		},
 		{
 			Name:        "password_field",
 			MayMatch:    anyFold("password", "passwd", "pwd"),
 			Regex:       regexp.MustCompile(`(?i)(password|passwd|pwd)[\s]*[=:][\s]*["']?([^\s"',}]{4,})["']?`),
 			Replacement: "$1=[REDACTED_PASSWORD]",
+			Validate: func(m string) bool {
+				return m[strings.IndexAny(m, ":=")+1:] != "[REDACTED_PASSWORD]"
+			},
 		},
 		{
 			Name:        "ip_address",
@@ -391,6 +401,49 @@ func (r *PatternRedactor) Redact(content string) string {
 	return result
 }
 
+// RedactStored checks previously captured text against the current policy.
+// A custom replacement can match its own output. If the field still matches,
+// withhold the field instead of expanding or transforming a stored mask.
+func (r *PatternRedactor) RedactStored(content string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if !r.enabled || content == "" {
+		return content
+	}
+	for _, p := range r.patterns {
+		if p.MayMatch != nil && !p.MayMatch(content) {
+			continue
+		}
+		if p.Validate == nil {
+			if p.Regex.MatchString(content) {
+				return "[REDACTED]"
+			}
+			continue
+		}
+		// Validate one candidate at a time. A file of private IPs may
+		// contain many matches without any requiring redaction.
+		for rest := content; ; {
+			loc := p.Regex.FindStringIndex(rest)
+			if loc == nil {
+				break
+			}
+			if p.Validate(rest[loc[0]:loc[1]]) {
+				return "[REDACTED]"
+			}
+			rest = rest[loc[1]:]
+			if loc[0] == loc[1] {
+				// A custom validator can reject a zero-width match.
+				if rest == "" {
+					break
+				}
+				_, n := utf8.DecodeRuneInString(rest)
+				rest = rest[n:]
+			}
+		}
+	}
+	return content
+}
+
 // RedactMap redacts all string values in a map
 func (r *PatternRedactor) RedactMap(data map[string]interface{}) map[string]interface{} {
 	if !r.IsEnabled() {
@@ -461,6 +514,12 @@ func NewFromConfig(cfg Config) (*PatternRedactor, error) {
 
 // NoopRedactor is a redactor that does nothing (for when redaction is disabled)
 type NoopRedactor struct{}
+
+// IsEnabled reports that this redactor leaves captured evidence intact.
+func (*NoopRedactor) IsEnabled() bool { return false }
+
+// RedactStored returns stored text unchanged.
+func (*NoopRedactor) RedactStored(content string) string { return content }
 
 // Redact returns the content unchanged
 func (r *NoopRedactor) Redact(content string) string {

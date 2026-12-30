@@ -233,6 +233,8 @@ func TestRegistryRedactsContent(t *testing.T) {
 
 type testRedactor struct{}
 
+func (*testRedactor) IsEnabled() bool { return true }
+
 func (r *testRedactor) Redact(s string) string {
 	return "[REDACTED]"
 }
