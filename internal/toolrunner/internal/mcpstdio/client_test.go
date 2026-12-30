@@ -44,7 +44,10 @@ func servePeer() bool {
 	if _, err := resource.Write([]byte("change")); err == nil {
 		return false
 	}
-	mode, release, _ := strings.Cut(string(raw), "\n")
+	mode, signalPath, _ := strings.Cut(string(raw), "\n")
+	if mode == "mark-start-and-exit" {
+		return os.Mkdir(signalPath, 0700) == nil
+	}
 	scanner := bufio.NewScanner(os.Stdin)
 	previous := ""
 	for _, method := range []string{"server/discover", "tools/list"} {
@@ -84,9 +87,9 @@ func servePeer() bool {
 		fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%q,\"result\":%s}\n", req.ID, result)
 	}
 	// The parent releases the peer only after observing a live binding.
-	if release != "" {
+	if signalPath != "" {
 		for {
-			if _, err := os.Stat(release); err == nil {
+			if _, err := os.Stat(signalPath); err == nil {
 				break
 			} else if !os.IsNotExist(err) {
 				return false
@@ -219,7 +222,8 @@ func TestMCPDiscovery(t *testing.T) {
 }
 
 func TestMCPRejectUntrustedFiles(t *testing.T) {
-	cfg := pinned(t, "ok")
+	marker := filepath.Join(t.TempDir(), "started")
+	cfg := pinned(t, "mark-start-and-exit\n"+marker)
 	bad := cfg
 	bad.Executable = filepath.Join(t.TempDir(), "missing")
 	reject := func(c mcpstdio.Config) {
@@ -232,6 +236,11 @@ func TestMCPRejectUntrustedFiles(t *testing.T) {
 		if strings.Contains(err.Error(), filepath.Dir(c.Executable)) || strings.Contains(err.Error(), c.Resource) {
 			t.Fatal("error disclosed a path")
 		}
+		if _, statErr := os.Stat(marker); statErr == nil {
+			t.Fatal("rejected registration started the peer")
+		} else if !os.IsNotExist(statErr) {
+			t.Fatal(statErr)
+		}
 	}
 	reject(bad)
 	bad = cfg
@@ -242,6 +251,12 @@ func TestMCPRejectUntrustedFiles(t *testing.T) {
 	reject(bad)
 	bad = cfg
 	bad.Registration.ServerID = "other"
+	reject(bad)
+	bad = cfg
+	bad.Registration.Revision = 0
+	reject(bad)
+	bad = cfg
+	bad.Registration.SchemaSHA256 = strings.Repeat("b", 64)
 	reject(bad)
 	bad = cfg
 	bad.Resource = filepath.Join(t.TempDir(), "link")
@@ -260,6 +275,19 @@ func TestMCPRejectUntrustedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	reject(cfg)
+
+	// A trusted child can start and still fail discovery. Check the same
+	// marker with the original pins and permissions restored.
+	if err := os.Chmod(cfg.Executable, 0500); err != nil {
+		t.Fatal(err)
+	}
+	if cl, err := openCatalog(t.Context(), cfg); err == nil {
+		cl.Close()
+		t.Fatal("discovery succeeded after peer exit")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("missing positive start control", err)
+	}
 }
 
 func TestMCPDiscoveryDeadline(t *testing.T) {
