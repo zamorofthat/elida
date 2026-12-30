@@ -63,6 +63,23 @@ func toolScope(tool string) capabilities {
 	return 0
 }
 
+const budgetDenied = "a2a_budget_exhausted"
+
+// Called under the registry lock after visitTool checks identity and capacity.
+func (r *AgentRuns) bindOperation(j *agentJob, n *agentNode, t *ToolTurn, id string) *toolOperation {
+	if op := j.operations[id]; op != nil {
+		return op
+	}
+	if j.operations == nil {
+		j.operations = make(map[string]*toolOperation)
+	}
+	op := &toolOperation{node: n, tool: t.tool, revision: t.revision}
+	j.operations[id] = op
+	r.operationCount++
+	t.operationID = id
+	return op
+}
+
 // visitTool pins the exact proposal and its entire delegation chain. The
 // callback is local only. Re-enter after remote policy and after the audit write.
 func (r *AgentRuns) visitTool(ctx context.Context, p RunnerPrincipal, q ToolBinding, tool string, preflight bool, visit func(*agentJob, *agentNode, *ToolTurn) error) error {
@@ -93,8 +110,20 @@ func (r *AgentRuns) visitTool(ctx context.Context, p RunnerPrincipal, q ToolBind
 		if t.spent || t.operationID != "" && t.operationID != q.OperationID {
 			return ErrToolConflict
 		}
-		if existing := j.operations[q.OperationID]; existing != nil && (t.operationID != q.OperationID || existing.state != "review") {
-			return ErrToolConflict
+		if existing := j.operations[q.OperationID]; existing != nil {
+			if t.operationID != q.OperationID || existing.state != "review" {
+				return ErrToolConflict
+			}
+		} else if len(j.operations) >= 1024 || r.operationCount >= 16384 {
+			return ErrToolUnavailable
+		}
+		if j.a2aExhausted() {
+			// An older proposal can outlive the last available slot.
+			t.retire()
+			op := r.bindOperation(j, n, t, q.OperationID)
+			op.state = "denied"
+			r.events = append(r.events, r.operationEvent(j, op, q.OperationID, "read_denied", budgetDenied))
+			return ErrToolDenied
 		}
 		return visit(j, n, t)
 	})
@@ -106,24 +135,10 @@ func (r *AgentRuns) beginTool(ctx context.Context, p RunnerPrincipal, q ToolBind
 	var turn *ToolTurn
 	var intent AgentEvent
 	err := r.visitTool(ctx, p, q, tool, gate.Required, func(j *agentJob, n *agentNode, t *ToolTurn) error {
-		op := j.operations[q.OperationID]
-		if op == nil {
-			if len(j.operations) >= 1024 || r.operationCount >= 16384 {
-				return ErrToolUnavailable
-			}
-			op = &toolOperation{node: n, tool: tool, revision: t.revision}
-		}
 		if err := t.checkReview(gate); err != nil {
 			return err
 		}
-		if j.operations == nil {
-			j.operations = make(map[string]*toolOperation)
-		}
-		if j.operations[q.OperationID] == nil {
-			j.operations[q.OperationID] = op
-			r.operationCount++
-			t.operationID = q.OperationID
-		}
+		op := r.bindOperation(j, n, t, q.OperationID)
 		if t.reviewID != "" && gate.ID == "" {
 			op.state = "review"
 			return &ReviewRequired{ID: t.reviewID}
@@ -205,6 +220,7 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 		return time.Time{}, ErrToolDenied
 	}
 	op := j.operations[q.OperationID]
+	denialReason := op.tool
 	if err == nil {
 		err = r.commitIfLive(ctx, j, op.node, tool, func(rev uint64, now time.Time) error {
 			if op.node.turn != t || t.revision != rev || !now.Before(t.grant.ExpiresAt) || !now.Before(deadline) {
@@ -213,8 +229,18 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 			if t.grant.ExpiresAt.Before(deadline) {
 				deadline = t.grant.ExpiresAt
 			}
+			// Concurrent branches can both pass preflight and write intent.
+			// Check the last slot under the registry lock before consuming
+			// approval, then charge it before the grant write starts.
+			if j.a2aExhausted() {
+				denialReason = budgetDenied
+				return ErrToolDenied
+			}
 			if t.reviewID != "" && !gate.Approved(true) {
 				return ErrToolDenied
+			}
+			if !j.initiator.A2ACatalog.IsZero() {
+				j.a2aReservations++
 			}
 			t.cancelReview = nil
 			op.state = "committing"
@@ -224,7 +250,9 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 	if err != nil {
 		t.retire()
 		op.state = "denied"
-		r.events = append(r.events, r.toolEvent(j, op, q.OperationID, "denied"))
+		denied := r.toolEvent(j, op, q.OperationID, "denied")
+		denied.Reason = denialReason
+		r.events = append(r.events, denied)
 		r.unlock()
 		return time.Time{}, err
 	}

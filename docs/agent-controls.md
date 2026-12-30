@@ -107,6 +107,12 @@ Only an assigned OIDC operator can start the job. The request accepts the config
 
 Enrollment binds the private authorization API. It does not send remote messages. Existing A2A proxy traffic retains its session IDs and does not enroll automatically.
 
+#### Job budget
+
+All branches of a managed A2A job share 16 catalog read reservations. The operator's run view shows `a2a_budget.limit` and `a2a_budget.used`. Local and MCP jobs omit this field. The existing depth, child count and job expiry limits also apply.
+
+ELIDA charges a slot after the final policy and approval checks, before writing the grant. An earlier refusal or failed intent write costs no slot. A failed grant write, lost reply, missing receipt or killed branch leaves the reservation spent. This conservative count can exceed the number of calls that reached the agent. Once all slots are spent, ELIDA refuses new tool turns and rejects outstanding proposals with the audit reason `a2a_budget_exhausted`.
+
 #### Dispatch one A2A catalog read
 
 A trusted Go host can construct `toolrunner.NewA2AReader` with the private runner socket, credentials, job, node and approved route. Its `Policy` callback must read a fresh snapshot of the operator file, honor cancellation, enforce the 16 KiB limit and return an error if review is withdrawn. `Roots` defaults to system TLS trust. Keep this host, the policy file and the remote network path out of worker control.

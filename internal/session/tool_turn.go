@@ -134,7 +134,7 @@ func (r *AgentRuns) ReserveToolTurn(ctx context.Context, p RunnerPrincipal, q To
 	r.mu.Lock()
 	defer r.unlock()
 	j := r.runnerJobLocked(p.Runner, q.JobID)
-	if j == nil || !q.Valid() || !j.initiator.MCPCatalog.Accepts(q.MCP) || j.initiator.A2ACatalog != q.A2A {
+	if j == nil || j.a2aExhausted() || !q.Valid() || !j.initiator.MCPCatalog.Accepts(q.MCP) || j.initiator.A2ACatalog != q.A2A {
 		return ToolTurnGrant{}, ErrToolDenied
 	}
 	n, _ := j.find(q.NodeID, "")
