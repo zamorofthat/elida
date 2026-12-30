@@ -87,7 +87,7 @@ func TestA2ATaskEnvelope(t *testing.T) {
 
 func TestA2ACatalogAdapter(t *testing.T) {
 	for _, binding := range []string{"HTTP+JSON", "JSONRPC"} {
-		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "task-accepted", "task-unconfirmed", "mixed", "task-null", "extra", "oversize", "redirect", "error", "lost-receipt"} {
+		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "task-accepted", "task-unconfirmed", "watch-rejected", "wrong-watch", "delivery-rejected", "mixed", "task-null", "extra", "oversize", "redirect", "error", "lost-receipt"} {
 			t.Run(binding+"/"+mode, func(t *testing.T) {
 				runA2ACatalog(t, binding, mode)
 			})
@@ -172,6 +172,28 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 				until = time.Now().Add(-time.Second)
 			}
 			_ = json.MarshalWrite(w, toolauth.Decision{OperationID: req.Operation.OperationID, NodeID: req.Operation.NodeID, Decision: "allow", Binding: req.Binding(), ExpiresAt: until})
+		case "/v1/tool-operations/a2a-watch":
+			var q session.A2ADispatch
+			if json.UnmarshalRead(r.Body, &q, json.RejectUnknownMembers(true)) != nil || !toolauth.ValidOperationID(q.OperationID) || q.Route != route {
+				t.Error("watch binding")
+			}
+			if mode == "watch-rejected" {
+				w.WriteHeader(403)
+				return
+			}
+			if mode == "wrong-watch" {
+				q.OperationID = "other"
+			}
+			w.Header().Set("X-Elida-Operation-ID", q.OperationID)
+			if http.NewResponseController(w).Flush() == nil {
+				<-r.Context().Done()
+			}
+		case "/v1/tool-operations/a2a-deliver":
+			if mode == "delivery-rejected" {
+				w.WriteHeader(403)
+				return
+			}
+			w.WriteHeader(204)
 		case "/v1/tool-operations/a2a-task":
 			observations.Add(1)
 			var q session.A2ATaskUpdate
@@ -259,6 +281,11 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 		t.Fatal("unreviewed destination reached")
 	}
 	switch mode {
+	case "delivery-rejected":
+		if err != nil || !rec.DeliveryWithheld || posts.Load() != 1 || deliveries.Load() != 0 || receipts.Load() != 1 {
+			t.Fatal("lost delivery check", err)
+		}
+		return
 	case "allow", "review", "lost-receipt":
 		if (err != nil) != (mode == "lost-receipt") || cards.Load() != 1 || posts.Load() != 1 || deliveries.Load() != 1 || receipts.Load() != 1 || rec.OperationID != op.OperationID || rec.Outcome != "succeeded" {
 			t.Fatal("lost confirmed read", err)
@@ -272,7 +299,7 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 		if !errors.Is(err, ErrA2AAuthorizationUnknown) {
 			t.Fatal(err)
 		}
-	case "policy-unavailable", "policy-drift", "identity-change", "expired-grant", "card-drift", "revoked-during-discovery", "review-drift":
+	case "watch-rejected", "wrong-watch", "policy-unavailable", "policy-drift", "identity-change", "expired-grant", "card-drift", "revoked-during-discovery", "review-drift":
 		if !errors.Is(err, ErrA2ANotSent) {
 			t.Fatal("incorrectly classified grant", err)
 		}
@@ -285,7 +312,7 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 	if posts.Load() != 0 || deliveries.Load() != 0 || receipts.Load() != 0 {
 		t.Fatal("unauthorized task or receipt")
 	}
-	if mode == "card-drift" || mode == "revoked-during-discovery" {
+	if mode == "watch-rejected" || mode == "wrong-watch" || mode == "card-drift" || mode == "revoked-during-discovery" {
 		if cards.Load() != 1 {
 			t.Fatal("did not reach discovery")
 		}

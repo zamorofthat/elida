@@ -1,7 +1,10 @@
 package runnerapi
 
 import (
+	"bytes"
 	"encoding/json/v2"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +13,52 @@ import (
 	"elida/internal/mcpcatalog"
 	"elida/internal/session"
 )
+
+func TestA2AWatchSocket(t *testing.T) {
+	route := a2a.CatalogRoute{AgentID: "stock-private", PolicySHA256: strings.Repeat("a", 64), ExpiresAt: time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)}
+	f := reviewWithRoutes(t, false, mcpcatalog.Registration{}, route)
+	if w := f.attempt(f.op); w.Code != 200 {
+		t.Fatalf("grant %d", w.Code)
+	}
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handle(w, r, f.service, "local-runner")
+	}))
+	defer control.Close()
+	body, err := json.Marshal(session.A2ADispatch{OperationID: f.op.OperationID, NodeID: f.op.NodeID, Route: route})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(path string, data []byte) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), "POST", control.URL+"/v1/tool-operations/"+path, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := control.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	check := func(path string, data []byte, want int) {
+		t.Helper()
+		resp := post(path, data)
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != want {
+			t.Fatalf("%s: got %d, want %d", path, resp.StatusCode, want)
+		}
+	}
+	check("a2a-watch", []byte("{}"), 400)
+	check("a2a-deliver", body, 403)
+	watch := post("a2a-watch", body)
+	defer func() { _ = watch.Body.Close() }()
+	if watch.StatusCode != 200 || watch.Header.Get("X-Elida-Operation-ID") != f.op.OperationID {
+		t.Fatal("unbound revocation stream")
+	}
+	check("a2a-watch", body, 409)
+	check("a2a-deliver", body, 204)
+	check("a2a-deliver", body, 403)
+}
 
 func TestA2AReview(t *testing.T) {
 	for _, mode := range []string{"policy-review", "local-review", "policy-change", "unavailable", "denied", "direct"} {

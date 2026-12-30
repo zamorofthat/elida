@@ -27,6 +27,7 @@ type toolOperation struct {
 	state    string
 	writing  *receiptWrite
 	task     *taskObservationState
+	a2a      *a2aGrant
 	withheld bool
 }
 
@@ -268,6 +269,9 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 		return time.Time{}, ErrToolUnavailable
 	}
 	op.state = "authorized"
+	if !j.initiator.A2ACatalog.IsZero() {
+		op.a2a = &a2aGrant{until: deadline}
+	}
 	// The runner can read as soon as it receives this grant. A missing or
 	// failed receipt cannot prove that no worker saw the resource.
 	if op.tool == "catalog.read" {

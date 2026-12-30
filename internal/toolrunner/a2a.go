@@ -85,6 +85,10 @@ func (a *a2aReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 	if err != nil || !a.route.MatchesPolicy(raw) || send.Err() != nil || !time.Now().Before(deadline) {
 		return unconfirmedA2A(op, ErrA2ANotSent)
 	}
+	q := session.A2ADispatch{OperationID: op.OperationID, NodeID: op.NodeID, Route: op.A2A}
+	if err = r.watchA2A(send, q, cancel); err != nil {
+		return unconfirmedA2A(op, err)
+	}
 	reply, err := a.send(send, target)
 	if err != nil {
 		return unconfirmedA2A(op, err)
@@ -92,7 +96,8 @@ func (a *a2aReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 	if reply.task != nil {
 		return unconfirmedA2A(op, r.reportA2ATask(ctx, op, *reply.task))
 	}
-	rec := toolauth.Receipt{OperationID: op.OperationID, Outcome: "succeeded", DeliveryWithheld: send.Err() != nil}
+	withheld := r.request(send, "/v1/tool-operations/a2a-deliver", q, nil, "") != nil || send.Err() != nil
+	rec := toolauth.Receipt{OperationID: op.OperationID, Outcome: "succeeded", DeliveryWithheld: withheld}
 	if !rec.DeliveryWithheld {
 		a.deliver(reply.status)
 	}

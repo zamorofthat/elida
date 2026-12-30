@@ -24,7 +24,7 @@ import (
 )
 
 func TestA2AManagedDelegation(t *testing.T) {
-	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure"} {
+	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure", "kill-at-card", "kill-at-reply", "kill-stalled"} {
 		t.Run(mode, func(t *testing.T) { exerciseDelegation(t, mode) })
 	}
 }
@@ -32,6 +32,7 @@ func TestA2AManagedDelegation(t *testing.T) {
 func exerciseDelegation(t *testing.T, mode string) {
 	t.Helper()
 	var cards, posts, delivered atomic.Int32
+	kill := make(chan func(), 1)
 	card := func(endpoint string) string {
 		return fmt.Sprintf(`{"name":"Stock","version":"1","description":"private fixture","capabilities":{},
             "supportedInterfaces":[{"protocolBinding":"JSONRPC","protocolVersion":"1.0","url":%q}],
@@ -45,6 +46,9 @@ func exerciseDelegation(t *testing.T, mode string) {
 		}
 		if r.Method == "GET" && r.RequestURI == "/.well-known/agent-card.json" {
 			cards.Add(1)
+			if mode == "kill-at-card" {
+				(<-kill)()
+			}
 			raw := card("https://" + r.Host + "/agent")
 			if mode == "card-change" {
 				raw += " "
@@ -60,6 +64,23 @@ func exerciseDelegation(t *testing.T, mode string) {
 		if r.Method != "POST" || r.RequestURI != "/agent" || json.UnmarshalRead(r.Body, &rpc) != nil || rpc.Method != "SendMessage" || rpc.ID == "" {
 			t.Error("unexpected remote message")
 			return
+		}
+		if mode == "kill-stalled" {
+			_, _ = io.WriteString(w, `{"jsonrpc":`)
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				t.Error(err)
+				return
+			}
+			(<-kill)()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Second):
+				t.Error("local dispatch did not drop the stalled stream")
+			}
+			return
+		}
+		if mode == "kill-at-reply" {
+			(<-kill)()
 		}
 		if mode == "task" || mode == "task-write-failure" {
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"task":{"id":"private-task","contextId":"private-conversation","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"private","parts":[{"text":"private output"}]}]}}}`, rpc.ID)
@@ -118,6 +139,14 @@ func exerciseDelegation(t *testing.T, mode string) {
 			t.Fatal(err)
 		}
 	}
+	if mode == "kill-at-card" || mode == "kill-at-reply" || mode == "kill-stalled" {
+		id := f.current(t, "reader").ID
+		kill <- func() {
+			if !f.manager.Kill(id) {
+				t.Error("revoke reader")
+			}
+		}
+	}
 	rec, err := runner.Dispatch(t.Context(), op)
 	if access == catalogReview {
 		var pending *toolrunner.PendingReview
@@ -160,12 +189,19 @@ func exerciseDelegation(t *testing.T, mode string) {
 		if err != nil || n != 1 {
 			t.Fatal("incorrect task evidence", n, err)
 		}
-	case "card-change":
+	case "kill-at-reply":
+		wantCards, wantPosts = 1, 1
+		unknown := errors.Is(err, toolrunner.ErrA2AUnknown) && rec.Outcome == "unknown"
+		withheld := err == nil && rec.Outcome == "succeeded" && rec.DeliveryWithheld
+		if rec.OperationID != op.OperationID || !unknown && !withheld {
+			t.Fatal("delivered or inferred remote cancellation", err)
+		}
+	case "card-change", "kill-at-card":
 		wantCards = 1
 		if !errors.Is(err, toolrunner.ErrA2ANotSent) {
-			t.Fatal("card drift", err)
+			t.Fatal("message sent after discovery refusal", err)
 		}
-	case "remote-unknown":
+	case "remote-unknown", "kill-stalled":
 		wantCards, wantPosts = 1, 1
 		if !errors.Is(err, toolrunner.ErrA2AUnknown) {
 			t.Fatal("uncertain response", err)
@@ -202,7 +238,11 @@ func exerciseDelegation(t *testing.T, mode string) {
 	var grants, success int32
 	err = f.history.DB().QueryRow(`SELECT count(*) FILTER(WHERE kind='read_authorized'), count(*) FILTER(WHERE kind='read_succeeded')
         FROM agent_events WHERE job_id=? AND operation_id=? AND node_id=? AND parent_id=? AND a2a_agent=? AND a2a_policy_sha256=?`, op.JobID, op.OperationID, op.NodeID, f.nodes["root"], route.AgentID, route.PolicySHA256).Scan(&grants, &success)
-	if err != nil || grants != wantGrants || success != wantSuccess {
+	wantReceipts := wantSuccess
+	if mode == "kill-at-reply" && rec.DeliveryWithheld {
+		wantReceipts = 1
+	}
+	if err != nil || grants != wantGrants || success != wantReceipts {
 		t.Fatal("persisted grant or result disagrees", grants, success, err)
 	}
 	if mode == "parent-kill" {
