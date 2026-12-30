@@ -68,7 +68,7 @@ type mcpSite struct {
 	delivered atomic.Int32
 }
 
-func openMCPSite(t *testing.T, exe, pin, id string) *mcpSite {
+func openMCPSite(t *testing.T, exe, pin, id string, afterRead ...string) *mcpSite {
 	t.Helper()
 	dir := agentDirectory(t)
 	entries := filepath.Join(dir, "entries")
@@ -80,7 +80,7 @@ func openMCPSite(t *testing.T, exe, pin, id string) *mcpSite {
 	data := []byte(id + "\n" + entries)
 	reg := mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 3, ProtocolVersion: mcpcatalog.ProtocolVersion,
 		SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: pin, ResourceSHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
-	f := newAgentFixtureInDir(t, id, &reg, access, dir)
+	f := newAgentFixtureInDir(t, id, &reg, access, dir, afterRead...)
 	resource := filepath.Join(f.dir, "catalog")
 	if err := os.WriteFile(entries, nil, 0600); err != nil {
 		t.Fatal(err)

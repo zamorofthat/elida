@@ -100,7 +100,7 @@ func agentDirectory(t *testing.T) string {
 	return dir
 }
 
-func newAgentFixtureInDir(t *testing.T, id string, catalog *mcpcatalog.Registration, access catalogPolicy, dir string) *agentFixture {
+func newAgentFixtureInDir(t *testing.T, id string, catalog *mcpcatalog.Registration, access catalogPolicy, dir string, afterRead ...string) *agentFixture {
 	t.Helper()
 	var err error
 	f := &agentFixture{dir: dir, id: id, token: rand.Text(), path: "/v1/chat/completions", nodes: map[string]session.NodeID{}, runner: map[string]*toolrunner.Runner{}}
@@ -179,6 +179,7 @@ func newAgentFixtureInDir(t *testing.T, id string, catalog *mcpcatalog.Registrat
 	if catalog != nil {
 		cfg.AgentControls.Runners[0].Profiles = []string{"reader"}
 		cfg.AgentControls.Runners[0].MCPCatalog = catalog
+		cfg.AgentControls.Runners[0].BackendsAfterCatalogRead = afterRead
 		actor.Profile, actor.MCPCatalog = "reader", *catalog
 	}
 	tokens, err := cfg.ResolveRunnerTokens()
