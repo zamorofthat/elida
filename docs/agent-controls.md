@@ -107,6 +107,17 @@ Only an assigned OIDC operator can start the job. The request accepts the config
 
 Enrollment binds the private authorization API. It does not send remote messages. Existing A2A proxy traffic retains its session IDs and does not enroll automatically.
 
+#### Dispatch one A2A catalog read
+
+A trusted Go host can construct `toolrunner.NewA2AReader` with the private runner socket, credentials, job, node and approved route. Its `Policy` callback must read a fresh snapshot of the operator file, honor cancellation, enforce the 16 KiB limit and return an error if review is withdrawn. `Roots` defaults to system TLS trust. Keep this host, the policy file and the remote network path out of worker control.
+
+1. Reserve the model turn with `Runner.Reserve`. Use `toolauth.NewA2ARead` for the delivered catalog proposal and retain its operation ID.
+2. Call `Runner.Dispatch`. A pending review can be retried only with its original private handle. After authorization the host verifies the policy bytes, fetches the current card, then checks the policy again. The entire exchange must fit the remaining grant lifetime of at most two seconds.
+3. The [A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/) request uses `SendMessage` at the JSON-RPC interface or `POST /message:send` relative to the HTTP+JSON base. The single JSON part contains only `{"id":"dependency-01"}`. The operator must verify the remote implementation honors that read-only contract. A card alone cannot establish what a remote server actually does.
+4. Only an immediate agent message with a single JSON part containing `{"status":"available"}` or `{"status":"unavailable"}` reaches `Deliver`. Task responses, extra fields, redirects and lost replies leave the remote outcome unknown. This pilot sends no streaming requests, credentials, prompts or local session identifiers.
+
+`ErrA2AAuthorizationUnknown` means the grant reply was inconclusive. `ErrA2ANotSent` means the grant was confirmed but the host did not attempt the message. `ErrA2AUnknown` means the host attempted the message and cannot confirm its outcome. Use the operation ID with `Runner.Lookup` and never repeat a remote read to reconstruct evidence. If only saving the receipt failed, retry `Runner.Record` with the original confirmed receipt. A local kill after the grant cannot confirm remote cancellation.
+
 ### Bind catalog reads to a registered MCP server
 
 **Experimental and off by default.** Leave `mcp_catalog` unset for existing adapters. Adding it reserves one dedicated runner with `profiles: [reader]` in enforce mode. ELIDA issues a job ticket only for the configured operator, named client and reader profile. The dedicated runner cannot reconcile local drafts. Finish outstanding drafts before repurposing a writer. Unknown keys in runner entries are rejected to prevent a misspelled registration from activating a local adapter. Starting ELIDA does not launch a server. On Linux and macOS, the trusted host calls `toolrunner.OpenMCPCatalog(ctx, registration, executable, resource)` with the configured registration and its own file paths. Keep the context alive and defer `Close()`. Check `Binding()` for a live generation and watch `Done()` for process exit. Discovery alone never grants permission to call a tool.

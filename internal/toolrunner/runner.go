@@ -28,6 +28,7 @@ type catalogReader interface {
 }
 
 type Runner struct {
+	agent            *a2aReader
 	mcp              catalogReader
 	client           *http.Client
 	base, token, job string
@@ -139,6 +140,9 @@ func (r *Runner) MCPBinding() (mcpcatalog.Binding, error) {
 
 func (r *Runner) Reserve(ctx context.Context, path string, body []byte) (session.ToolTurnGrant, error) {
 	q := session.ToolTurnRequest{JobID: r.job, NodeID: r.node, Method: "POST", Path: path, BodySHA256: fmt.Sprintf("%x", sha256.Sum256(body))}
+	if r.agent != nil {
+		q.A2A = r.agent.route
+	}
 	if r.mcp != nil {
 		binding, err := r.MCPBinding()
 		if err != nil {
@@ -174,11 +178,17 @@ func (p *PendingReview) Retry(ctx context.Context) (toolauth.Receipt, error) {
 // Dispatch validates both first attempts and retries. Only PendingReview
 // can supply a handle, paired with the original operation captured by value.
 func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.Receipt, error) {
-	if r == nil || !op.Valid() || !op.A2A.IsZero() || op.JobID != r.job || op.NodeID != r.node {
+	if r == nil || !op.Valid() || op.JobID != r.job || op.NodeID != r.node {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	draft := op.Tool == "draft.create"
-	if r.mcp != nil {
+	if r.agent != nil {
+		if op.A2A != r.agent.route {
+			return toolauth.Receipt{}, session.ErrToolDenied
+		}
+	} else if !op.A2A.IsZero() {
+		return toolauth.Receipt{}, session.ErrToolDenied
+	} else if r.mcp != nil {
 		if op.MCP.IsZero() {
 			return toolauth.Receipt{}, session.ErrToolDenied
 		}
@@ -194,6 +204,9 @@ func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.
 	var d toolauth.Decision
 	deadline := time.Now().Add(2 * time.Second)
 	if err := r.request(ctx, "/v1/tool-operations/authorize", q, &d, r.reviewID); err != nil {
+		if r.agent != nil && errors.Is(err, errUnavailable) {
+			return unconfirmedA2A(op, ErrA2AAuthorizationUnknown)
+		}
 		if r.mcp != nil && errors.Is(err, errUnavailable) {
 			return toolauth.Receipt{}, ErrMCPAuthorizationUnknown
 		}
@@ -205,12 +218,18 @@ func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	if !bound || d.Decision != "allow" || d.ExpiresAt.After(now.Add(2*time.Second)) {
+		if r.agent != nil {
+			return unconfirmedA2A(op, ErrA2AAuthorizationUnknown)
+		}
 		if r.mcp != nil {
 			return toolauth.Receipt{}, ErrMCPAuthorizationUnknown
 		}
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	if !now.Before(deadline) || !now.Before(d.ExpiresAt) || draft && !toolauth.ValidReviewID(r.reviewID) {
+		if r.agent != nil {
+			return unconfirmedA2A(op, ErrA2ANotSent)
+		}
 		if r.mcp != nil {
 			return toolauth.Receipt{}, ErrMCPNotSent
 		}
@@ -221,6 +240,9 @@ func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.
 	}
 	if draft {
 		return r.createDraft(ctx, op, deadline)
+	}
+	if r.agent != nil {
+		return r.agent.dispatch(ctx, r, op, deadline)
 	}
 	if r.mcp != nil {
 		return r.mcp.dispatch(ctx, r, op, deadline)
