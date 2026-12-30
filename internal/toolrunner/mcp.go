@@ -38,8 +38,9 @@ type mcpReader struct {
 	attempt sync.Mutex
 }
 
-// NewMCPReader binds a single private peer for the lifetime of ctx. Closing
-// the reader invalidates the binding and outstanding approval handles.
+// NewMCPReader binds a private peer until ctx is canceled or the runner is
+// closed. Callers that detach cancellation must call Close to stop the peer
+// and invalidate outstanding approval handles.
 func NewMCPReader(ctx context.Context, cfg MCPReaderConfig) (*Runner, error) {
 	if cfg.Socket == "" || cfg.Token == "" || cfg.Job == "" || cfg.Node == "" || cfg.Deliver == nil {
 		return nil, session.ErrToolDenied

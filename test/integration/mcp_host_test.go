@@ -50,6 +50,8 @@ func TestMCPHost(t *testing.T) {
 		{"review_unapproved", catalogReview},
 		{"review_cancel", catalogReview},
 		{"denied", catalogDeny},
+		{"bound_deny", catalogAllow},
+		{"mismatched_deny", catalogAllow},
 		{"drop", catalogAllow},
 		{"malformed", catalogAllow},
 		{"malformed_error", catalogAllow},
@@ -117,7 +119,8 @@ func TestMCPHost(t *testing.T) {
 			}
 			key := f.cfg.Proxy.Auth.Keys[0].Key
 			socket := f.cfg.AgentControls.Socket
-			if mode == "tool_error" || mode == "lost_allow" || mode == "expired_grant" {
+			switch mode {
+			case "tool_error", "lost_allow", "expired_grant", "bound_deny", "mismatched_deny":
 				socket = faultSocket(t, f, mode)
 			}
 			bootstrap := map[string]any{
@@ -218,7 +221,7 @@ func TestMCPHost(t *testing.T) {
 			switch mode {
 			case "read", "https", "exit", "review", "unsafe", "losing_leg":
 				want, calls = "succeeded", 1
-			case "lost_allow":
+			case "lost_allow", "mismatched_deny":
 				want = "authorization_unknown"
 			case "expired_grant":
 				want = "not_sent"
@@ -238,7 +241,7 @@ func TestMCPHost(t *testing.T) {
 			if reply.Status != wantStatus || reply.Withheld != (mode == "unsafe") {
 				t.Fatal("unexpected projection or withholding")
 			}
-			if mode == "lost_allow" || mode == "expired_grant" {
+			if want == "authorization_unknown" || want == "not_sent" {
 				state, lookupErr := f.runner["reader"].Lookup(t.Context(), reply.Operation)
 				if lookupErr != nil || state.OperationID != reply.Operation || state.Outcome != "unknown" || reply.Status != "" {
 					t.Fatal("missing recoverable operation", lookupErr)
@@ -277,7 +280,8 @@ func TestMCPHost(t *testing.T) {
 	}
 }
 
-// Intercept replies only after the real authority has handled the request.
+// Only the synthetic structured denial replaces the authority. Lost and
+// mismatched replies exercise recovery after a real grant.
 func faultSocket(t *testing.T, f *agentFixture, mode string) string {
 	t.Helper()
 	socket := filepath.Join(f.dir, "post-only.sock")
@@ -300,8 +304,13 @@ func faultSocket(t *testing.T, f *agentFixture, mode string) string {
 			return io.ErrUnexpectedEOF
 		}
 		data := []byte("{")
-		if mode == "expired_grant" {
-			grant.ExpiresAt = time.Now().Add(-time.Second)
+		if mode == "expired_grant" || mode == "mismatched_deny" {
+			if mode == "expired_grant" {
+				grant.ExpiresAt = time.Now().Add(-time.Second)
+			} else {
+				grant.Decision = "deny"
+				grant.Binding = strings.Repeat("0", 64)
+			}
 			data, err = json.Marshal(grant)
 			if err != nil {
 				return err
@@ -313,6 +322,19 @@ func faultSocket(t *testing.T, f *agentFixture, mode string) string {
 		return nil
 	}
 	srv := &http.Server{ReadHeaderTimeout: 2 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if mode == "bound_deny" && r.URL.Path == "/v1/tool-operations/authorize" {
+			var q toolauth.Request
+			if json.UnmarshalRead(r.Body, &q) != nil || !q.Valid() {
+				t.Error("invalid authorization request")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.MarshalWrite(w, toolauth.Decision{
+				OperationID: q.Operation.OperationID, NodeID: q.Operation.NodeID,
+				Binding: q.Binding(), Decision: "deny", ExpiresAt: time.Now().Add(time.Second),
+			})
+			return
+		}
 		if mode == "tool_error" && r.Method == http.MethodGet {
 			t.Error("unnecessary lookup after acknowledged failure receipt")
 			w.WriteHeader(http.StatusServiceUnavailable)

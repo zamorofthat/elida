@@ -200,7 +200,11 @@ func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.
 		return toolauth.Receipt{}, err
 	}
 	now := time.Now()
-	if d.Decision != "allow" || d.OperationID != op.OperationID || d.NodeID != r.node || d.Binding != q.Binding() || d.ExpiresAt.After(now.Add(2*time.Second)) {
+	bound := d.OperationID == op.OperationID && d.NodeID == r.node && d.Binding == q.Binding()
+	if bound && d.Decision == "deny" {
+		return toolauth.Receipt{}, session.ErrToolDenied
+	}
+	if !bound || d.Decision != "allow" || d.ExpiresAt.After(now.Add(2*time.Second)) {
 		if r.mcp != nil {
 			return toolauth.Receipt{}, ErrMCPAuthorizationUnknown
 		}
