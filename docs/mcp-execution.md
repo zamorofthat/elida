@@ -10,7 +10,7 @@
 4. Register a dedicated reader and start the [one-turn host](agent-controls.md#run-the-one-turn-host). Require a separate approver for the pilot. Confirm approval alone leaves the handler counter unchanged. An approved retry must produce one entry and one matching receipt. Treat every tool result as untrusted data.
 5. Keep ordinary HTTP clients and drafts on their existing adapters. The one-turn host stops on an inference approval challenge. Its private retry signal applies only to tool review.
 
-The test worker is a fixed probe. Linux restricts its file opens and connections with seccomp. macOS applies a sandbox profile before launch. A passing probe establishes the tested boundaries for that fixture only. A production site must also verify service accounts, filesystem permissions, egress controls and inherited handles. Require interoperability with an independently implemented peer before claiming support beyond the fixture.
+The test worker is a fixed probe. The Linux test launcher marks inherited descriptors above stderr close-on-exec with `close_range` (Linux 5.11 or later). The worker checks its remaining descriptors and uses seccomp to restrict file opens and connections. macOS applies a sandbox profile before launch. A passing probe establishes the tested boundaries for that fixture only. A production site must also verify service accounts, filesystem permissions, egress controls and inherited handles. Require interoperability with an independently implemented peer before claiming support beyond the fixture.
 
 ## Run the acceptance checks
 
@@ -21,12 +21,14 @@ mkdir -p .har/artifacts/mcp
 go test -race -count=10 -timeout=40m -v ./test/integration -run '^Test(MCP|AgentControls)' >.har/artifacts/mcp/race.log 2>&1
 go test -race -count=1 -coverpkg=./internal/... -coverprofile=.har/artifacts/mcp/coverage.out -v ./test/integration -run '^Test(MCP|AgentControls)' >.har/artifacts/mcp/coverage.log 2>&1
 go test -race -count=1 ./internal/proxy ./test/unit -run '^Test(OrdinaryToolCalls|MCPPreset)'
-go test -run '^$' -bench '^BenchmarkMCPRead$' -benchtime=100x ./internal/toolrunner
+make bench-mcp-read
 ```
 
 Repeat on macOS and Linux. For the optional offline Linux run, cache the Go 1.27 Docker image and modules first, then run `har env run-stage 3 mcp-linux` from the launching checkout. Substitute the active slot number. This stage runs the race and coverage commands in an isolated container and writes its log under `.har/artifacts/mcp-linux/` in the launching checkout. Confirm each case finishes once per repetition, with no skipped cases, unexpected grants or duplicate handler entries. Check logs for the synthetic private markers. Repeat the [Dex and OPA test](enterprise-controls.md#validate-with-dex-and-open-policy-agent) and verify two distinct identities in your site's approval flow.
 
-Set a p95 budget before running the benchmark. It pairs each warm reviewed dispatch with a direct read against the same test child and alternates the order. Compare the p95 of paired differences with the budget. Report startup separately, including the sample count. The benchmark times the initial challenge and a simulated reviewer independently. Dispatch includes the full receipt round trip. The separate `receipt-headers` metric stops when the runner receives the response headers. Model time, human wait and external policy latency require separate measurements. A one-turn deployment pays startup on every launch.
+Set a p95 budget before running the benchmark. The Make target builds one peer for 100 paired reads. The benchmark alternates which path goes first. Compare the p95 of the difference between the reviewed dispatch and the direct read with the budget.
+
+Go reports the mean time for an approved retry through receipt delivery in `ns/op`. The `receipt-headers` metric ends when the runner receives the response headers. The initial challenge and simulated review have separate timings. Report cold startup and its sample count separately because a one-turn host starts on every launch. Model time, human wait and external policy latency require separate measurements.
 
 ## Reconstruct an operation
 

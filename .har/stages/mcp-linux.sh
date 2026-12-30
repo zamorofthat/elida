@@ -20,7 +20,8 @@ tar -cf - go.mod go.sum cmd internal test | docker run --rm -i \
     tar --no-same-owner -xf -
     go version
     go test -race -failfast -count=10 -timeout=40m -v ./test/integration -run "^Test(MCP|AgentControls)"
-    go test -race -count=1 -coverpkg=./internal/... -coverprofile=/tmp/coverage.out -v ./test/integration -run "^Test(MCP|AgentControls)"
+    # Simulate a CI runner passing an unrelated file to the test process.
+    go test -race -count=1 -coverpkg=./internal/... -coverprofile=/tmp/coverage.out -v ./test/integration -run "^Test(MCP|AgentControls)" 142<go.mod
   ' >"$out/results.log" 2>&1 || { tail -20 "$out/results.log"; exit 1; }
 if grep -q -- '--- SKIP:' "$out/results.log" || [[ "$(grep -c '^--- PASS: TestMCPEnforcement ' "$out/results.log")" -ne 11 ]]; then
   echo "Incomplete MCP evidence in $out/results.log" >&2

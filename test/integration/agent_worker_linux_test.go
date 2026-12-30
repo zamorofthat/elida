@@ -11,8 +11,28 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const launcherArg = "-test.run=^TestSBCWorkerLauncher$"
+
 func workerCommand(ctx context.Context, exe, _ string) *exec.Cmd {
-	return exec.CommandContext(ctx, exe, workerArg)
+	return exec.CommandContext(ctx, exe, launcherArg)
+}
+
+// Only the disposable launcher changes descriptor flags. The final worker
+// still checks for leaks before applying its seccomp filter.
+func TestSBCWorkerLauncher(t *testing.T) {
+	if os.Getenv("SBC_PROBE") == "" || len(os.Args) != 2 || os.Args[1] != launcherArg {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC); err != nil {
+		t.Fatal("isolate worker descriptors", err)
+	}
+	if err := unix.Exec(exe, []string{exe, workerArg}, os.Environ()); err != nil {
+		t.Fatal("start worker probe", err)
+	}
 }
 
 // Restrict the fixed Go probe on every thread. Fail if the kernel cannot

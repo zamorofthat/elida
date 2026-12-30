@@ -6,10 +6,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"flag"
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -20,23 +20,24 @@ import (
 	"elida/internal/toolauth"
 )
 
+var mcpBenchPeer = flag.String("mcp-peer", "", "absolute path to the prebuilt MCP integration fixture")
+
 // BenchmarkMCPRead compares the same live peer with and without ELIDA.
-// Only a package test can access the transport directly. No inference or
-// external policy time is included. Use -benchtime=100x for qualification.
+// The Go timer measures only the approved retry, including its receipt.
 func BenchmarkMCPRead(b *testing.B) {
-	dir, err := os.MkdirTemp("/tmp", "mcp-bench-")
+	b.StopTimer()
+	peer := *mcpBenchPeer
+	if peer == "" {
+		b.Skip("run make bench-mcp-read to build and supply the catalog fixture")
+	}
+	if !filepath.IsAbs(peer) {
+		b.Fatal("-mcp-peer requires an absolute path")
+	}
+	dir, err := os.MkdirTemp("", "mcp-")
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { _ = os.RemoveAll(dir) })
-	peer := filepath.Join(dir, "peer")
-	build := exec.CommandContext(b.Context(), "go", "test", "-c", "-o", peer, "../../test/integration")
-	if raw, buildErr := build.CombinedOutput(); buildErr != nil {
-		b.Fatalf("build pinned fixture: %v %s", buildErr, raw)
-	}
-	if err = os.Chmod(peer, 0500); err != nil {
-		b.Fatal(err)
-	}
 	binary, err := os.ReadFile(peer)
 	if err != nil {
 		b.Fatal(err)
@@ -141,9 +142,11 @@ func BenchmarkMCPRead(b *testing.B) {
 		}
 		samples["synthetic-review"] = append(samples["synthetic-review"], time.Since(start))
 		receipt = 0
+		b.StartTimer()
 		start = time.Now()
 		rec, e := pending.Retry(b.Context())
 		dispatch := time.Since(start)
+		b.StopTimer()
 		if e != nil || rec.Outcome != "succeeded" || receipt <= 0 {
 			b.Fatal("reviewed read", e)
 		}
@@ -154,12 +157,10 @@ func BenchmarkMCPRead(b *testing.B) {
 		samples["receipt-headers"] = append(samples["receipt-headers"], receipt)
 		samples["overhead"] = append(samples["overhead"], dispatch-samples["direct"][i])
 	}
-	b.StopTimer()
 	raw, err := os.ReadFile(entries)
 	if err != nil || bytes.Count(raw, []byte("\n")) != 2*b.N {
 		b.Fatal("unexpected handler count", err)
 	}
-	b.ReportMetric(0, "ns/op")
 	for name, d := range samples {
 		if name == "cold" {
 			b.ReportMetric(float64(len(d)), "cold-samples")
