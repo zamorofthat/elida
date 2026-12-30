@@ -127,36 +127,27 @@ A canceled read can still finish. A confirmed success with unsafe supplementary 
 
 #### Run the one-turn host
 
-On Linux or macOS, build the optional host with `go build -o ./bin/elida-mcp-runner ./cmd/elida-mcp-runner`. The normal ELIDA service never starts it. The operator must register the reader first using the named client, the standard `X-Session-ID` header and the exact catalog offer above. Keep the reader, the server and the catalog inaccessible to the worker. This pilot does not provide an OS sandbox.
+On Linux or macOS, build with `go build -o ./bin/elida-mcp-runner ./cmd/elida-mcp-runner`. Register the reader with the named client, `X-Session-ID` and the catalog offer above. Isolate the reader, server and catalog from the worker. The host provides no OS sandbox.
 
-Launch one process per subsequent turn with no arguments. Give the trusted operator exclusive access to its stdin and stdout pipes. Keep credentials out of command lines, environment variables, worker messages and logs. Both pipes carry newline-delimited frames. The host rejects terminal and regular-file input or output.
+For each subsequent turn, launch the host without arguments. Use private stdin and stdout pipes. Keep credentials out of logs, arguments, environment variables and worker messages.
 
-1. Send one JSON object of at most 16 KiB on the first line. Use the names below. The operator supplies every value.
-2. Send the exact inference request as a single JSON object on the second line, up to 1 MiB. The newline only delimits the frame. The host reserves those bytes before sending them to ELIDA on IPv4 loopback.
-3. If stdout returns `{"outcome":"approval_required"}`, keep the pipes open. After an independent reviewer approves through ELIDA, send the literal line `retry` once. This triggers a new authorization check for the same operation. Closing stdin abandons the challenge. The host exits after one terminal result or ten minutes, subject to the earlier ELIDA deadlines.
+Send two newline-terminated JSON objects. The first holds the operator settings (16 KiB total). The second is the exact inference request (up to 1 MiB).
 
-| First-line fields | Source |
+| Operator settings | Values |
 |---|---|
-| `runner_socket`, `runner_token` | Absolute path and credential for the private runner API |
-| `job_id`, `node_id`, `session_id` | Registered reader and original explicit session ID without the client prefix |
-| `proxy_port`, `proxy_key` | Integer port on 127.0.0.1 and the matching named client key |
-| `path` | `/v1/chat/completions` or `/v1/messages` |
+| `runner_socket`, `runner_token` | Absolute socket path and private runner credential |
+| `job_id`, `node_id`, `session_id` | Registered reader and original session ID without the client prefix |
+| `proxy_port`, `proxy_key`, `path` | Integer port on 127.0.0.1, named client key and either `/v1/chat/completions` or `/v1/messages` |
 | `executable`, `resource` | Absolute paths to the pinned server and read-only catalog |
-| `revision`, `binary_sha256`, `resource_sha256` | Positive integer revision and lowercase hashes from the operator's catalog registration |
+| `revision`, `binary_sha256`, `resource_sha256` | Positive integer revision and lowercase hashes from the registration |
 
-Keep stdout private. The terminal object distinguishes these outcomes.
+For HTTPS, include `"proxy_tls":{}` in the first object. This verifies 127.0.0.1 against system roots. Inside `proxy_tls`, use `server_name` to verify a different certificate name while still dialing loopback. Use `ca_pem` to replace system roots with your PEM trust bundle. Omit `proxy_tls` only for HTTP. TLS errors never trigger a plaintext retry.
 
-| Outcome | What the operator knows |
-|---|---|
-| `denied` | No accepted proposal or grant. No invocation. |
-| `authorization_unknown` | ELIDA may have stored a grant before the authorization reply was lost or invalid. The host sent no tool call. |
-| `not_sent` | The host received a grant, but the deadline, caller or peer prevented the first write. |
-| `unknown` | A tool call may have reached the peer. No valid result was confirmed. |
-| `failed` or `succeeded` | The peer confirmed the execution outcome. |
+If stdout reports `approval_required`, wait for independent approval in ELIDA and send `retry` once on its own line, or close stdin to abandon the request. The host times out after ten minutes at most.
 
-For all three unresolved outcomes the host returns the original `operation_id`. Look it up on the private runner API while the job is live. A grant can already have restricted later model destinations. Never infer execution from a grant alone or issue a new operation to recover a missing reply.
+Look up uncertain outcomes by `operation_id` on the private runner API while the job is live. Both `authorization_unknown` (possible grant) and `not_sent` (confirmed grant) mean no tool call was sent. With `unknown`, the tool may have run. For `receipt_pending`, reconcile the original receipt. Never repeat inference or execution to recover evidence.
 
-Use `operation_id`, when present, to correlate with `agent_events`. Forward only a present `status` to the worker, as untrusted tool data. A successful read can have `delivery_withheld: true` and no status. If `receipt_pending` is true, the host could not confirm storage after bounded recovery. Reconcile the same receipt through the private API. Never repeat the inference or invoke the tool to recover evidence. The process exits zero only for a confirmed success with its receipt stored.
+Only forward a present `status` as untrusted data. A successful read may set `delivery_withheld`. Exit zero confirms success and a stored receipt.
 
 ## Review a tool operation
 

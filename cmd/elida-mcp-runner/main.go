@@ -8,6 +8,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -39,12 +41,44 @@ type bootstrap struct {
 	Session        string         `json:"session_id"`
 	ProxyKey       string         `json:"proxy_key"`
 	ProxyPort      int            `json:"proxy_port"`
+	ProxyTLS       proxyTLS       `json:"proxy_tls,omitzero"`
 	Path           string         `json:"path"`
 	Executable     string         `json:"executable"`
 	Resource       string         `json:"resource"`
 	Revision       uint64         `json:"revision"`
 	BinarySHA256   string         `json:"binary_sha256"`
 	ResourceSHA256 string         `json:"resource_sha256"`
+}
+
+type proxyTLS struct {
+	config *tls.Config
+}
+
+// Only omission selects HTTP. Reject malformed settings before reserving a turn.
+func (p *proxyTLS) UnmarshalJSON(data []byte) error {
+	var settings map[string]string
+	if json.Unmarshal(data, &settings) != nil || settings == nil {
+		return errors.New("invalid proxy TLS settings")
+	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	for key, value := range settings {
+		if strings.TrimSpace(value) == "" {
+			return errors.New("empty proxy TLS option")
+		}
+		switch key {
+		case "server_name":
+			cfg.ServerName = value
+		case "ca_pem":
+			cfg.RootCAs = x509.NewCertPool()
+			if !cfg.RootCAs.AppendCertsFromPEM([]byte(value)) {
+				return errors.New("invalid proxy CA")
+			}
+		default:
+			return errors.New("unknown proxy TLS option")
+		}
+	}
+	p.config = cfg
+	return nil
 }
 
 func (b bootstrap) reader() toolrunner.MCPReaderConfig {
@@ -103,7 +137,11 @@ func readObject(ctx context.Context, in *bufio.Reader, limit int) []byte {
 // Only a local ELIDA listener receives the named client credential. Never
 // follow a redirect or use proxy settings inherited from the environment.
 func proposal(ctx context.Context, b bootstrap, turn string, body []byte) string {
-	endpoint := "http://127.0.0.1:" + strconv.Itoa(b.ProxyPort) + b.Path
+	scheme := "http"
+	if b.ProxyTLS.config != nil {
+		scheme = "https"
+	}
+	endpoint := scheme + "://127.0.0.1:" + strconv.Itoa(b.ProxyPort) + b.Path
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return ""
@@ -113,7 +151,7 @@ func proposal(ctx context.Context, b bootstrap, turn string, body []byte) string
 	req.Header.Set("X-Session-ID", b.Session)
 	req.Header.Set("X-Elida-Agent-Turn", turn)
 	client := http.Client{
-		Transport:     &http.Transport{DisableKeepAlives: true, DisableCompression: true},
+		Transport:     &http.Transport{DisableKeepAlives: true, DisableCompression: true, TLSClientConfig: b.ProxyTLS.config},
 		Timeout:       2 * time.Minute,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}

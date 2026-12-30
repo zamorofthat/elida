@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json/v2"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
@@ -37,6 +38,11 @@ func TestMCPHost(t *testing.T) {
 		access catalogPolicy
 	}{
 		{"read", catalogAllow},
+		{"https", catalogAllow},
+		{"https_wrong_name", catalogAllow},
+		{"https_untrusted", catalogAllow},
+		{"https_plaintext", catalogAllow},
+		{"https_null", catalogAllow},
 		{"exit", catalogAllow},
 		{"drift", catalogAllow},
 		{"review", catalogReview},
@@ -78,7 +84,11 @@ func TestMCPHost(t *testing.T) {
 				f.down.Store(true)
 			}
 			// A syntactically perfect reply without the proxy's winning leg must fail.
-			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(mode, "https") && (mode != "https" || r.TLS == nil) {
+					t.Error("inference reached an unverified listener")
+					return
+				}
 				if r.Header.Get("Authorization") != "" {
 					t.Error("runner token at proxy")
 				}
@@ -95,6 +105,11 @@ func TestMCPHost(t *testing.T) {
 					f.proxy.ServeHTTP(w, r)
 				}
 			}))
+			if mode == "https" || mode == "https_wrong_name" || mode == "https_untrusted" {
+				proxy.StartTLS()
+			} else {
+				proxy.Start()
+			}
 			defer proxy.Close()
 			addr, ok := proxy.Listener.Addr().(*net.TCPAddr)
 			if !ok {
@@ -112,7 +127,19 @@ func TestMCPHost(t *testing.T) {
 				"executable": exe, "resource": resource, "revision": reg.Revision,
 				"binary_sha256": pin, "resource_sha256": reg.ResourceSHA256,
 			}
-			if mode == "stale" {
+			switch mode {
+			case "https", "https_wrong_name":
+				cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw})
+				name := "example.com"
+				if mode == "https_wrong_name" {
+					name = "mismatch.invalid"
+				}
+				bootstrap["proxy_tls"] = map[string]string{"ca_pem": string(cert), "server_name": name}
+			case "https_untrusted", "https_plaintext":
+				bootstrap["proxy_tls"] = map[string]string{}
+			case "https_null":
+				bootstrap["proxy_tls"] = nil
+			case "stale":
 				bootstrap["revision"] = reg.Revision - 1
 			}
 			raw, err := json.Marshal(bootstrap)
@@ -189,7 +216,7 @@ func TestMCPHost(t *testing.T) {
 			}
 			want, calls := "denied", 0
 			switch mode {
-			case "read", "exit", "review", "unsafe", "losing_leg":
+			case "read", "https", "exit", "review", "unsafe", "losing_leg":
 				want, calls = "succeeded", 1
 			case "lost_allow":
 				want = "authorization_unknown"

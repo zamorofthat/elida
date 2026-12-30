@@ -179,6 +179,9 @@ func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.
 	}
 	draft := op.Tool == "draft.create"
 	if r.mcp != nil {
+		if op.MCP.IsZero() {
+			return toolauth.Receipt{}, session.ErrToolDenied
+		}
 		release, err := r.mcp.begin(ctx, op.MCP)
 		if err != nil {
 			return toolauth.Receipt{}, session.ErrToolDenied

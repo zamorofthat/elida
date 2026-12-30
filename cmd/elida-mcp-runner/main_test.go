@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"net"
@@ -18,6 +19,18 @@ import (
 )
 
 const validCall = `{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"catalog_read","arguments":"{\"id\":\"dependency-01\"}"}}]},"finish_reason":"tool_calls"}]}`
+
+func TestHostInvalidProxyTLS(t *testing.T) {
+	for _, raw := range []string{
+		`null`, `false`, `{"insecure":true}`, `{"ca_pem":"malformed"}`,
+		`{"ca_pem":null}`, `{"ca_pem":""}`, `{"server_name":null}`, `{"server_name":""}`,
+	} {
+		var b bootstrap
+		if json.Unmarshal([]byte(`{"proxy_tls":`+raw+`}`), &b, json.RejectUnknownMembers(true)) == nil {
+			t.Errorf("accepted invalid TLS options %s", raw)
+		}
+	}
+}
 
 func TestHostModelResponse(t *testing.T) {
 	const anthropic = `{"type":"message","role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"catalog_read","input":{"id":"dependency-01"}}],"stop_reason":"tool_use"}`
