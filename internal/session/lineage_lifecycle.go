@@ -146,6 +146,9 @@ type AgentEvent struct {
 	Kind, Reason             string
 	OperationID              string
 	RunnerRef                string
+	MCPServer                string
+	MCPRevision              uint64
+	DeliveryWithheld         bool
 }
 
 // SetEventSink installs the optional history writer before startup.
