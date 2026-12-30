@@ -52,6 +52,9 @@ type Session struct {
 	agentPending             *agentDelivery
 	agentClose               func(string)
 
+	// Immutable after registration. A frozen ending keeps its own link across resume.
+	a2aLink *A2ALink
+
 	LastTermsFinding *TermsFinding `json:"last_terms_finding,omitempty"`
 	Agreement        *Agreement    `json:"agreement,omitempty"`
 	mu               sync.RWMutex
@@ -900,6 +903,7 @@ func (s *Session) resumeLocked() bool {
 		s.Metadata["resumed"] = "true"
 		s.killReport = nil
 		s.resumeCount++
+		s.a2aLink = nil
 		s.State = Active
 		s.EndTime = nil
 		s.KillBlockMode, s.KillBlockDuration = "", 0
@@ -1201,6 +1205,7 @@ func (s *Session) Snapshot() Session {
 //nolint:govet // mutex field is zero-initialized, not copied from source
 func (s *Session) snapshotLocked() Session {
 	snap := Session{
+		a2aLink:      s.a2aLink,
 		resumeCount:  s.resumeCount,
 		ID:           s.ID,
 		State:        s.State,

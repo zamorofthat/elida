@@ -12,7 +12,7 @@ run_tests() {
   fi
 }
 : >"$log"
-run_tests -race ./cmd/elida ./internal/... ./test/unit/...
+run_tests -race ./cmd/elida ./cmd/elida-mcp-runner ./internal/... ./test/unit/...
 run_tests -tags kv_events ./internal/proxy -run '^TestKV'
 run_tests -race -tags kv_diagnostics ./internal/proxy
 tail -3 "$log"
