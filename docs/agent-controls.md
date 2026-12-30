@@ -127,27 +127,32 @@ A canceled read can still finish. A confirmed success with unsafe supplementary 
 
 #### Run the one-turn host
 
-On Linux or macOS, build with `go build -o ./bin/elida-mcp-runner ./cmd/elida-mcp-runner`. Register the reader with the named client, `X-Session-ID` and the catalog offer above. Isolate the reader, server and catalog from the worker. The host provides no OS sandbox.
+Build on Linux or macOS with `go build -o ./bin/elida-mcp-runner ./cmd/elida-mcp-runner`. Register the reader with the named client, `X-Session-ID` and catalog offer above. Provide your own sandbox. Keep the server, catalog, pipes and credentials private from workers.
 
-For each subsequent turn, launch the host without arguments. Use private stdin and stdout pipes. Keep credentials out of logs, arguments, environment variables and worker messages.
+Launch without arguments for each subsequent turn. Send two newline-terminated JSON objects over private stdin.
 
-Send two newline-terminated JSON objects. The first holds the operator settings (16 KiB total). The second is the exact inference request (up to 1 MiB).
+1. **Settings (16 KiB maximum).** Fill this template from the registration and serialize it on one line. Keep secrets out of logs and environment variables.
+2. **Request (1 MiB maximum).** Send the exact inference body for `/v1/chat/completions` or `/v1/messages`.
 
-| Operator settings | Values |
-|---|---|
-| `runner_socket`, `runner_token` | Absolute socket path and private runner credential |
-| `job_id`, `node_id`, `session_id` | Registered reader and original session ID without the client prefix |
-| `proxy_port`, `proxy_key`, `path` | Integer port on 127.0.0.1, named client key and either `/v1/chat/completions` or `/v1/messages` |
-| `executable`, `resource` | Absolute paths to the pinned server and read-only catalog |
-| `revision`, `binary_sha256`, `resource_sha256` | Positive integer revision and lowercase hashes from the registration |
+```json
+{
+  "runner_socket": "/run/elida/runner.sock", "runner_token": "<private runner token>",
+  "job_id": "<job>", "node_id": "<reader>", "session_id": "<original ID without client prefix>",
+  "proxy_port": 8421, "proxy_key": "<named client key>", "proxy_tls": {},
+  "path": "/v1/chat/completions",
+  "executable": "/opt/catalog/server", "resource": "/opt/catalog/data",
+  "revision": 1, "binary_sha256": "<lowercase digest>", "resource_sha256": "<lowercase digest>"
+}
+```
 
-For HTTPS, include `"proxy_tls":{}` in the first object. This verifies 127.0.0.1 against system roots. Inside `proxy_tls`, use `server_name` to verify a different certificate name while still dialing loopback. Use `ca_pem` to replace system roots with your PEM trust bundle. Omit `proxy_tls` only for HTTP. TLS errors never trigger a plaintext retry.
+`proxy_tls` verifies 127.0.0.1 against system roots. Set `server_name` inside it to verify another certificate name or `ca_pem` to replace system roots. The connection stays on loopback. Omit `proxy_tls` only for HTTP. TLS errors stop the turn.
 
-If stdout reports `approval_required`, wait for independent approval in ELIDA and send `retry` once on its own line, or close stdin to abandon the request. The host times out after ten minutes at most.
+Watch the private stdout pipe. The host has a ten-minute timeout.
 
-Look up uncertain outcomes by `operation_id` on the private runner API while the job is live. Both `authorization_unknown` (possible grant) and `not_sent` (confirmed grant) mean no tool call was sent. With `unknown`, the tool may have run. For `receipt_pending`, reconcile the original receipt. Never repeat inference or execution to recover evidence.
-
-Only forward a present `status` as untrusted data. A successful read may set `delivery_withheld`. Exit zero confirms success and a stored receipt.
+- On `approval_required`, wait for independent approval in ELIDA, then send `retry` once on its own line. Close stdin to cancel.
+- For uncertain outcomes, look up `operation_id` before the job expires. The host sent no call for `authorization_unknown` (possible grant) or `not_sent` (confirmed grant). With `unknown`, the tool may have run.
+- For `receipt_pending`, reconcile the same receipt. Never repeat inference or execution to recover evidence.
+- Exit zero confirms success and a stored receipt. Respect `delivery_withheld` and forward only a present `status` as untrusted data.
 
 ## Review a tool operation
 
