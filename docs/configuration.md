@@ -1484,11 +1484,16 @@ store.
 
 ### How a session is identified
 
-A session counts as identified when the configured `session.header` is present, or when Claude Code's own
-session header carries a safe ID. A session identified by neither is a fallback session (one per client and
-backend). Fallback sessions are still tracked and still scored for rule hits, but they produce no change
-findings, because a fallback session can mix several unrelated conversations. Their changes are counted as
-suppressed findings.
+The proxy uses the [session ID lookup order](#session-id-behavior). A configured session
+header, a safe Claude Code session ID or an enabled body source can identify a conversation.
+A named API key identifies the client. Several conversations can share its generated default
+session, just as they can share an IP-based fallback. Both fallbacks still enforce file rules
+and record static hits. They count suppressed change findings without adding change risk.
+Send a distinct session ID for each conversation to enable change scoring.
+If an explicit ID equals a generated one, the tracker keeps separate versions and tool marks
+for each conversation type and counts both in its statistics. The external session ID, risk
+score and global path history remain shared. Both chains share up to 512 static rule
+marks while either is tracked. Additional distinct hits beyond that limit can score again.
 
 ### Control routes
 

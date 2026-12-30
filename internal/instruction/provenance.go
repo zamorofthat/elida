@@ -142,23 +142,21 @@ type shownRef struct {
 	key uint64
 }
 
+// An explicit ID can equal a generated fallback. They share the public ID
+// but must never consume one another's pending edits or shown versions.
+type sessionKey struct {
+	id         string
+	identified bool
+}
+
 type sessionState struct {
-	id          string
+	key         sessionKey
 	chains      map[string]*chain
 	causeMarks  map[uint64]struct{}
 	staticMarks map[uint64]struct{}
 	shownOrder  []shownRef // every chain's shown entries, oldest first, for the bound
-	seen        identity   // set by Observe; MarkCauses alone leaves it unknown
+	observed    bool       // MarkCauses can create the entry before the first observation.
 }
-
-// identity is whether a session was observed as identified.
-type identity int8
-
-const (
-	identityUnknown identity = iota
-	identityYes
-	identityNo
-)
 
 // versionRecord is one version of a path as seen by any session.
 type versionRecord struct {
@@ -210,10 +208,10 @@ type Tracker struct {
 	mu            sync.Mutex
 	maxSessions   int
 	maxPaths      int
-	lineBudget    int                      // MaxRetainedLines, lowered by tests
-	retainedLines int                      // line-hash entries currently retained
-	sessions      map[string]*list.Element // value: *sessionState
-	sessionLRU    *list.List               // front = most recently observed
+	lineBudget    int                          // MaxRetainedLines, lowered by tests
+	retainedLines int                          // line-hash entries currently retained
+	sessions      map[sessionKey]*list.Element // value: *sessionState
+	sessionLRU    *list.List                   // front = most recently observed
 	paths         map[string]*pathRecord
 	pathLRU       *list.List // value: *pathRecord; front = most recently observed
 	now           func() time.Time
@@ -233,7 +231,7 @@ func newTracker(scanner *Scanner) *Tracker {
 		maxSessions: MaxTrackedSessions,
 		maxPaths:    MaxTrackedPaths,
 		lineBudget:  MaxRetainedLines,
-		sessions:    make(map[string]*list.Element),
+		sessions:    make(map[sessionKey]*list.Element),
 		sessionLRU:  list.New(),
 		paths:       make(map[string]*pathRecord),
 		pathLRU:     list.New(),
@@ -254,12 +252,13 @@ func (t *Tracker) retained() int {
 }
 
 // MarkCauses records which instruction files the given tool calls name.
-func (r *Registry) MarkCauses(sessionID string, calls []ToolUse) {
+func (r *Registry) MarkCauses(sessionID string, identified bool, calls []ToolUse) {
+	key := sessionKey{id: sessionID, identified: identified}
 	if r.isPrivate(sessionID) {
-		r.privateTracker.MarkCauses(sessionID, calls)
+		r.privateTracker.markCauses(key, calls)
 		return
 	}
-	r.tracker.MarkCauses(sessionID, calls)
+	r.tracker.markCauses(key, calls)
 }
 
 // Observe updates the session's chain for the file and grades any change.
@@ -553,7 +552,7 @@ type causeMark struct {
 	paths []string
 }
 
-// MarkCauses remembers every new, non-read-only call that names an
+// markCauses remembers every new, non-read-only call that names an
 // instruction file, and sets a pending cause on each chain such a call names.
 //
 // A call is remembered when it names one of the session's chain paths (or
@@ -568,14 +567,14 @@ type causeMark struct {
 // matched and hashed without it, and the marks are applied under it again. A
 // chain started between the snapshot and the apply is missed by these calls,
 // which fails toward a finding.
-func (t *Tracker) MarkCauses(sessionID string, calls []ToolUse) {
+func (t *Tracker) markCauses(key sessionKey, calls []ToolUse) {
 	if len(calls) == 0 {
 		return
 	}
 
 	t.mu.Lock()
 	var paths []string
-	if el, ok := t.sessions[sessionID]; ok {
+	if el, ok := t.sessions[key]; ok {
 		if s := sessionOf(el); s != nil {
 			for p := range s.chains {
 				paths = append(paths, p)
@@ -619,11 +618,11 @@ func (t *Tracker) MarkCauses(sessionID string, calls []ToolUse) {
 	defer t.mu.Unlock()
 	now := t.now()
 	var s *sessionState
-	if el, ok := t.sessions[sessionID]; ok {
+	if el, ok := t.sessions[key]; ok {
 		s = sessionOf(el) // not moved in the LRU: only Observe is "observed"
 	}
 	if s == nil {
-		s = t.touchSession(sessionID) // a call to remember before any Observe
+		s = t.touchSession(key) // a call to remember before any Observe
 	}
 	for _, m := range marks {
 		if _, seen := s.causeMarks[m.key]; seen {
@@ -666,22 +665,34 @@ func sessionOf(el *list.Element) *sessionState {
 	return s
 }
 
+// Static hits count once per public policy session. Share their marks
+// until both provenance chains leave the LRU. Caller holds t.mu.
+func (t *Tracker) staticMarksFor(key sessionKey) map[uint64]struct{} {
+	peer := sessionKey{id: key.id, identified: !key.identified}
+	if el := t.sessions[peer]; el != nil {
+		if s := sessionOf(el); s != nil {
+			return s.staticMarks
+		}
+	}
+	return make(map[uint64]struct{})
+}
+
 // touchSession returns the session's state, creating it and evicting the
 // least recently observed session beyond the bound.
-func (t *Tracker) touchSession(id string) *sessionState {
-	if el, ok := t.sessions[id]; ok {
+func (t *Tracker) touchSession(key sessionKey) *sessionState {
+	if el, ok := t.sessions[key]; ok {
 		if s := sessionOf(el); s != nil {
 			t.sessionLRU.MoveToFront(el)
 			return s
 		}
 	}
 	s := &sessionState{
-		id:          id,
+		key:         key,
 		chains:      make(map[string]*chain),
 		causeMarks:  make(map[uint64]struct{}),
-		staticMarks: make(map[uint64]struct{}),
+		staticMarks: t.staticMarksFor(key),
 	}
-	t.sessions[id] = t.sessionLRU.PushFront(s)
+	t.sessions[key] = t.sessionLRU.PushFront(s)
 	for len(t.sessions) > t.maxSessions {
 		back := t.sessionLRU.Back()
 		t.sessionLRU.Remove(back)
@@ -692,7 +703,7 @@ func (t *Tracker) touchSession(id string) *sessionState {
 		for _, ch := range evicted.chains {
 			t.release(ch.lines)
 		}
-		delete(t.sessions, evicted.id)
+		delete(t.sessions, evicted.key)
 	}
 	return s
 }
@@ -873,16 +884,7 @@ func (t *Tracker) Observe(sessionID string, identified bool, file *InstructionFi
 	}
 
 	t.mu.Lock()
-	o := t.observeLocked(sessionID, identified, file, result, cl)
-	if el, ok := t.sessions[sessionID]; ok {
-		if s := sessionOf(el); s != nil {
-			if identified {
-				s.seen = identityYes
-			} else {
-				s.seen = identityNo
-			}
-		}
-	}
+	o := t.observeLocked(sessionKey{id: sessionID, identified: identified}, file, result, cl)
 	t.mu.Unlock()
 
 	hits := t.ruleHits(o.added) // outside the lock: the scanner holds no state
@@ -903,8 +905,9 @@ func (t *Tracker) Observe(sessionID string, identified bool, file *InstructionFi
 // observeLocked applies one observation to the session's chain and the global
 // record. Caller holds t.mu. Only an identified session's cause marks the
 // global version caused: an unidentified session's cause is its own.
-func (t *Tracker) observeLocked(sessionID string, identified bool, file *InstructionFile, result ScanResult, cl contentLines) (o observed) {
-	s := t.touchSession(sessionID)
+func (t *Tracker) observeLocked(key sessionKey, file *InstructionFile, result ScanResult, cl contentLines) (o observed) {
+	s := t.touchSession(key)
+	s.observed = true
 
 	ch, hasChain := s.chains[file.SourcePath]
 	if !tracked(file.SourcePath) || (!hasChain && len(s.chains) >= MaxPathsPerSession) {
@@ -959,7 +962,7 @@ func (t *Tracker) observeLocked(sessionID string, identified bool, file *Instruc
 	cause := t.consumeCause(s, ch, now)
 	if versionKnown {
 		due := seeVersion(version, now)
-		if cause != "" && identified && !version.caused {
+		if cause != "" && key.identified && !version.caused {
 			version.caused, version.causeTool = true, cause
 			due = true
 		}
@@ -969,7 +972,7 @@ func (t *Tracker) observeLocked(sessionID string, identified bool, file *Instruc
 	} else {
 		// The session's change creates the version: its row carries this diff.
 		version = t.newVersion(pr, file.Hash, ch.last, VersionInSession, now, cl.set)
-		if cause != "" && identified {
+		if cause != "" && key.identified {
 			version.caused, version.causeTool = true, cause
 		}
 		o.row = version.row(file.SourcePath)
@@ -1123,13 +1126,12 @@ func (t *Tracker) addStats(st *Stats) {
 	st.ChangedSinceLastSeen = t.sinceLastSeen
 	for _, el := range t.sessions {
 		s := sessionOf(el)
-		if s == nil {
+		if s == nil || !s.observed {
 			continue
 		}
-		switch s.seen {
-		case identityYes:
+		if s.key.identified {
 			st.IdentifiedSessions++
-		case identityNo:
+		} else {
 			st.FallbackSessions++
 		}
 	}
