@@ -36,6 +36,17 @@ type TaskOutcome struct {
 	Retries          *int64           `json:"retries,omitempty"`
 }
 
+// forRetry normalizes the referenced failure's timestamp for comparison.
+// Use a copy to preserve the original report and its UTC offset.
+func (o TaskOutcome) forRetry() TaskOutcome {
+	if o.Correction != nil {
+		c := *o.Correction
+		c.Failure.StartTime = c.Failure.StartTime.UTC()
+		o.Correction = &c
+	}
+	return o
+}
+
 // OutcomeView projects only run counters and this evaluator's result.
 type OutcomeView struct {
 	HasFailover  bool         `json:"has_failover,omitempty"`
@@ -122,7 +133,7 @@ func (s *SQLiteStore) outcomeInTx(ctx context.Context, tx *sql.Tx, client, evalu
 		if err = json.Unmarshal([]byte(prior.String), &v.Outcome); err != nil {
 			return nil, false, err
 		}
-		if report != nil && !reflect.DeepEqual(report, v.Outcome) {
+		if report != nil && (v.Outcome == nil || !reflect.DeepEqual(report.forRetry(), v.Outcome.forRetry())) {
 			return nil, false, ErrOutcomeConflict
 		}
 	}

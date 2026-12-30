@@ -30,12 +30,13 @@ func TestCorrectionEvidence(t *testing.T) {
 		save(client, "run", first)
 		save(client, "next", first.Add(time.Minute))
 	}
-	submit := func(key, body string, want int) {
+	submit := func(key, body string, want int) string {
 		t.Helper()
 		w := outcomeRequest(h, http.MethodPost, outcomeURL, key, body)
 		if w.Code != want || strings.Contains(w.Body.String(), "private") {
 			t.Fatalf("status %d want %d: %s", w.Code, want, w.Body.String())
 		}
+		return w.Body.String()
 	}
 	failed := strings.Replace(outcomeJSON, `"status":"passed"`, `"status":"failed","failure_code":"test_failure","diagnostic":"boundary_error"`, 1)
 	next := strings.NewReplacer(`"run"`, `"next"`, "00:00:00Z", "00:01:00Z").Replace(outcomeJSON)
@@ -92,8 +93,22 @@ func TestCorrectionEvidence(t *testing.T) {
 	for _, change := range [][2]string{{"t1", "t2"}, {"codex", "claude"}, {`"agent_version":"1"`, `"agent_version":"2"`}, {"local/model", "model2"}, {"v1", "v2"}, {"00:00:00Z", "00:00:01Z"}, {"adjust_bounds", "normalize_case"}} {
 		submit("ci-a", strings.Replace(passed, change[0], change[1], 1), 409)
 	}
-	submit("ci-a", passed, 201)
-	submit("ci-a", passed, 200)
+	// A retry can express the referenced failure's instant in a different offset.
+	withFailureTime := func(at time.Time) string {
+		return strings.Replace(passed, first.Format(time.RFC3339), at.Format(time.RFC3339Nano), 1)
+	}
+	offset := withFailureTime(first.In(time.FixedZone("east", 5*3600+1800)))
+	original := submit("ci-a", offset, 201)
+	if !strings.Contains(original, "2026-01-01T05:30:00+05:30") {
+		t.Fatal("lost the reported offset")
+	}
+	for _, retry := range []string{offset, passed, withFailureTime(first.In(time.FixedZone("west", -7*3600)))} {
+		if submit("ci-a", retry, 200) != original {
+			t.Fatal("equivalent correction retry changed the original outcome")
+		}
+	}
+	submit("ci-a", withFailureTime(first.Add(time.Nanosecond)), 409)
+	submit("ci-a", strings.Replace(passed, "adjust_bounds", "handle_empty", 1), 409)
 	submit("ci-a", next, 409)
 	w := outcomeRequest(h, "GET", outcomeURL+"?execution_id=next", "ci-a", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "adjust_bounds") {
