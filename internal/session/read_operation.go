@@ -26,6 +26,7 @@ type toolOperation struct {
 	node     *agentNode
 	state    string
 	writing  *receiptWrite
+	task     *taskObservationState
 	withheld bool
 }
 
@@ -34,7 +35,11 @@ func (r *AgentRuns) toolEvent(j *agentJob, op *toolOperation, id, kind string) A
 	if op.tool == "draft.create" {
 		prefix = "draft_"
 	}
-	e := r.newEvent(j, op.node, prefix+kind, op.tool)
+	return r.operationEvent(j, op, id, prefix+kind, op.tool)
+}
+
+func (r *AgentRuns) operationEvent(j *agentJob, op *toolOperation, id, kind, reason string) AgentEvent {
+	e := r.newEvent(j, op.node, kind, reason)
 	// Late receipts can arrive after the node has observed a policy reload.
 	e.Revision = op.revision
 	e.OperationID = id
@@ -345,6 +350,10 @@ func (r *AgentRuns) RecordRead(p RunnerPrincipal, id string, result ToolResult) 
 	if op == nil || op.tool != "catalog.read" || result.DeliveryWithheld && j.initiator.MCPCatalog.ServerID == "" && j.initiator.A2ACatalog.IsZero() {
 		r.unlock()
 		return ErrToolDenied
+	}
+	if op.task != nil {
+		r.unlock()
+		return ErrToolConflict
 	}
 	if op.state == outcome && op.withheld == result.DeliveryWithheld {
 		r.unlock()

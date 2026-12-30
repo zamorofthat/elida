@@ -27,7 +27,10 @@ func TestA2AHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := session.AgentEvent{JobID: "new", Sequence: 1, NodeID: "leaf", RootID: "root", ParentID: "parent", Profile: "reader", Kind: "read_authorized", Reason: "catalog.read", OperationID: "op", A2AAgent: "stock", A2APolicySHA256: strings.Repeat("a", 64)}
-	if err = s.AppendAgentEvents([]session.AgentEvent{event}); err != nil {
+	remote := event
+	remote.JobID, remote.Kind, remote.Reason = "remote", "a2a_task", "TASK_STATE_WORKING"
+	remote.A2ATaskRef, remote.A2AContextRef, remote.A2AUpdate = strings.Repeat("b", 64), strings.Repeat("c", 64), 2
+	if err = s.AppendAgentEvents([]session.AgentEvent{event, remote}); err != nil {
 		_ = s.Close()
 		t.Fatal(err)
 	}
@@ -44,6 +47,14 @@ func TestA2AHistory(t *testing.T) {
 		err = s.db.QueryRow("SELECT operation_id,a2a_agent,a2a_policy_sha256,mcp_server FROM agent_events WHERE job_id=?", tc.job).Scan(&op, &agent, &pin, &server)
 		if err != nil || op != tc.op || agent != tc.agent || pin != tc.pin || server != "" {
 			t.Fatal("route changed across restart", tc.job, err)
+		}
+	}
+	for _, want := range []session.AgentEvent{{JobID: "old"}, event, remote} {
+		var task, contextRef string
+		var update uint32
+		err = s.db.QueryRow("SELECT a2a_task_ref,a2a_context_ref,a2a_update FROM agent_events WHERE job_id=?", want.JobID).Scan(&task, &contextRef, &update)
+		if err != nil || task != want.A2ATaskRef || contextRef != want.A2AContextRef || update != want.A2AUpdate {
+			t.Fatal("task references changed across restart", want.JobID, err)
 		}
 	}
 	if _, err = s.db.Exec(`CREATE TRIGGER skip_receipt BEFORE INSERT ON agent_events

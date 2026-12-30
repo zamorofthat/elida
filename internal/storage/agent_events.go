@@ -51,8 +51,9 @@ func (s *SQLiteStore) AppendAgentEvents(events []session.AgentEvent) error {
 	defer func() { _ = tx.Rollback() }()
 	stmt, err := tx.Prepare(`INSERT INTO agent_events
 		(job_id, sequence, node_id, root_id, parent_id, profile, kind, reason, revision, occurred_at, operation_id, runner_ref,
-		 mcp_server, mcp_revision, delivery_withheld, a2a_agent, a2a_policy_sha256)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		 mcp_server, mcp_revision, delivery_withheld, a2a_agent, a2a_policy_sha256,
+         a2a_task_ref, a2a_context_ref, a2a_update)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -65,7 +66,7 @@ func (s *SQLiteStore) AppendAgentEvents(events []session.AgentEvent) error {
 		}
 		result, writeErr := stmt.Exec(ev.JobID, ev.Sequence, ev.NodeID, ev.RootID, ev.ParentID,
 			ev.Profile, ev.Kind, ev.Reason, ev.Revision, ev.At.UTC(), ev.OperationID, ev.RunnerRef, ev.MCPServer, revision, ev.DeliveryWithheld,
-			ev.A2AAgent, ev.A2APolicySHA256)
+			ev.A2AAgent, ev.A2APolicySHA256, ev.A2ATaskRef, ev.A2AContextRef, ev.A2AUpdate)
 		if writeErr != nil {
 			return writeErr
 		}

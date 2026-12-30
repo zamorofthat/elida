@@ -150,6 +150,9 @@ type AgentEvent struct {
 	MCPRevision              uint64
 	A2AAgent                 string
 	A2APolicySHA256          string
+	A2ATaskRef               string
+	A2AContextRef            string
+	A2AUpdate                uint32
 	DeliveryWithheld         bool
 }
 
