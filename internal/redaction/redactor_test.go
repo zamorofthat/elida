@@ -1,6 +1,7 @@
 package redaction
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -153,5 +154,51 @@ func TestRedactStoredHonorsValidation(t *testing.T) {
 		if disabled.IsEnabled() || disabled.RedactStored(mixed) != mixed {
 			t.Error("disabled policy changed history")
 		}
+	}
+}
+
+func TestRedactStoredPasswordMasks(t *testing.T) {
+	r := NewPatternRedactor()
+	for _, field := range []string{"password=example", "PWD: example", "{\"passwd\": \"example\"}"} {
+		text := "keep this line\n" + field + "\nkeep that line"
+		stored := r.Redact(text)
+		if !strings.Contains(stored, "[REDACTED_PASSWORD]") || r.RedactStored(stored) != stored {
+			t.Errorf("lost safe context for %s", field)
+		}
+		if r.RedactStored(text) != "[REDACTED]" || r.RedactStored(stored+"\n"+field) != "[REDACTED]" {
+			t.Errorf("missed an unmasked value for %s", field)
+		}
+	}
+	if r.RedactStored("password:secret=[REDACTED_PASSWORD]") != "[REDACTED]" {
+		t.Error("suffix alone is not a masked password")
+	}
+}
+
+func TestRedactStoredStopsAtFirstValidatedMatch(t *testing.T) {
+	// A valid first candidate should cost the same regardless of how many follow.
+	r := NewPatternRedactorWithPatterns([]Pattern{{
+		Regex:    regexp.MustCompile("[0-9]+"),
+		Validate: func(s string) bool { return s == "1" },
+	}})
+	measure := func(s string) float64 {
+		return testing.AllocsPerRun(5, func() {
+			if r.RedactStored(s) != "[REDACTED]" {
+				t.Fatal("missed the first candidate")
+			}
+		})
+	}
+	small := measure("1 ")
+	if large := measure("1 " + strings.Repeat("2 ", 4096)); large > small+10 {
+		t.Errorf("allocations for an early match grew from %.0f to %.0f", small, large)
+	}
+}
+
+func TestRedactStoredRejectedEmptyMatch(t *testing.T) {
+	r := NewPatternRedactorWithPatterns([]Pattern{{
+		Regex:    regexp.MustCompile("[0-9]*"),
+		Validate: func(s string) bool { return s == "42" },
+	}})
+	if r.RedactStored("π42") != "[REDACTED]" || r.RedactStored("π") != "π" {
+		t.Fatal("rejected empty match obscured a later value or the end of the field")
 	}
 }

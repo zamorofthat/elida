@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // Redactor handles redaction of sensitive data
@@ -229,12 +230,19 @@ func defaultPatterns(redactPrivateIPs bool) []Pattern {
 			MayMatch:    anyFold("password", "passwd", "pwd"),
 			Regex:       regexp.MustCompile(`(?i)"(password|passwd|pwd)":\s*"([^"]{4,})"`),
 			Replacement: `"$1": "[REDACTED_PASSWORD]"`,
+			Validate: func(m string) bool {
+				_, value, _ := strings.Cut(m, ":")
+				return value != ` "[REDACTED_PASSWORD]"`
+			},
 		},
 		{
 			Name:        "password_field",
 			MayMatch:    anyFold("password", "passwd", "pwd"),
 			Regex:       regexp.MustCompile(`(?i)(password|passwd|pwd)[\s]*[=:][\s]*["']?([^\s"',}]{4,})["']?`),
 			Replacement: "$1=[REDACTED_PASSWORD]",
+			Validate: func(m string) bool {
+				return m[strings.IndexAny(m, ":=")+1:] != "[REDACTED_PASSWORD]"
+			},
 		},
 		{
 			Name:        "ip_address",
@@ -412,9 +420,24 @@ func (r *PatternRedactor) RedactStored(content string) string {
 			}
 			continue
 		}
-		for _, match := range p.Regex.FindAllString(content, -1) {
-			if p.Validate(match) {
+		// Validate one candidate at a time. A file of private IPs may
+		// contain many matches without any requiring redaction.
+		for rest := content; ; {
+			loc := p.Regex.FindStringIndex(rest)
+			if loc == nil {
+				break
+			}
+			if p.Validate(rest[loc[0]:loc[1]]) {
 				return "[REDACTED]"
+			}
+			rest = rest[loc[1]:]
+			if loc[0] == loc[1] {
+				// A custom validator can reject a zero-width match.
+				if rest == "" {
+					break
+				}
+				_, n := utf8.DecodeRuneInString(rest)
+				rest = rest[n:]
 			}
 		}
 	}
