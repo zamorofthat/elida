@@ -1,0 +1,144 @@
+package toolrunner
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"io"
+
+	"elida/internal/a2a"
+	"elida/internal/toolauth"
+)
+
+const (
+	maxStreamBytes  = 64 << 10
+	maxStreamEvents = 64
+)
+
+// Read only complete SSE events. EOF cannot terminate a partial frame.
+// Never reconnect or resubmit a message to recover a missing observation.
+func catalogStream(ctx context.Context, body io.Reader, binding, id string, record func(remoteTask, uint32) error) (catalogResult, error) {
+	reader := bufio.NewReaderSize(io.LimitReader(body, maxStreamBytes+1), toolauth.MaxBody+1)
+	var total int
+	var data []byte
+	var first catalogResult
+	var events int
+	var number uint32
+	for {
+		wire, err := reader.ReadSlice('\n')
+		if err == io.EOF && len(wire) == 0 && len(data) == 0 && first.status != "" && ctx.Err() == nil {
+			return first, nil
+		}
+		total += len(wire)
+		if err != nil || total > maxStreamBytes || ctx.Err() != nil {
+			return catalogResult{}, ErrA2AUnknown
+		}
+		line := bytes.TrimSuffix(wire[:len(wire)-1], []byte("\r"))
+		if bytes.IndexByte(line, '\r') >= 0 {
+			return catalogResult{}, ErrA2AUnknown
+		}
+		if len(line) != 0 {
+			field, value, _ := bytes.Cut(line, []byte(":"))
+			switch string(field) {
+			case "", "id", "event", "retry":
+				continue
+			case "data":
+			default:
+				return catalogResult{}, ErrA2AUnknown
+			}
+			data = append(data, bytes.TrimPrefix(value, []byte(" "))...)
+			if len(data) > toolauth.MaxBody {
+				return catalogResult{}, ErrA2AUnknown
+			}
+			data = append(data, '\n')
+			continue
+		}
+		if len(data) == 0 {
+			continue
+		}
+		events++
+		frame, err := decodeEnvelope(data, binding, id)
+		data = data[:0]
+		if err != nil || events > maxStreamEvents {
+			return catalogResult{}, ErrA2AUnknown
+		}
+		if events == 1 {
+			first, err = frame.initial()
+			if err != nil {
+				return catalogResult{}, err
+			}
+			if first.task == nil {
+				continue
+			}
+		} else {
+			if first.task == nil {
+				return catalogResult{}, ErrA2AUnknown
+			}
+			next, updateErr := frame.nextTask(*first.task)
+			if updateErr != nil {
+				return catalogResult{}, updateErr
+			}
+			if next == *first.task {
+				continue
+			}
+			first.task = &next
+		}
+		number++
+		if err = record(*first.task, number); err != nil {
+			return catalogResult{}, err
+		}
+		s := first.task.state
+		if s.Terminal() || s == "TASK_STATE_INPUT_REQUIRED" || s == "TASK_STATE_AUTH_REQUIRED" {
+			return catalogResult{}, ErrA2ATaskObserved
+		}
+	}
+}
+
+func (t remoteTask) accepts(id, contextID string) bool {
+	return id == t.id && a2a.ValidRemoteID(contextID) && (t.contextID == "" || t.contextID == contextID)
+}
+
+func (frame responseEnvelope) nextTask(last remoteTask) (remoteTask, error) {
+	if frame.Task != nil {
+		task, err := parseTask(frame.Task)
+		if err != nil || task.id != last.id || last.contextID != "" && task.contextID != last.contextID {
+			return remoteTask{}, ErrA2AUnknown
+		}
+		if *task != last && !task.state.Terminal() {
+			return remoteTask{}, ErrA2AUnknown
+		}
+		return *task, nil
+	}
+	if frame.Artifact != nil {
+		// Validate the binding, then discard the artifact without sending
+		// any of its content to the worker or the private socket.
+		var v struct {
+			TaskID    string         `json:"taskId"`
+			ContextID string         `json:"contextId"`
+			Artifact  jsontext.Value `json:"artifact"`
+			Append    bool           `json:"append"`
+			LastChunk bool           `json:"lastChunk"`
+			Metadata  jsontext.Value `json:"metadata"`
+		}
+		if json.Unmarshal(frame.Artifact, &v, json.RejectUnknownMembers(true)) != nil || v.Artifact.Kind() != '{' || !last.accepts(v.TaskID, v.ContextID) {
+			return remoteTask{}, ErrA2AUnknown
+		}
+		last.contextID = v.ContextID
+		return last, nil
+	}
+	var update struct {
+		TaskID    string         `json:"taskId"`
+		ContextID string         `json:"contextId"`
+		Status    remoteStatus   `json:"status"`
+		Metadata  jsontext.Value `json:"metadata"`
+	}
+	if json.Unmarshal(frame.Status, &update, json.RejectUnknownMembers(true)) != nil || !last.accepts(update.TaskID, update.ContextID) {
+		return remoteTask{}, ErrA2AUnknown
+	}
+	if !update.Status.State.Valid() || update.Status.State == a2a.Submitted && last.state != a2a.Submitted {
+		return remoteTask{}, ErrA2AUnknown
+	}
+	return remoteTask{id: update.TaskID, contextID: update.ContextID, state: update.Status.State}, nil
+}
