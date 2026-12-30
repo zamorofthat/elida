@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"elida/internal/a2a"
 	"elida/internal/approval"
 	"elida/internal/mcpcatalog"
 	"elida/internal/pdp"
@@ -40,6 +41,11 @@ func reviewFixture(t *testing.T, draft bool) *reviewRun {
 
 func reviewWithCatalog(t *testing.T, draft bool, catalog mcpcatalog.Registration) *reviewRun {
 	t.Helper()
+	return reviewWithRoutes(t, draft, catalog, a2a.CatalogRoute{})
+}
+
+func reviewWithRoutes(t *testing.T, draft bool, catalog mcpcatalog.Registration, agent a2a.CatalogRoute) *reviewRun {
+	t.Helper()
 	m := session.NewManager(session.NewMemoryStore(), time.Hour)
 	runs, err := m.EnableAgentRuns()
 	if err != nil {
@@ -62,6 +68,19 @@ func reviewWithCatalog(t *testing.T, draft bool, catalog mcpcatalog.Registration
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.queries.Add(1)
 		data, _ := io.ReadAll(r.Body)
+		if !agent.IsZero() {
+			var query struct {
+				Input pdp.ToolInput `json:"input"`
+			}
+			if json.Unmarshal(data, &query) != nil || query.Input.Destination != "a2a-catalog" || query.Input.Tool != "catalog.read" {
+				t.Error("missing remote catalog policy destination")
+			}
+			for _, private := range []string{agent.AgentID, agent.PolicySHA256, agent.ExpiresAt} {
+				if bytes.Contains(data, []byte(private)) {
+					t.Error("private route sent to v1 policy")
+				}
+			}
+		}
 		if !route.IsZero() {
 			for _, private := range []string{route.RegistrationID, route.Generation, route.ContractDigest, "mcp", "generation"} {
 				if bytes.Contains(data, []byte(private)) {
@@ -88,8 +107,8 @@ func reviewWithCatalog(t *testing.T, draft bool, catalog mcpcatalog.Registration
 	}
 	f.service = toolauth.Service{Runs: runs, Drafts: history, Clients: map[string]string{"local-runner": "dev"}, Queue: approval.New(approval.Config{Enabled: true}), Policy: client}
 	actor := session.AgentInitiator{Issuer: "issuer", Subject: "alice", Runner: "local-runner", Client: "dev", Profile: "supervisor"}
-	if !route.IsZero() {
-		actor.Profile, actor.MCPCatalog = "reader", catalog
+	if !route.IsZero() || !agent.IsZero() {
+		actor.Profile, actor.MCPCatalog, actor.A2ACatalog = "reader", catalog, agent
 		f.service.Clients = nil
 	}
 	grant, err := runs.Start(actor, time.Now().Add(time.Hour))
@@ -123,7 +142,7 @@ func reviewWithCatalog(t *testing.T, draft bool, catalog mcpcatalog.Registration
 		profile, name = "writer", "draft_create"
 	}
 	n, s := attach(session.RegisterRequest{ParentID: root.NodeID, Profile: profile, SessionID: grant.JobID + ".leaf"})
-	turn, err := runs.ReserveToolTurn(t.Context(), runner, session.ToolTurnRequest{JobID: grant.JobID, NodeID: n.NodeID, Method: "POST", Path: "/v1/messages", BodySHA256: hash("chat"), MCP: route})
+	turn, err := runs.ReserveToolTurn(t.Context(), runner, session.ToolTurnRequest{JobID: grant.JobID, NodeID: n.NodeID, Method: "POST", Path: "/v1/messages", BodySHA256: hash("chat"), MCP: route, A2A: agent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +153,7 @@ func reviewWithCatalog(t *testing.T, draft bool, catalog mcpcatalog.Registration
 	ticket.Finish(terms, "backend", "call-id", name)
 	f.op = toolauth.NewRead(n.JobID, n.NodeID, turn.TurnID, "call-id")
 	f.op.MCP = route
+	f.op.A2A = agent
 	if draft {
 		f.op = toolauth.NewDraft(n.JobID, n.NodeID, turn.TurnID, "call-id")
 	}

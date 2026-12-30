@@ -47,12 +47,17 @@ func (s *Service) review(ctx context.Context, f session.ToolFacts, op Operation,
 			return session.ToolGate{}, session.ErrToolDenied
 		}
 	}
+	destination := op.Target
+	if !f.Turn.A2A.IsZero() {
+		// Keep operator pins local while letting policy distinguish a remote read.
+		destination = "a2a-catalog"
+	}
 	result := pdp.ToolResult{Decision: pdp.Allow}
 	if s.Policy != nil {
 		var err error
 		result, err = s.Policy.DecideTool(ctx, pdp.ToolInput{
 			Client: actor.Client, Profile: string(f.Profile), Depth: f.Depth,
-			Tool: op.Tool, Schema: op.Schema, Destination: op.Target, LocalRevision: f.Revision,
+			Tool: op.Tool, Schema: op.Schema, Destination: destination, LocalRevision: f.Revision,
 		})
 		if err != nil {
 			return session.ToolGate{}, session.ErrToolUnavailable
@@ -93,10 +98,11 @@ func (s *Service) review(ctx context.Context, f session.ToolFacts, op Operation,
 	labels := approval.ToolReview{
 		Context: approval.ToolContext{
 			NodePath: strings.Join(path, "/"), LocalRevision: f.Revision, ExternalRevision: result.Revision,
+			A2AAgent: f.Turn.A2A.AgentID, A2APolicySHA256: f.Turn.A2A.PolicySHA256,
 			MCPServer: f.Turn.MCP.RegistrationID, MCPRevision: f.Turn.MCP.Revision,
 		},
 		Issuer: actor.Issuer, Subject: actor.Subject, Runner: actor.Runner, Client: actor.Client,
-		Profile: string(f.Profile), Tool: op.Tool, Resource: resource, Target: op.Target, OperationID: op.OperationID,
+		Profile: string(f.Profile), Tool: op.Tool, Resource: resource, Target: destination, OperationID: op.OperationID,
 	}
 	return session.ToolGate{ID: id, Required: true, Binding: binding,
 		Cancel: func(handle string) { s.Queue.CancelTool(handle, binding) },
