@@ -1,0 +1,2 @@
+{"jsonrpc":"2.0","id":"unknown-1","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"elida-m0","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}},"name":"other","arguments":{"id":"dependency-01"}}}
+{"jsonrpc":"2.0","id":"unknown-1","error":{"code":-32602,"message":"Unknown tool"}}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"elida/internal/approval"
 	"elida/internal/session"
@@ -44,6 +45,47 @@ func tools(w http.ResponseWriter, r *http.Request, service toolauth.Service, run
 		if err == nil {
 			d.Binding = q.Binding()
 			reply = d
+		}
+	case r.Method == "POST" && (r.URL.Path == "/v1/tool-operations/a2a-watch" || r.URL.Path == "/v1/tool-operations/a2a-deliver"):
+		var q session.A2ADispatch
+		if len(r.Header.Values(approval.Header)) != 0 || !decode(&q) || !toolauth.ValidOperationID(q.OperationID) {
+			http.Error(w, "invalid A2A operation", 400)
+			return
+		}
+		if r.URL.Path == "/v1/tool-operations/a2a-deliver" {
+			err = runs.AllowA2ADelivery(r.Context(), p, q)
+			if err == nil {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			break
+		}
+		var revoked <-chan struct{}
+		var until time.Time
+		revoked, until, err = runs.WatchA2A(r.Context(), p, q)
+		if err == nil {
+			w.Header().Set("X-Elida-Operation-ID", q.OperationID)
+			w.Header().Set("Content-Type", "application/octet-stream")
+			if http.NewResponseController(w).Flush() != nil {
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-revoked:
+			case <-time.After(time.Until(until)):
+			}
+			return
+		}
+	case r.Method == "POST" && r.URL.Path == "/v1/tool-operations/a2a-task":
+		var update session.A2ATaskUpdate
+		if len(r.Header.Values(approval.Header)) != 0 || !decode(&update) || !toolauth.ValidOperationID(update.OperationID) {
+			http.Error(w, "invalid task observation", 400)
+			return
+		}
+		err = runs.ObserveA2ATask(p, update)
+		if err == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
 		}
 	case r.Method == "POST" && r.URL.Path == "/v1/tool-operations/receipt":
 		var receipt toolauth.Receipt

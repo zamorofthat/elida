@@ -206,6 +206,10 @@ var ErrFull = errors.New("approval queue full")
 
 // ToolContext shows the bounded root-to-worker path and policy versions.
 type ToolContext struct {
+	A2AAgent         string `json:"a2a_agent,omitempty"`
+	A2APolicySHA256  string `json:"a2a_policy_sha256,omitempty"`
+	MCPServer        string `json:"mcp_server,omitempty"`
+	MCPRevision      uint64 `json:"mcp_revision,omitzero"`
 	NodePath         string `json:"node_path"`
 	LocalRevision    uint64 `json:"local_revision"`
 	ExternalRevision string `json:"external_revision,omitempty"`
