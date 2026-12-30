@@ -307,6 +307,8 @@ func (r *Registry) storeFailed(operation string, err error) bool {
 		return false
 	}
 	r.storageErrors.Add(1)
+	// Store errors can quote private paths or instruction text. Keep the
+	// operation and error type for diagnosis without logging the message.
 	slog.Error("instruction history storage failure", "operation", operation, "error_type", fmt.Sprintf("%T", err))
 	return true
 }

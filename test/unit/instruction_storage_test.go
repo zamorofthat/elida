@@ -3,6 +3,7 @@ package unit
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +33,7 @@ type failedInstructionRead struct {
 }
 
 func (failedInstructionRead) GetInstructionFile(string) (*instruction.Record, error) {
-	return nil, errors.New("injected lookup failure")
+	return nil, errors.New("read /private/AGENTS.md: synthetic-secret")
 }
 
 func TestInstructionLookupFailurePreservesHistory(t *testing.T) {
@@ -46,12 +47,20 @@ func TestInstructionLookupFailurePreservesHistory(t *testing.T) {
 	if err := store.SaveInstructionFile(original); err != nil {
 		t.Fatal(err)
 	}
+	logs := captureSlog(t)
 	reg := instruction.NewRegistry(nil, failedInstructionRead{instructionstore.NewSQLiteAdapter(store)}, 2)
 	reg.Check("later", &instruction.InstructionFile{
 		Hash: original.Hash, Type: instruction.FileTypeClaudeMD, Confidence: instruction.ConfidenceHigh,
 		SourcePath: "/second/CLAUDE.md", Content: "synthetic file",
 	})
 	reg.Stop()
+	out := logs.String()
+	if !strings.Contains(out, "operation=lookup_file") || !strings.Contains(out, "error_type=") {
+		t.Fatal("missing storage lookup diagnostics")
+	}
+	if strings.Contains(out, "/private/AGENTS.md") || strings.Contains(out, "synthetic-secret") {
+		t.Fatal("storage diagnostics included private error text")
+	}
 	if st := reg.Stats(); st.StorageErrors != 1 || st.DroppedJobs != 0 {
 		t.Fatalf("want one failed lookup: %+v", st)
 	}
