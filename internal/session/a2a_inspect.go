@@ -12,6 +12,7 @@ type A2AOperationView struct {
 	NodeID           NodeID         `json:"node_id"`
 	BranchClosed     bool           `json:"branch_closed"`
 	Authorization    string         `json:"authorization"`
+	Dispatch         string         `json:"dispatch"`
 	Receipt          string         `json:"receipt"`
 	DeliveryWithheld bool           `json:"delivery_withheld,omitempty"`
 	CancelRequest    string         `json:"cancel_request"`
@@ -31,6 +32,13 @@ func (j *agentJob) a2aOperations() []A2AOperationView {
 		v := A2AOperationView{
 			OperationRef: A2AOperationRef(id), NodeID: op.node.nodeID, BranchClosed: op.node.closed,
 			Authorization: op.state, Receipt: "unknown", Evidence: "missing", CancelRequest: "unsupported",
+		}
+		v.Dispatch = "unclaimed"
+		if g := op.a2a; g != nil && g.dispatchClaimed {
+			v.Dispatch = "claimed"
+			if g.disconnected != nil {
+				v.Dispatch = "released"
+			}
 		}
 		switch op.state {
 		case "committing":

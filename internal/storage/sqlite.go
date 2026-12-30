@@ -668,6 +668,8 @@ func (s *SQLiteStore) migrate() error {
 		"ALTER TABLE agent_events ADD COLUMN a2a_task_ref TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE agent_events ADD COLUMN a2a_context_ref TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE agent_events ADD COLUMN a2a_update INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE agent_events ADD COLUMN a2a_budget_limit INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE agent_events ADD COLUMN a2a_budget_used INTEGER NOT NULL DEFAULT 0",
 	} {
 		if _, err = s.db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 			return fmt.Errorf("adding tool operation evidence: %w", err)

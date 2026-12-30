@@ -24,7 +24,7 @@ import (
 )
 
 func TestA2AManagedDelegation(t *testing.T) {
-	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure", "kill-at-card", "kill-at-reply", "kill-stalled", "stream", "stream-kill"} {
+	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "dispatch-write-failure", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure", "kill-at-card", "kill-at-reply", "kill-stalled", "stream", "stream-kill"} {
 		t.Run(mode, func(t *testing.T) { exerciseDelegation(t, mode) })
 	}
 }
@@ -151,6 +151,11 @@ func exerciseDelegation(t *testing.T, mode string) {
 			t.Fatal(err)
 		}
 	}
+	if mode == "dispatch-write-failure" {
+		if _, err = f.history.DB().Exec(`CREATE TRIGGER block_dispatch BEFORE INSERT ON agent_events WHEN NEW.kind='a2a_dispatch_intent' BEGIN SELECT RAISE(ABORT,'offline'); END`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if mode == "task-write-failure" {
 		if _, err = f.history.DB().Exec(`CREATE TRIGGER block_task BEFORE INSERT ON agent_events WHEN NEW.kind='a2a_task' BEGIN SELECT RAISE(ABORT,'offline'); END`); err != nil {
 			t.Fatal(err)
@@ -244,7 +249,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 		if rec.OperationID != op.OperationID || !unknown && !withheld {
 			t.Fatal("delivered or inferred remote cancellation", err)
 		}
-	case "card-change", "kill-at-card":
+	case "card-change", "kill-at-card", "dispatch-write-failure":
 		wantCards = 1
 		if !errors.Is(err, toolrunner.ErrA2ANotSent) {
 			t.Fatal("message sent after discovery refusal", err)
@@ -282,6 +287,13 @@ func exerciseDelegation(t *testing.T, mode string) {
 	}
 	if cards.Load() != wantCards || posts.Load() != wantPosts || delivered.Load() != wantSuccess || f.reads.Load() != 0 {
 		t.Fatalf("cards %d posts %d delivered %d", cards.Load(), posts.Load(), delivered.Load())
+	}
+	var intents int32
+	err = f.history.DB().QueryRow(`SELECT count(*) FROM agent_events WHERE job_id=? AND operation_id=? AND node_id=? AND parent_id=?
+          AND kind='a2a_dispatch_intent' AND a2a_agent=? AND a2a_policy_sha256=? AND a2a_budget_limit=16 AND a2a_budget_used=1`,
+		op.JobID, op.OperationID, op.NodeID, f.nodes["root"], route.AgentID, route.PolicySHA256).Scan(&intents)
+	if err != nil || intents != wantPosts {
+		t.Fatal("dispatch intent count", intents, wantPosts, err)
 	}
 	var grants, success int32
 	err = f.history.DB().QueryRow(`SELECT count(*) FILTER(WHERE kind='read_authorized'), count(*) FILTER(WHERE kind='read_succeeded')

@@ -118,9 +118,14 @@ ELIDA charges a slot after the final policy and approval checks, before writing 
 The initiating OIDC operator or an administrator from the same issuer can inspect `a2a_operations` on the live run. Match each `node_id` to the run tree. The list is sorted by `operation_ref`, a digest of the job-scoped operation ID. Local and MCP runs omit the list.
 
 - `authorization` records the local decision. A grant alone leaves the receipt unknown.
+- `dispatch` starts as `unclaimed`. A `claimed` watch cannot be reused, even if its audit write fails. A `released` watch passed the post-write authority checks. The host can still lose that reply before it sends anything.
 - `receipt` and `delivery_withheld` describe a direct read. A remote task can report completion without supplying a direct result.
 - `task` shows the last acknowledged observation. For result evidence, `missing` means no receipt or task observation, `recorded` means a confirmed write and `unconfirmed` means a write is pending or failed. The previous confirmed task remains visible while a newer write is unconfirmed.
 - `branch_closed` describes local authority. The anonymous catalog profile reports `cancel_request` as `unsupported` because it cannot authenticate task ownership for cancellation. Only a reported task state of `TASK_STATE_CANCELED` indicates that the peer reported cancellation.
+
+SQLite records `a2a_dispatch_intent` before ELIDA releases a watch to the runner. The intent alone cannot establish that the remote agent received a message. A failed write prevents the send. A revocation or timeout during the write can leave an intent with no send.
+
+Each managed event records the reviewed agent and policy digest and the job's reservation count at that sequence in `a2a_budget_used` and `a2a_budget_limit`. A zero limit denotes unavailable budget evidence on older rows or an unrelated job.
 
 This live view expires with the job. It cannot restore authority after restart.
 

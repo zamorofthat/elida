@@ -55,6 +55,91 @@ func TestA2AWatch(t *testing.T) {
 	}
 }
 
+func TestA2ADispatchEvidence(t *testing.T) {
+	for _, mode := range []string{"normal", "offline", "expired", "kill", "disconnect"} {
+		t.Run(mode, func(t *testing.T) {
+			m, r, _, _, now := setupRead(t)
+			root, u := authorizedTask(t, m)
+			q := A2ADispatch{OperationID: u.OperationID, NodeID: u.NodeID, Route: u.Route}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			checkDispatch := func(want string) {
+				t.Helper()
+				view, ok := r.Inspect(root.JobID, "issuer", "operator", false)
+				if !ok || len(view.A2AOperations) != 1 || view.A2AOperations[0].Dispatch != want {
+					t.Fatalf("expected %s watch", want)
+				}
+			}
+			checkDispatch("unclaimed")
+			writes := 0
+			r.SetEventSink(func(events []AgentEvent) error {
+				for _, e := range events {
+					if e.Kind != "a2a_dispatch_intent" {
+						continue
+					}
+					writes++
+					checkDispatch("claimed")
+					if e.A2ABudget != (A2ABudget{Limit: 16, Used: 1}) {
+						t.Fatal("missing budget snapshot")
+					}
+					if e.JobID != root.JobID || e.NodeID != u.NodeID || e.OperationID != u.OperationID || e.A2APolicySHA256 != u.Route.PolicySHA256 || e.Reason != "catalog.read" {
+						t.Fatal("dispatch binding")
+					}
+					if err := r.AllowA2ADelivery(t.Context(), localRunner, q); err == nil {
+						t.Fatal("delivery during audit")
+					}
+					if _, _, err := r.WatchA2A(ctx, localRunner, q); !errors.Is(err, ErrToolConflict) {
+						t.Fatal("second watch during audit", err)
+					}
+					if err := r.ObserveA2ATask(localRunner, u); err == nil {
+						t.Fatal("task before release")
+					}
+					if err := r.RecordRead(localRunner, u.OperationID, ToolResult{Outcome: "succeeded"}); err == nil {
+						t.Fatal("receipt before release")
+					}
+					switch mode {
+					case "offline":
+						return errors.New("offline")
+					case "expired":
+						*now = now.Add(3 * time.Second)
+					case "kill":
+						if !m.Kill(NamedSessionID("dev", root.JobID+".stock", "")) {
+							t.Fatal("kill")
+						}
+					case "disconnect":
+						cancel()
+					}
+				}
+				return nil
+			})
+			done, until, err := r.WatchA2A(ctx, localRunner, q)
+			if writes != 1 {
+				t.Fatalf("dispatch intent writes %d, want 1", writes)
+			}
+			if mode == "normal" {
+				checkDispatch("released")
+				if err != nil || done == nil || until.IsZero() || r.AllowA2ADelivery(ctx, localRunner, q) != nil {
+					t.Fatal("confirmed dispatch", err)
+				}
+				return
+			}
+			checkDispatch("claimed")
+			if err == nil || done != nil || !until.IsZero() {
+				t.Fatal("granted after interrupted write")
+			}
+			if mode == "offline" && !errors.Is(err, ErrToolUnavailable) {
+				t.Fatal("incorrect storage failure", err)
+			}
+			if _, _, err = r.WatchA2A(t.Context(), localRunner, q); err == nil || writes != 1 {
+				t.Fatal("reopened consumed watch")
+			}
+			if err = r.AllowA2ADelivery(t.Context(), localRunner, q); err == nil {
+				t.Fatal("delivery after failed release")
+			}
+		})
+	}
+}
+
 func TestA2AWatchSubtree(t *testing.T) {
 	m, r, _, _, now := setupRead(t)
 	root, req := a2aReader(t, m, now.Add(time.Minute))

@@ -46,8 +46,6 @@ func (r *AgentRuns) operationEvent(j *agentJob, op *toolOperation, id, kind, rea
 	e.OperationID = id
 	e.MCPServer = j.initiator.MCPCatalog.ServerID
 	e.MCPRevision = j.initiator.MCPCatalog.Revision
-	e.A2AAgent = j.initiator.A2ACatalog.AgentID
-	e.A2APolicySHA256 = j.initiator.A2ACatalog.PolicySHA256
 	if op.tool == "draft.create" {
 		e.RunnerRef = RunnerScope(j.initiator.Runner, j.initiator.Client)
 	}
@@ -383,7 +381,7 @@ func (r *AgentRuns) RecordRead(p RunnerPrincipal, id string, result ToolResult) 
 		r.unlock()
 		return ErrToolDenied
 	}
-	if op.task != nil {
+	if op.task != nil || op.a2a.dispatchBlocked() {
 		r.unlock()
 		return ErrToolConflict
 	}

@@ -153,6 +153,7 @@ type AgentEvent struct {
 	A2ATaskRef               string
 	A2AContextRef            string
 	A2AUpdate                uint32
+	A2ABudget                A2ABudget
 	DeliveryWithheld         bool
 }
 
@@ -171,6 +172,11 @@ func (r *AgentRuns) newEvent(j *agentJob, n *agentNode, kind, reason string) Age
 	event := AgentEvent{
 		JobID: j.id, RootID: j.nodeID, NodeID: n.nodeID, Profile: n.profile,
 		Sequence: j.sequence, Revision: n.revision, At: r.now().UTC(), Kind: kind, Reason: reason,
+	}
+	if route := j.initiator.A2ACatalog; !route.IsZero() {
+		event.A2AAgent = route.AgentID
+		event.A2APolicySHA256 = route.PolicySHA256
+		event.A2ABudget = A2ABudget{Limit: maxA2AReservations, Used: j.a2aReservations}
 	}
 	if profileScope(n.profile) == 0 {
 		event.Profile = "custom"

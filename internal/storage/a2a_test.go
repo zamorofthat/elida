@@ -27,6 +27,7 @@ func TestA2AHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := session.AgentEvent{JobID: "new", Sequence: 1, NodeID: "leaf", RootID: "root", ParentID: "parent", Profile: "reader", Kind: "read_authorized", Reason: "catalog.read", OperationID: "op", A2AAgent: "stock", A2APolicySHA256: strings.Repeat("a", 64)}
+	event.A2ABudget = session.A2ABudget{Limit: 16, Used: 3}
 	remote := event
 	remote.JobID, remote.Kind, remote.Reason = "remote", "a2a_task", "TASK_STATE_WORKING"
 	remote.A2ATaskRef, remote.A2AContextRef, remote.A2AUpdate = strings.Repeat("b", 64), strings.Repeat("c", 64), 2
@@ -52,6 +53,11 @@ func TestA2AHistory(t *testing.T) {
 	for _, want := range []session.AgentEvent{{JobID: "old"}, event, remote} {
 		var task, contextRef string
 		var update uint32
+		var budget session.A2ABudget
+		err = s.db.QueryRow("SELECT a2a_budget_limit,a2a_budget_used FROM agent_events WHERE job_id=?", want.JobID).Scan(&budget.Limit, &budget.Used)
+		if err != nil || budget != want.A2ABudget {
+			t.Fatal("budget changed across restart", want.JobID, err)
+		}
 		err = s.db.QueryRow("SELECT a2a_task_ref,a2a_context_ref,a2a_update FROM agent_events WHERE job_id=?", want.JobID).Scan(&task, &contextRef, &update)
 		if err != nil || task != want.A2ATaskRef || contextRef != want.A2AContextRef || update != want.A2AUpdate {
 			t.Fatal("task references changed across restart", want.JobID, err)

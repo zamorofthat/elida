@@ -67,7 +67,7 @@ func (r *AgentRuns) ObserveA2ATask(p RunnerPrincipal, u A2ATaskUpdate) error {
 		r.unlock()
 		return ErrToolDenied
 	}
-	if op.state != "authorized" || op.writing != nil || op.a2a != nil && op.a2a.deliveryClaimed {
+	if op.state != "authorized" || op.writing != nil || op.a2a.dispatchBlocked() || op.a2a != nil && op.a2a.deliveryClaimed {
 		r.unlock()
 		return ErrToolConflict
 	}
