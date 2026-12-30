@@ -2,11 +2,17 @@ package cli
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestA2ADiscoverCLI(t *testing.T) {
+func TestA2ACLI(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private.json")
+	if err := os.WriteFile(path, []byte(`{"enabled": false, "unexpected": "private"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		args []string
 		code int
@@ -14,6 +20,10 @@ func TestA2ADiscoverCLI(t *testing.T) {
 		{[]string{"a2a", "--help"}, 0},
 		{[]string{"a2a", "discover", "--help"}, 0},
 		{[]string{"a2a"}, 2},
+		{[]string{"a2a", "check", "--help"}, 0},
+		{[]string{"a2a", "check"}, 2},
+		{[]string{"a2a", "check", path}, 1},
+		{[]string{"a2a", "check", path + ".missing"}, 1},
 		{[]string{"a2a", "send", "private"}, 2},
 		{[]string{"a2a", "discover", "JSONRPC", "https://private@example.org"}, 1},
 		{[]string{"a2a", "discover", "GRPC", "https://example.org"}, 1},
