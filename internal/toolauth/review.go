@@ -91,8 +91,11 @@ func (s *Service) review(ctx context.Context, f session.ToolFacts, op Operation,
 		}
 	}
 	labels := approval.ToolReview{
-		Context: approval.ToolContext{NodePath: strings.Join(path, "/"), LocalRevision: f.Revision, ExternalRevision: result.Revision},
-		Issuer:  actor.Issuer, Subject: actor.Subject, Runner: actor.Runner, Client: actor.Client,
+		Context: approval.ToolContext{
+			NodePath: strings.Join(path, "/"), LocalRevision: f.Revision, ExternalRevision: result.Revision,
+			MCPServer: f.Turn.MCP.RegistrationID, MCPRevision: f.Turn.MCP.Revision,
+		},
+		Issuer: actor.Issuer, Subject: actor.Subject, Runner: actor.Runner, Client: actor.Client,
 		Profile: string(f.Profile), Tool: op.Tool, Resource: resource, Target: op.Target, OperationID: op.OperationID,
 	}
 	return session.ToolGate{ID: id, Required: true, Binding: binding,
