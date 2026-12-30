@@ -1,16 +1,18 @@
 //go:build darwin || linux
 
 // Package mcpstdio verifies one local catalog over a private stdio connection.
-// It has no tool execution or general JSON-RPC interface.
+// Its only tool operation is the fixed v1 catalog read.
 package mcpstdio
 
 import (
 	"bufio"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"elida/internal/mcpcatalog"
@@ -30,6 +32,9 @@ type Client struct {
 	stop    context.CancelFunc
 	done    chan struct{}
 	binding mcpcatalog.Binding
+	mu      sync.Mutex
+	input   io.Writer
+	active  *exchange
 }
 
 func (c *Client) Binding() mcpcatalog.Binding {
@@ -111,17 +116,28 @@ func start(ctx context.Context, stop context.CancelFunc, cfg Config) (*Client, e
 	c := &Client{ctx: ctx, stop: stop, done: make(chan struct{}), binding: cfg.Registration.NewBinding()}
 	go func() {
 		_ = cmd.Wait()
+		// Exit ends the generation immediately. A complete last reply may
+		// still be buffered in the pipe. Let its owner drain it, bounded
+		// even if a descendant retained a copy of the write descriptor.
 		stop()
-		_ = output.Close()
+		c.mu.Lock()
+		pending := c.active != nil
+		c.mu.Unlock()
+		if !pending || output.SetReadDeadline(time.Now().Add(resultBudget)) != nil {
+			_ = output.Close()
+		}
 		close(c.done)
 	}()
 	reader := bufio.NewReaderSize(output, maxFrame+1)
 	if discover(input, reader) != nil {
+		_ = output.Close()
 		c.Close()
 		return nil, errDiscovery
 	}
-	// No RPC remains outstanding. Any further data (including a list-change
-	// notification) or EOF invalidates this discovery-only connection.
-	go func() { _, _ = reader.ReadByte(); stop() }()
+	c.input = input
+	go func() {
+		defer func() { _ = output.Close() }()
+		c.watch(reader)
+	}()
 	return c, nil
 }
