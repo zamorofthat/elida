@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -23,6 +24,8 @@ var (
 	ErrA2AAuthorizationUnknown = errors.New("A2A authorization unknown")
 	ErrA2ANotSent              = errors.New("A2A read not sent after authorization")
 	ErrA2AUnknown              = errors.New("A2A remote outcome unknown")
+	ErrA2ATaskObserved         = errors.New("A2A task recorded without a catalog result")
+	ErrA2ATaskUnconfirmed      = errors.New("A2A task evidence unconfirmed")
 )
 
 // A2AReaderConfig stays with the trusted host. Policy must return a fresh,
@@ -82,20 +85,23 @@ func (a *a2aReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 	if err != nil || !a.route.MatchesPolicy(raw) || send.Err() != nil || !time.Now().Before(deadline) {
 		return unconfirmedA2A(op, ErrA2ANotSent)
 	}
-	status, err := a.send(send, target)
+	reply, err := a.send(send, target)
 	if err != nil {
 		return unconfirmedA2A(op, err)
 	}
+	if reply.task != nil {
+		return unconfirmedA2A(op, r.reportA2ATask(ctx, op, *reply.task))
+	}
 	rec := toolauth.Receipt{OperationID: op.OperationID, Outcome: "succeeded", DeliveryWithheld: send.Err() != nil}
 	if !rec.DeliveryWithheld {
-		a.deliver(status)
+		a.deliver(reply.status)
 	}
 	return r.reportOutcome(ctx, rec, nil)
 }
 
 // The reviewed skill has a single fixed input. The fresh protocol ID is
 // unrelated to the job, worker, call, approval and operation identifiers.
-func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget) (string, error) {
+func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget) (catalogResult, error) {
 	id := rand.Text()
 	body := fmt.Sprintf(`{"message":{"messageId":%q,"role":"ROLE_USER","parts":[{"mediaType":"application/json","data":{"id":"dependency-01"}}]},"configuration":{"acceptedOutputModes":["application/json"]}}`, id)
 	endpoint := target.Endpoint
@@ -105,11 +111,11 @@ func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget) (string,
 	case "JSONRPC":
 		body = fmt.Sprintf(`{"jsonrpc":"2.0","method":"SendMessage","id":%q,"params":%s}`, id, body)
 	default:
-		return "", ErrA2ANotSent
+		return catalogResult{}, ErrA2ANotSent
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(body))
 	if err != nil || ctx.Err() != nil {
-		return "", ErrA2ANotSent
+		return catalogResult{}, ErrA2ANotSent
 	}
 	req.GetBody = nil
 	req.Header.Set("A2A-Version", "1.0")
@@ -123,22 +129,54 @@ func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget) (string,
 	// cannot establish whether the remote operation ran.
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
-		return "", ErrA2AUnknown
+		return catalogResult{}, ErrA2AUnknown
 	}
 	defer func() { _ = resp.Body.Close() }()
 	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if resp.StatusCode != 200 || err != nil || media != "application/json" || len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 {
-		return "", ErrA2AUnknown
+		return catalogResult{}, ErrA2AUnknown
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, toolauth.MaxBody+1))
 	if err != nil || len(data) > toolauth.MaxBody {
-		return "", ErrA2AUnknown
+		return catalogResult{}, ErrA2AUnknown
 	}
 	return catalogReply(data, target.Binding, id)
 }
 
-type directReply struct {
-	Message struct {
+type catalogResult struct {
+	status string
+	task   *remoteTask
+}
+
+type responseEnvelope struct {
+	Message jsontext.Value `json:"message"`
+	Task    jsontext.Value `json:"task"`
+}
+
+// Only a direct, single-part reply can deliver a result to the worker.
+func catalogReply(data []byte, binding, id string) (catalogResult, error) {
+	var result responseEnvelope
+	if binding == "JSONRPC" {
+		var rpc struct {
+			Version string           `json:"jsonrpc"`
+			ID      string           `json:"id"`
+			Result  responseEnvelope `json:"result"`
+		}
+		if json.Unmarshal(data, &rpc, json.RejectUnknownMembers(true)) != nil || rpc.Version != "2.0" || rpc.ID != id {
+			return catalogResult{}, ErrA2AUnknown
+		}
+		result = rpc.Result
+	} else if json.Unmarshal(data, &result, json.RejectUnknownMembers(true)) != nil {
+		return catalogResult{}, ErrA2AUnknown
+	}
+	if result.Task != nil {
+		if result.Message != nil {
+			return catalogResult{}, ErrA2AUnknown
+		}
+		task, err := parseTask(result.Task)
+		return catalogResult{task: task}, err
+	}
+	var msg struct {
 		ID    string `json:"messageId"`
 		Role  string `json:"role"`
 		Parts []struct {
@@ -147,33 +185,16 @@ type directReply struct {
 				Status string `json:"status"`
 			} `json:"data"`
 		} `json:"parts"`
-	} `json:"message"`
-}
-
-// Only immediate, single-part replies can confirm this read. A task or
-// supplementary content needs separate tracking and cannot reach the worker.
-func catalogReply(data []byte, binding, id string) (string, error) {
-	var result directReply
-	if binding == "JSONRPC" {
-		var rpc struct {
-			Version string      `json:"jsonrpc"`
-			ID      string      `json:"id"`
-			Result  directReply `json:"result"`
-		}
-		if json.Unmarshal(data, &rpc, json.RejectUnknownMembers(true)) != nil || rpc.Version != "2.0" || rpc.ID != id {
-			return "", ErrA2AUnknown
-		}
-		result = rpc.Result
-	} else if json.Unmarshal(data, &result, json.RejectUnknownMembers(true)) != nil {
-		return "", ErrA2AUnknown
 	}
-	msg := result.Message
+	if json.Unmarshal(result.Message, &msg, json.RejectUnknownMembers(true)) != nil {
+		return catalogResult{}, ErrA2AUnknown
+	}
 	if msg.Role != "ROLE_AGENT" || strings.TrimSpace(msg.ID) == "" || len(msg.ID) > 128 || len(msg.Parts) != 1 || msg.Parts[0].Media != "application/json" {
-		return "", ErrA2AUnknown
+		return catalogResult{}, ErrA2AUnknown
 	}
 	status := msg.Parts[0].Data.Status
 	if status != "available" && status != "unavailable" {
-		return "", ErrA2AUnknown
+		return catalogResult{}, ErrA2AUnknown
 	}
-	return status, nil
+	return catalogResult{status: status}, nil
 }

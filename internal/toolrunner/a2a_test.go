@@ -59,9 +59,35 @@ func TestA2AReaderRequirements(t *testing.T) {
 	}
 }
 
+func TestA2ATaskEnvelope(t *testing.T) {
+	const valid = `{"task":{"id":"t","status":{"state":"TASK_STATE_SUBMITTED"}}}`
+	got, err := catalogReply([]byte(valid), "HTTP+JSON", "local")
+	if err != nil || got.task == nil || got.task.id != "t" || got.task.contextID != "" || got.status != "" {
+		t.Fatal("initial task without context", err)
+	}
+	for _, body := range []string{
+		`{}`, `{"task":null}`, `{"message":null,` + valid[1:],
+		`{"task":{"id":"t","status":{"state":"TASK_STATE_UNSPECIFIED"}}}`,
+		`{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED","state":"TASK_STATE_WORKING"}}}`,
+		`{"task":{"id":"t","contextId":null,"status":{"state":"TASK_STATE_WORKING"}}}`,
+		`{"task":{"id":"t","contextId":"","status":{"state":"TASK_STATE_WORKING"}}}`,
+		`{"task":{"id":"t","contextId":42,"status":{"state":"TASK_STATE_WORKING"}}}`,
+		`{"task":{"id":"t","operation_id":"other","status":{"state":"TASK_STATE_WORKING"}}}`,
+		`{"task":{"id":"t","status":{"state":"TASK_STATE_WORKING"}},"task":null}`,
+	} {
+		if result, err := catalogReply([]byte(body), "HTTP+JSON", "local"); !errors.Is(err, ErrA2AUnknown) || result.task != nil || result.status != "" {
+			t.Fatalf("accepted %s", body)
+		}
+	}
+	rpc := `{"jsonrpc":"2.0","id":"unrelated","result":` + valid + `}`
+	if _, err := catalogReply([]byte(rpc), "JSONRPC", "local"); !errors.Is(err, ErrA2AUnknown) {
+		t.Fatal("unrelated RPC reply")
+	}
+}
+
 func TestA2ACatalogAdapter(t *testing.T) {
 	for _, binding := range []string{"HTTP+JSON", "JSONRPC"} {
-		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "extra", "oversize", "redirect", "error", "lost-receipt"} {
+		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "task-accepted", "task-unconfirmed", "mixed", "task-null", "extra", "oversize", "redirect", "error", "lost-receipt"} {
 			t.Run(binding+"/"+mode, func(t *testing.T) {
 				runA2ACatalog(t, binding, mode)
 			})
@@ -72,6 +98,7 @@ func TestA2ACatalogAdapter(t *testing.T) {
 func runA2ACatalog(t *testing.T, binding, mode string) {
 	t.Helper()
 	var cards, posts, forbidden, decisions, receipts, deliveries atomic.Int32
+	var observations atomic.Int32
 	var revoked atomic.Bool
 	bad := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { forbidden.Add(1) }))
 	defer bad.Close()
@@ -145,6 +172,17 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 				until = time.Now().Add(-time.Second)
 			}
 			_ = json.MarshalWrite(w, toolauth.Decision{OperationID: req.Operation.OperationID, NodeID: req.Operation.NodeID, Decision: "allow", Binding: req.Binding(), ExpiresAt: until})
+		case "/v1/tool-operations/a2a-task":
+			observations.Add(1)
+			var q session.A2ATaskUpdate
+			if r.Method != "POST" || json.UnmarshalRead(r.Body, &q, json.RejectUnknownMembers(true)) != nil || !toolauth.ValidOperationID(q.OperationID) || q.NodeID == "" || q.Route != route || q.TaskID != "private-task" || q.ContextID != "private-context" || q.State != "TASK_STATE_WORKING" || q.Number != 1 {
+				t.Error("lost task identity")
+			}
+			if mode == "task-unconfirmed" {
+				w.WriteHeader(503)
+				return
+			}
+			w.WriteHeader(204)
 		case "/v1/tool-operations/receipt":
 			receipts.Add(1)
 			if mode == "lost-receipt" {
@@ -203,6 +241,19 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 	}
 	if (errors.Is(err, ErrA2AAuthorizationUnknown) || errors.Is(err, ErrA2AUnknown) || errors.Is(err, ErrA2ANotSent)) && (rec.OperationID != op.OperationID || rec.Outcome != "unknown") {
 		t.Fatal("lost operation reference on uncertain receipt", err)
+	}
+	if mode == "task-accepted" || mode == "task-unconfirmed" {
+		expected := ErrA2ATaskObserved
+		if mode == "task-unconfirmed" {
+			expected = ErrA2ATaskUnconfirmed
+		}
+		if !errors.Is(err, expected) || observations.Load() != 1 || posts.Load() != 1 || receipts.Load() != 0 || deliveries.Load() != 0 || forbidden.Load() != 0 || rec.OperationID != op.OperationID || rec.Outcome != "unknown" {
+			t.Fatal("incorrect remote task observation", err)
+		}
+		return
+	}
+	if observations.Load() != 0 {
+		t.Fatal("unexpected task observation")
 	}
 	if forbidden.Load() != 0 {
 		t.Fatal("unreviewed destination reached")
@@ -297,6 +348,12 @@ func replyCatalog(t *testing.T, w http.ResponseWriter, r *http.Request, binding,
 		return
 	case "task":
 		result = `{"task":{"id":"private-task"}}`
+	case "task-accepted", "task-unconfirmed":
+		result = `{"task":{"id":"private-task","contextId":"private-context","status":{"state":"TASK_STATE_WORKING","message":{"parts":[{"text":"secret"}]}},"metadata":{"private":true}}}`
+	case "mixed":
+		result = `{"task":{"id":"private-task","status":{"state":"TASK_STATE_COMPLETED"}},` + result[1:]
+	case "task-null":
+		result = `{"task":null,` + result[1:]
 	case "wrong-id":
 		if binding == "JSONRPC" {
 			rpc.ID = "foreign"

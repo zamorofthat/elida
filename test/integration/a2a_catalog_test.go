@@ -24,7 +24,7 @@ import (
 )
 
 func TestA2AManagedDelegation(t *testing.T) {
-	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "remote-unknown", "card-change", "lost-grant"} {
+	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure"} {
 		t.Run(mode, func(t *testing.T) { exerciseDelegation(t, mode) })
 	}
 }
@@ -59,6 +59,10 @@ func exerciseDelegation(t *testing.T, mode string) {
 		}
 		if r.Method != "POST" || r.RequestURI != "/agent" || json.UnmarshalRead(r.Body, &rpc) != nil || rpc.Method != "SendMessage" || rpc.ID == "" {
 			t.Error("unexpected remote message")
+			return
+		}
+		if mode == "task" || mode == "task-write-failure" {
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"task":{"id":"private-task","contextId":"private-conversation","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"private","parts":[{"text":"private output"}]}]}}}`, rpc.ID)
 			return
 		}
 		if mode == "remote-unknown" {
@@ -109,6 +113,11 @@ func exerciseDelegation(t *testing.T, mode string) {
 			t.Fatal(err)
 		}
 	}
+	if mode == "task-write-failure" {
+		if _, err = f.history.DB().Exec(`CREATE TRIGGER block_task BEFORE INSERT ON agent_events WHEN NEW.kind='a2a_task' BEGIN SELECT RAISE(ABORT,'offline'); END`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	rec, err := runner.Dispatch(t.Context(), op)
 	if access == catalogReview {
 		var pending *toolrunner.PendingReview
@@ -130,6 +139,26 @@ func exerciseDelegation(t *testing.T, mode string) {
 		wantCards, wantPosts, wantSuccess = 1, 1, 1
 		if err != nil || rec.Outcome != "succeeded" {
 			t.Fatal("confirmed receipt", err)
+		}
+	case "task", "task-write-failure":
+		wantCards, wantPosts = 1, 1
+		observed, lookupErr := f.runs.A2ATaskStatus(session.RunnerPrincipal{Runner: "local"}, op.OperationID)
+		if rec.OperationID != op.OperationID || rec.Outcome != "unknown" {
+			t.Fatal("task reported as direct delivery")
+		}
+		if mode == "task-write-failure" {
+			if !errors.Is(err, toolrunner.ErrA2ATaskUnconfirmed) || !errors.Is(lookupErr, session.ErrToolUnavailable) {
+				t.Fatal("missing history acknowledged", err, lookupErr)
+			}
+			break
+		}
+		if !errors.Is(err, toolrunner.ErrA2ATaskObserved) || lookupErr != nil || observed.Number != 1 || observed.State != "TASK_STATE_COMPLETED" || len(observed.TaskRef) != 64 || len(observed.ContextRef) != 64 {
+			t.Fatal("missing task", err, lookupErr)
+		}
+		var n int
+		err = f.history.DB().QueryRow(`SELECT count(*) FROM agent_events WHERE job_id=? AND parent_id=? AND node_id=? AND operation_id=? AND kind='a2a_task' AND reason=? AND a2a_task_ref=? AND a2a_context_ref=? AND a2a_update=1 AND a2a_policy_sha256=?`, op.JobID, f.nodes["root"], op.NodeID, op.OperationID, string(observed.State), observed.TaskRef, observed.ContextRef, route.PolicySHA256).Scan(&n)
+		if err != nil || n != 1 {
+			t.Fatal("incorrect task evidence", n, err)
 		}
 	case "card-change":
 		wantCards = 1
