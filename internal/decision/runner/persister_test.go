@@ -61,6 +61,31 @@ func (jobs *captureJobs) AssessCandidates(_ context.Context, req scheduler.Reque
 	return decision.Assessment{Coverage: decision.Coverage{EligibleWindows: 1, QueuedAsync: 1}}, nil
 }
 
+func TestAssessRequest_RebindBeforeClaim(t *testing.T) {
+	r := persisterRunner(t, config.DecisionModeShadow, nil)
+	var jobs captureJobs
+	r.assessor = &jobs
+	sess := lifecycleSession("before-claim")
+	// Risk lookup runs after binding, before the first eligible message.
+	var nextKey string
+	r.cfg.RiskLookup = func(string) (float64, string) {
+		if nextKey == "" {
+			r.Unbind(sess)
+			nextKey = r.Bind(sess)
+		}
+		return 0, ""
+	}
+	msgs := []Message{{Role: "tool", Content: "payload"}}
+	r.AssessRequest(t.Context(), sess, "before", msgs)
+	r.AssessRequest(t.Context(), sess, "after", msgs)
+	if len(jobs) != 2 {
+		t.Fatalf("old request claimed the new binding's message: queued %d jobs", len(jobs))
+	}
+	if jobs[0].BindingKey == "" || jobs[0].BindingKey == nextKey || jobs[1].BindingKey != nextKey {
+		t.Fatal("each job must carry the binding captured at request start")
+	}
+}
+
 func TestOnAsync_RebindKeepsItsOwnMessageClaim(t *testing.T) {
 	var calls atomic.Int32
 	var got atomic.Pointer[session.Session]
@@ -107,7 +132,8 @@ func TestOnAsync_UnboundJobCannotAdoptALaterBinding(t *testing.T) {
 	if len(jobs) != 1 || r.Bound(sess.ID) {
 		t.Fatal("expected one job submitted without a binding before resume")
 	}
-	if !sess.Resume() {
+	resumed := sess.Resume()
+	if !resumed {
 		t.Fatal("could not resume the killed session")
 	}
 	r.Bind(sess)

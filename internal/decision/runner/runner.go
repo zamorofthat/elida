@@ -1002,21 +1002,8 @@ func (b *boundSession) matches(sess *session.Session) bool {
 //
 // Bind returns the key for queued work, or an empty string if refused.
 func (r *Runner) Bind(sess *session.Session) string {
-	return r.bind(sess).key()
-}
-
-func (b *boundSession) key() string {
-	if b == nil {
-		return ""
-	}
-	return b.shadowKey
-}
-
-// bind returns the binding installed under boundMu. Looking up the ID again
-// after releasing the lock could give a request the next lifetime's claims.
-func (r *Runner) bind(sess *session.Session) *boundSession {
 	if sess == nil {
-		return nil
+		return ""
 	}
 	var forgetKey string
 	r.boundMu.Lock()
@@ -1027,7 +1014,7 @@ func (r *Runner) bind(sess *session.Session) *boundSession {
 	// comes) with its shadow correlation state.
 	if !sess.IsActive() {
 		r.boundMu.Unlock()
-		return nil
+		return ""
 	}
 	if b, ok := r.bound[sess.ID]; ok {
 		if !b.matches(sess) {
@@ -1041,7 +1028,7 @@ func (r *Runner) bind(sess *session.Session) *boundSession {
 		}
 		r.boundMu.Unlock()
 		r.forgetShadow(forgetKey)
-		return b
+		return b.shadowKey
 	}
 	if len(r.bound) >= MaxBoundSessions {
 		r.boundMu.Unlock()
@@ -1049,7 +1036,7 @@ func (r *Runner) bind(sess *session.Session) *boundSession {
 		r.logRateLimited(&r.lastRefuseLog, &r.refusedSinceLog,
 			"semantic session registry is full; new sessions are assessed without history and their async results are dropped",
 			"max_bound_sessions", MaxBoundSessions)
-		return nil
+		return ""
 	}
 	// A fresh binding gets a never-before-used lifecycle key, so no cleanup
 	// is needed for the new key. Any retired binding's key is forgotten only
@@ -1057,7 +1044,7 @@ func (r *Runner) bind(sess *session.Session) *boundSession {
 	b := r.newBoundSession(sess)
 	r.bound[sess.ID] = b
 	r.boundMu.Unlock()
-	return b
+	return b.shadowKey
 }
 
 // shadowKey is the stable instance portion of a shadow correlator binding
@@ -1186,12 +1173,23 @@ func (r *Runner) lookupSession(id string) *session.Session {
 	return nil
 }
 
+// bindingLocked keeps claims, settlement and delivery on the same lifetime,
+// even if the ID is rebound mid-request. The caller holds boundMu.
+func (r *Runner) bindingLocked(req *scheduler.Request) *boundSession {
+	b := r.bound[req.SessionID]
+	if b == nil || b.shadowKey != req.BindingKey {
+		return nil
+	}
+	return b
+}
+
 // claimMessage reports whether this session has not yet had the message
 // assessed, and marks it. A session missing from the registry has no
 // history to consult, so every message counts as new.
-func (r *Runner) claimMessage(b *boundSession, k msgKey) bool {
+func (r *Runner) claimMessage(req *scheduler.Request, k msgKey) bool {
 	r.boundMu.Lock()
 	defer r.boundMu.Unlock()
+	b := r.bindingLocked(req)
 	if b == nil {
 		return true
 	}
@@ -1199,9 +1197,10 @@ func (r *Runner) claimMessage(b *boundSession, k msgKey) bool {
 }
 
 // releaseMessage forgets a claim whose assessment produced nothing.
-func (r *Runner) releaseMessage(b *boundSession, k msgKey) {
+func (r *Runner) releaseMessage(req *scheduler.Request, k msgKey) {
 	r.boundMu.Lock()
 	defer r.boundMu.Unlock()
+	b := r.bindingLocked(req)
 	if b != nil {
 		b.assessed.remove(k)
 	}
@@ -1210,9 +1209,10 @@ func (r *Runner) releaseMessage(b *boundSession, k msgKey) {
 // openPending starts tracking a claimed message's settlement. It reports
 // false when the session is not bound or its pending set is full; the caller
 // then settles the message from the inline result alone.
-func (r *Runner) openPending(b *boundSession, k msgKey) bool {
+func (r *Runner) openPending(req *scheduler.Request, k msgKey) bool {
 	r.boundMu.Lock()
 	defer r.boundMu.Unlock()
+	b := r.bindingLocked(req)
 	if b == nil || len(b.pending) >= MaxAssessedPerSession {
 		return false
 	}
@@ -1222,9 +1222,10 @@ func (r *Runner) openPending(b *boundSession, k msgKey) bool {
 
 // closePending records what the request's own assessment of a message did:
 // whether anything was answered inline and how many async jobs it queued.
-func (r *Runner) closePending(b *boundSession, k msgKey, answered bool, queued int) {
+func (r *Runner) closePending(req *scheduler.Request, k msgKey, answered bool, queued int) {
 	r.boundMu.Lock()
 	defer r.boundMu.Unlock()
+	b := r.bindingLocked(req)
 	if b == nil {
 		return
 	}
@@ -1241,9 +1242,10 @@ func (r *Runner) closePending(b *boundSession, k msgKey, answered bool, queued i
 // asyncDelivered records one async job's terminal delivery for a message.
 // A delivery for a message not being tracked (settled already, or never
 // tracked) changes nothing.
-func (r *Runner) asyncDelivered(b *boundSession, k msgKey, answered bool) {
+func (r *Runner) asyncDelivered(req *scheduler.Request, k msgKey, answered bool) {
 	r.boundMu.Lock()
 	defer r.boundMu.Unlock()
+	b := r.bindingLocked(req)
 	if b == nil {
 		return
 	}
@@ -1345,9 +1347,14 @@ func (r *Runner) AssessRequest(ctx context.Context, sess *session.Session, reque
 	if len(eligible) == 0 && len(unanalyzable) == 0 {
 		return false
 	}
-	binding := r.bind(sess)
+	req := scheduler.Request{
+		SessionID:  sess.ID,
+		BindingKey: r.Bind(sess),
+		RequestID:  requestID,
+		Strict:     r.cfg.Strict,
+	}
 	for _, m := range unanalyzable {
-		if r.claimMessage(binding, msgKey{index: m.Index, sum: sha256.Sum256(nil)}) {
+		if r.claimMessage(&req, msgKey{index: m.Index, sum: sha256.Sum256(nil)}) {
 			r.countGap(GapUnsupportedBlock, int64(m.SkippedBlocks))
 		}
 	}
@@ -1355,8 +1362,8 @@ func (r *Runner) AssessRequest(ctx context.Context, sess *session.Session, reque
 		return false
 	}
 
-	elevated := isElevated(r.cfg.RiskLookup(sess.ID))
-	spent := &scheduler.Spend{}
+	req.Elevated = isElevated(r.cfg.RiskLookup(sess.ID))
+	req.Spent = &scheduler.Spend{}
 
 	// settled is what each assessed message's request-time work produced.
 	// Claims are settled only after the request's lowest-priority
@@ -1373,20 +1380,20 @@ func (r *Runner) AssessRequest(ctx context.Context, sess *session.Session, reque
 		if assessed >= MaxMessagesPerRequest || ctx.Err() != nil {
 			// Unclaimed, so a later request carrying it tries again; unless
 			// it was already assessed, in which case nothing is missing.
-			if r.alreadyClaimed(binding, k) {
+			if r.alreadyClaimed(&req, k) {
 				r.alreadyAssessed.Add(1)
 			} else {
 				notAssessed++
 			}
 			continue
 		}
-		if !r.claimMessage(binding, k) {
+		if !r.claimMessage(&req, k) {
 			r.alreadyAssessed.Add(1)
 			continue
 		}
 		assessed++
-		tracked := r.openPending(binding, k)
-		answered, queued, contributed := r.assessMessage(ctx, sess, binding, requestID, msg, elevated, spent, st)
+		tracked := r.openPending(&req, k)
+		answered, queued, contributed := r.assessMessage(ctx, sess, req, msg, st)
 		protect = protect || contributed
 		done = append(done, settled{k: k, tracked: tracked, answered: answered, queued: queued})
 	}
@@ -1395,7 +1402,7 @@ func (r *Runner) AssessRequest(ctx context.Context, sess *session.Session, reque
 	// capacity-denied window of the request.
 	if fl, ok := r.cfg.Scheduler.(deferredFlusher); ok {
 		var left int64
-		for _, o := range fl.FlushDeferred(spent) {
+		for _, o := range fl.FlushDeferred(req.Spent) {
 			k := msgKey{index: o.In.MessageIndex, sum: sha256.Sum256([]byte(o.In.Content))}
 			for i := range done {
 				if done[i].k == k {
@@ -1415,11 +1422,11 @@ func (r *Runner) AssessRequest(ctx context.Context, sess *session.Session, reque
 		case d.tracked:
 			// Settles now if nothing was queued, or once every queued job
 			// has been delivered (OnAsync); released if nothing answered.
-			r.closePending(binding, d.k, d.answered, d.queued)
+			r.closePending(&req, d.k, d.answered, d.queued)
 		case !d.answered && d.queued == 0:
 			// Untracked (pending set full): settle from what is known now.
 			// Unknown is never "already assessed".
-			r.releaseMessage(binding, d.k)
+			r.releaseMessage(&req, d.k)
 		}
 	}
 	if notAssessed > 0 {
@@ -1459,9 +1466,10 @@ func (r *Runner) Bound(sessionID string) bool {
 
 // alreadyClaimed reports whether the session's assessed set holds k, without
 // claiming it.
-func (r *Runner) alreadyClaimed(b *boundSession, k msgKey) bool {
+func (r *Runner) alreadyClaimed(req *scheduler.Request, k msgKey) bool {
 	r.boundMu.Lock()
 	defer r.boundMu.Unlock()
+	b := r.bindingLocked(req)
 	if b == nil {
 		return false
 	}
@@ -1473,7 +1481,7 @@ func (r *Runner) alreadyClaimed(b *boundSession, k msgKey) bool {
 // whether any window was answered inline, how many async jobs were queued
 // whose deliveries will reach OnAsync for this session, and whether an
 // ordinary (risk-contributing) violation was recorded from the inline result.
-func (r *Runner) assessMessage(ctx context.Context, sess *session.Session, binding *boundSession, requestID string, msg Message, elevated bool, spent *scheduler.Spend, st liveState) (answered bool, queued int, contributed bool) {
+func (r *Runner) assessMessage(ctx context.Context, sess *session.Session, req scheduler.Request, msg Message, st liveState) (answered bool, queued int, contributed bool) {
 	// Analysis-only preprocessing, inside the request deadline: the loop
 	// in AssessRequest checks the deadline before each message. Nothing
 	// here is forwarded.
@@ -1489,17 +1497,7 @@ func (r *Runner) assessMessage(ctx context.Context, sess *session.Session, bindi
 	var a decision.Assessment
 	var err error
 	if r.assessor != nil {
-		// Queue only the immutable key. A job must not retain a session's
-		// message history after Unbind.
-		req := scheduler.Request{
-			SessionID:  sess.ID,
-			BindingKey: binding.key(),
-			RequestID:  requestID,
-			Elevated:   elevated,
-			PreSignals: pre.Signals,
-			Strict:     r.cfg.Strict,
-			Spent:      spent,
-		}
+		req.PreSignals = pre.Signals
 		a, err = r.assessor.AssessCandidates(ctx, req, in, pre.Candidates(), r.cfg.Signals)
 	} else {
 		a, err = r.cfg.Scheduler.Assess(ctx, in, r.cfg.Signals)
@@ -1516,7 +1514,7 @@ func (r *Runner) assessMessage(ctx context.Context, sess *session.Session, bindi
 	if err != nil {
 		// The error type only: an error message could quote content.
 		slog.Debug("semantic assessment did not complete",
-			"session_id", sess.ID, "request_id", requestID,
+			"session_id", sess.ID, "request_id", req.RequestID,
 			"error_type", fmt.Sprintf("%T", err))
 		return false, 0, false
 	}
@@ -1525,7 +1523,7 @@ func (r *Runner) assessMessage(ctx context.Context, sess *session.Session, bindi
 		r.countGap(string(g.Reason), 1)
 		slog.Debug("semantic preprocessing coverage gap",
 			"session_id", sess.ID,
-			"request_id", requestID,
+			"request_id", req.RequestID,
 			"reason", g.Reason,
 			"transform", g.Transform,
 		)
@@ -1557,20 +1555,20 @@ func (r *Runner) assessMessage(ctx context.Context, sess *session.Session, bindi
 		}
 	}
 
-	contributed, _ = r.handle(sess, requestID, in, a, st)
+	contributed, _ = r.handle(sess, req.RequestID, in, a, st)
 	return answeredAny(a), a.Coverage.QueuedAsync, contributed
 }
 
 // asyncTarget resolves the current store copy only within the lifetime
 // that submitted the job. Resume can reuse both the ID and session pointer.
-func (r *Runner) asyncTarget(req scheduler.Request) (*boundSession, *session.Session) {
+func (r *Runner) asyncTarget(req *scheduler.Request) *session.Session {
 	r.boundMu.Lock()
 	defer r.boundMu.Unlock()
-	b := r.bound[req.SessionID]
-	if b == nil || req.BindingKey != b.shadowKey || !b.matches(b.sess) {
-		return nil, nil
+	b := r.bindingLocked(req)
+	if b == nil || !b.matches(b.sess) {
+		return nil
 	}
-	return b, b.sess
+	return b.sess
 }
 
 // OnAsync handles an async completion. It is the scheduler's OnAsync
@@ -1588,7 +1586,6 @@ func (r *Runner) asyncTarget(req scheduler.Request) (*boundSession, *session.Ses
 // claim is released so the next request carrying it assesses it again.
 func (r *Runner) OnAsync(req scheduler.Request, in decision.Input, a decision.Assessment) {
 	k := msgKey{index: in.MessageIndex, sum: sha256.Sum256([]byte(in.Content))}
-	binding, sess := r.asyncTarget(req)
 	// The mode in force at delivery, not at enqueue (see Reconfigure).
 	st := r.snapshot()
 	if st.effective == config.DecisionModeDisabled {
@@ -1600,10 +1597,11 @@ func (r *Runner) OnAsync(req scheduler.Request, in decision.Input, a decision.As
 			slog.Info("async semantic results dropped: the runner is disabled",
 				"consequence", "the dropped results are recorded nowhere; their messages are re-assessed after the runner is enabled again")
 		}
-		r.asyncDelivered(binding, k, false)
+		r.asyncDelivered(&req, k, false)
 		return
 	}
-	defer r.asyncDelivered(binding, k, answeredAny(a))
+	defer r.asyncDelivered(&req, k, answeredAny(a))
+	sess := r.asyncTarget(&req)
 	if sess == nil {
 		// The binding ended, was replaced, or was refused at
 		// MaxBoundSessions. The result has nowhere to land: count it, and
