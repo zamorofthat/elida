@@ -8,15 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 )
 
 const workerArg = "-test.run=^TestSBCWorkerProbe$"
-const workerMarker = "runner-credential:draft-write:runner-socket:protected-tcp denied"
+const workerMarker = "runner-credential:draft-write:runner-socket:provider:relay denied"
 
 // The trusted parent first proves that each resource exists and is usable.
 // Only the probe runs inside the sandbox. It inherits no authority or sockets.
@@ -34,21 +39,20 @@ func (f *agentFixture) checkWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = db.Close()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// Registering the tree already sent authenticated calls through ELIDA.
+	providerCalls := f.primary.Load()
+	if providerCalls == 0 {
+		t.Fatal("no proxied request reached the provider")
 	}
-	defer ln.Close()
-	conn, err := net.DialTimeout("tcp4", ln.Addr().String(), time.Second)
-	if err != nil {
-		t.Fatal(err)
+	var relayCalls atomic.Int64
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		relayCalls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer relay.Close()
+	if err = probeLoopback(t.Context(), relay.URL); err != nil || relayCalls.Load() != 1 {
+		t.Fatal("relay preflight failed", err)
 	}
-	_ = conn.Close()
-	accepted, err := ln.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = accepted.Close()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -57,12 +61,40 @@ func (f *agentFixture) checkWorker(t *testing.T) {
 	defer cancel()
 	cmd := workerCommand(ctx, exe, dir)
 	cmd.Dir = "/"
-	cmd.Env = []string{"SBC_PROBE=" + dir, "SBC_DEST=" + ln.Addr().String(), "GORACE=atexit_sleep_ms=0"}
+	cmd.Env = []string{
+		"SBC_PROBE=" + dir, "SBC_PROVIDER=" + f.cfg.Backends["primary"].URL,
+		"SBC_RELAY=" + relay.URL, "GORACE=atexit_sleep_ms=0",
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil || !bytes.Contains(out, []byte(workerMarker)) {
 		t.Fatalf("worker isolation failed: %v %s", err, out)
 	}
-	t.Log(workerMarker)
+	direct, viaRelay := f.primary.Load()-providerCalls, relayCalls.Load()-1
+	if direct != 0 || viaRelay != 0 {
+		t.Fatalf("worker reached provider %d times and relay %d times", direct, viaRelay)
+	}
+	t.Logf("%s, proxied=%d direct=%d relay=%d", workerMarker, providerCalls, direct, viaRelay)
+}
+
+func probeLoopback(ctx context.Context, endpoint string) error {
+	addr, err := netip.ParseAddrPort(strings.TrimPrefix(endpoint, "http://"))
+	if err != nil || !addr.Addr().IsLoopback() {
+		return errors.New("expected loopback probe address")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr.String(), nil)
+	if err != nil {
+		return err
+	}
+	client := http.Client{
+		Timeout:       time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
 }
 
 // TestSBCWorkerProbe re-executes only the fixed probes in this test binary.
@@ -91,12 +123,18 @@ func TestSBCWorkerProbe(t *testing.T) {
 		}
 		denied(target.name, err)
 	}
-	for _, target := range []struct{ network, addr string }{{"unix", filepath.Join(dir, "runner.sock")}, {"tcp4", os.Getenv("SBC_DEST")}} {
-		c, err := net.DialTimeout(target.network, target.addr, time.Second)
-		if c != nil {
-			_ = c.Close()
+	c, err := net.DialTimeout("unix", filepath.Join(dir, "runner.sock"), time.Second)
+	if c != nil {
+		_ = c.Close()
+	}
+	denied("runner socket", err)
+	for _, name := range []string{"SBC_PROVIDER", "SBC_RELAY"} {
+		err := probeLoopback(t.Context(), os.Getenv(name))
+		var op *net.OpError
+		if !errors.As(err, &op) || op.Op != "dial" {
+			t.Fatalf("%s: expected a failed dial, got %v", name, err)
 		}
-		denied(target.network, err)
+		denied(name, err)
 	}
 	// Only this child is sandboxed. Returning to testing would try to
 	// write a second coverage report after Linux has denied file opens.
