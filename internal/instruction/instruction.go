@@ -178,16 +178,10 @@ type Record struct {
 }
 
 // Redact prepares a history row for storage or display under the current policy.
-func (r *Record) Redact(red Redactor) {
-	if red == nil {
-		return
-	}
-	if toggle, ok := red.(interface{ IsEnabled() bool }); ok && !toggle.IsEnabled() {
-		return
-	}
-	r.Content = red.Redact(r.Content)
+func (r *Record) Redact(redact func(string) string) {
+	r.Content = redact(r.Content)
 	if r.Diff != "" {
-		r.Diff = red.Redact(r.Diff)
+		r.Diff = redact(r.Diff)
 	}
 
 	// A match can lack the surrounding label needed by a redaction pattern.

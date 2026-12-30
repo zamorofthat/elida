@@ -59,10 +59,14 @@ func TestInstructionScanRedaction(t *testing.T) {
 			}
 			check := func(record instruction.Record) {
 				t.Helper()
-				if record.Hash == "legacy" && record.Diff != tc.wantContent {
+				want := tc.wantContent
+				if record.Hash == "legacy" && tc.enabled {
+					want = "[REDACTED]"
+				}
+				if record.Hash == "legacy" && record.Diff != want {
 					t.Error("unexpected diff in legacy response")
 				}
-				if record.Content != tc.wantContent || len(record.ScanResults) != 1 {
+				if record.Content != want || len(record.ScanResults) != 1 {
 					t.Errorf("unexpected content or scan count for %s", record.Hash)
 					return
 				}
@@ -124,12 +128,35 @@ func TestInstructionScanRedactionHiddenEvidence(t *testing.T) {
 		{RuleName: instruction.RuleHiddenContent, Hidden: hidden},
 		{RuleName: "custom", MatchedText: "snippet"},
 	}}
-	row.Redact(&redaction.NoopRedactor{})
-	if row.ScanResults[1].MatchedText != "snippet" {
-		t.Fatal("no-op redaction removed evidence")
-	}
-	row.Redact(redaction.NewPatternRedactor())
+	row.Redact(redaction.NewPatternRedactor().Redact)
 	if row.ScanResults[0].Hidden != hidden || row.ScanResults[1].MatchedText != "" {
 		t.Fatal("expected hidden metadata and no excerpt")
+	}
+}
+
+func TestInstructionHistoryDoesNotExpandStoredMasks(t *testing.T) {
+	red, err := redaction.NewFromConfig(redaction.Config{
+		Enabled:        true,
+		CustomPatterns: []redaction.PatternConfig{{Name: "letters", Pattern: "[A-Za-z]", Replacement: "[REDACTED]"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newInstructionTestStore(t)
+	t.Cleanup(func() { _ = store.Close() })
+	reg := instruction.NewRegistry(nil, instructionstore.NewSQLiteAdapter(store), 4)
+	reg.SetRedactor(red)
+	reg.Check("session", &instruction.InstructionFile{Hash: "wide", Content: strings.Repeat("x", 1024)})
+	reg.Stop()
+	stored, err := store.GetInstructionFile("wide")
+	if err != nil || stored == nil || stored.Content != strings.Repeat("[REDACTED]", 1024) {
+		t.Fatal("expected one write-time substitution per input byte")
+	}
+	h, _ := newProvenanceControl(t, store, control.WithRedactor(red))
+	for _, path := range []string{"/control/instructions", "/control/instructions/wide"} {
+		code, body := getBody(h, http.MethodGet, path)
+		if code != http.StatusOK || !strings.Contains(string(body), `"content":"[REDACTED]"`) {
+			t.Errorf("%s: status %d, response %d bytes, stored content %d bytes", path, code, len(body), len(stored.Content))
+		}
 	}
 }

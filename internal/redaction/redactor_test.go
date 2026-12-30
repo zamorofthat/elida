@@ -137,3 +137,21 @@ func TestNewFromConfigThreadsRedactPrivateIPs(t *testing.T) {
 		t.Error("Enabled: false should produce a disabled redactor")
 	}
 }
+
+func TestRedactStoredHonorsValidation(t *testing.T) {
+	r := NewPatternRedactor()
+	const local = "private 127.0.0.1"
+	if r.RedactStored(local) != local {
+		t.Error("private IP unexpectedly hidden")
+	}
+	const mixed = local + " public 203.0.113.42"
+	if r.RedactStored(mixed) != "[REDACTED]" {
+		t.Error("a later matching IP was missed")
+	}
+	r.SetEnabled(false)
+	for _, disabled := range []Redactor{r, &NoopRedactor{}} {
+		if disabled.IsEnabled() || disabled.RedactStored(mixed) != mixed {
+			t.Error("disabled policy changed history")
+		}
+	}
+}

@@ -10,6 +10,8 @@ import (
 
 // Redactor handles redaction of sensitive data
 type Redactor interface {
+	IsEnabled() bool
+	RedactStored(content string) string
 	Redact(content string) string
 	// RedactBody redacts a request/response body while preserving JSON
 	// structure when the body is (or contains) JSON — see PatternRedactor.RedactBody.
@@ -391,6 +393,34 @@ func (r *PatternRedactor) Redact(content string) string {
 	return result
 }
 
+// RedactStored checks previously captured text against the current policy.
+// A custom replacement can match its own output. If the field still matches,
+// withhold the field instead of expanding or transforming a stored mask.
+func (r *PatternRedactor) RedactStored(content string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if !r.enabled || content == "" {
+		return content
+	}
+	for _, p := range r.patterns {
+		if p.MayMatch != nil && !p.MayMatch(content) {
+			continue
+		}
+		if p.Validate == nil {
+			if p.Regex.MatchString(content) {
+				return "[REDACTED]"
+			}
+			continue
+		}
+		for _, match := range p.Regex.FindAllString(content, -1) {
+			if p.Validate(match) {
+				return "[REDACTED]"
+			}
+		}
+	}
+	return content
+}
+
 // RedactMap redacts all string values in a map
 func (r *PatternRedactor) RedactMap(data map[string]interface{}) map[string]interface{} {
 	if !r.IsEnabled() {
@@ -464,6 +494,9 @@ type NoopRedactor struct{}
 
 // IsEnabled reports that this redactor leaves captured evidence intact.
 func (*NoopRedactor) IsEnabled() bool { return false }
+
+// RedactStored returns stored text unchanged.
+func (*NoopRedactor) RedactStored(content string) string { return content }
 
 // Redact returns the content unchanged
 func (r *NoopRedactor) Redact(content string) string {

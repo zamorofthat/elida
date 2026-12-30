@@ -799,8 +799,10 @@ severity and hidden-character counts. It leaves each scan result’s
 `matched_text` empty because the excerpt can omit context required by a
 redaction pattern. This applies to new SQLite rows and to both
 `GET /control/instructions` and `GET /control/instructions/{hash}`.
-The endpoints apply the current patterns to file content and diffs, including
-older rows. They do not rewrite the database. Protect existing history and
+The endpoints check content and diffs against the current policy, including
+older rows. A field that still matches is returned as `[REDACTED]` in full.
+This avoids applying custom replacements twice. Reads leave the database
+unchanged. Protect existing history and
 backups according to the policy in force when they were captured. Disabling
 redaction exposes any original excerpts still in those rows.
 

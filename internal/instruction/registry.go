@@ -8,6 +8,7 @@ import (
 
 // Redactor redacts sensitive content before persistence.
 type Redactor interface {
+	IsEnabled() bool
 	Redact(content string) string
 }
 
@@ -314,7 +315,9 @@ func (r *Registry) processJob(job asyncJob) {
 		LastSeen:     now,
 		SessionCount: 1,
 	}
-	record.Redact(red)
+	if red != nil && red.IsEnabled() {
+		record.Redact(red.Redact)
+	}
 
 	if r.store != nil {
 		if err := r.store.SaveInstructionFile(record); err != nil {
