@@ -1,8 +1,10 @@
 package instruction
 
 import (
+	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -69,13 +71,14 @@ type Event struct {
 type registryEntry struct {
 	status     ScanStatus
 	scanResult ScanResult
+	stored     atomic.Bool // true only after the worker has seen or saved the row
 }
 
 // jobKind says what an asyncJob asks the worker to write.
 type jobKind int
 
 const (
-	jobInstructionFile jobKind = iota // persist a newly registered file (Check)
+	jobInstructionFile jobKind = iota // register a file or count another observation
 	jobPathVersion                    // upsert a version row (Observe)
 	jobEvent                          // save a change event (Observe)
 )
@@ -85,7 +88,7 @@ type asyncJob struct {
 	kind      jobKind
 	sessionID string
 	file      InstructionFile
-	result    ScanResult
+	entry     *registryEntry
 	version   PathVersion
 	event     Event
 }
@@ -102,9 +105,11 @@ type Registry struct {
 	entries      map[string]*registryEntry
 	metadataOnly func(string) bool
 
-	jobCh    chan asyncJob
-	done     chan struct{}
-	stopOnce sync.Once
+	jobCh         chan asyncJob
+	done          chan struct{}
+	stopOnce      sync.Once
+	droppedJobs   atomic.Int64
+	storageErrors atomic.Int64
 
 	// sendMu guards closed and every send on jobCh: senders hold the read
 	// lock (sends never block), Stop takes the write lock to close the
@@ -170,11 +175,13 @@ func (r *Registry) enqueue(job asyncJob, hash string) {
 	r.sendMu.RLock()
 	defer r.sendMu.RUnlock()
 	if r.closed {
+		r.droppedJobs.Add(1)
 		return
 	}
 	select {
 	case r.jobCh <- job:
 	default:
+		r.droppedJobs.Add(1)
 		slog.Warn("instruction async queue full, dropping job", "hash", truncHash(hash))
 	}
 }
@@ -209,11 +216,7 @@ func (r *Registry) Check(sessionID string, file *InstructionFile) ScanResult {
 	r.mu.RUnlock()
 
 	if ok {
-		if r.store != nil {
-			go func() {
-				_ = r.store.IncrementInstructionFileSessionCount(file.Hash, time.Now())
-			}()
-		}
+		r.queueFile(sessionID, file, entry)
 		slog.Debug("instruction file cache hit",
 			"session_id", sessionID, "hash", truncHash(file.Hash), "status", entry.status)
 		return entry.scanResult.CappedFor(file.Confidence)
@@ -227,8 +230,9 @@ func (r *Registry) Check(sessionID string, file *InstructionFile) ScanResult {
 		status = ScanStatusFlagged
 	}
 
+	entry = &registryEntry{status: status, scanResult: result}
 	r.mu.Lock()
-	r.entries[file.Hash] = &registryEntry{status: status, scanResult: result}
+	r.entries[file.Hash] = entry
 	r.mu.Unlock()
 
 	slog.Info("instruction file registered",
@@ -240,7 +244,7 @@ func (r *Registry) Check(sessionID string, file *InstructionFile) ScanResult {
 		"violations", len(result.Violations),
 	)
 
-	r.enqueue(asyncJob{kind: jobInstructionFile, sessionID: sessionID, file: *file, result: result}, file.Hash)
+	r.queueFile(sessionID, file, entry)
 
 	return result.CappedFor(file.Confidence)
 }
@@ -252,6 +256,22 @@ func (r *Registry) scan(file *InstructionFile) ScanResult {
 	return r.scanner.Scan(file.Content)
 }
 
+// queueFile orders hits behind registration. Until the row exists, a later
+// observation can retry a dropped or failed registration using its own file.
+func (r *Registry) queueFile(sessionID string, file *InstructionFile, entry *registryEntry) {
+	if r.store == nil {
+		return
+	}
+	job := asyncJob{kind: jobInstructionFile, entry: entry}
+	if entry.stored.Load() {
+		job.file.Hash = file.Hash
+	} else {
+		job.file = *file
+		job.sessionID = sessionID
+	}
+	r.enqueue(job, file.Hash)
+}
+
 // worker processes async jobs.
 func (r *Registry) worker() {
 	defer close(r.done)
@@ -260,44 +280,45 @@ func (r *Registry) worker() {
 	}
 }
 
+func (r *Registry) storeFailed(operation string, err error) bool {
+	if err == nil {
+		return false
+	}
+	r.storageErrors.Add(1)
+	slog.Error("instruction history storage failure", "operation", operation, "error_type", fmt.Sprintf("%T", err))
+	return true
+}
+
 func (r *Registry) processJob(job asyncJob) {
 	switch job.kind {
 	case jobPathVersion:
-		if r.store != nil {
-			if err := r.store.SavePathVersion(job.version); err != nil {
-				slog.Error("failed to persist instruction path version",
-					"source_path", job.version.SourcePath, "hash", truncHash(job.version.Hash), "error", err)
-			}
-		}
+		r.storeFailed("save_version", r.store.SavePathVersion(job.version))
 		return
 	case jobEvent:
-		if r.store != nil {
-			if err := r.store.SaveEvent(job.event); err != nil {
-				slog.Error("failed to save instruction change event", "error", err)
-			}
-		}
+		r.storeFailed("save_change", r.store.SaveEvent(job.event))
 		return
 	}
 
 	now := time.Now()
 	file := job.file
-
-	status := string(ScanStatusClean)
-	if len(job.result.Violations) > 0 {
-		status = string(ScanStatusFlagged)
-	}
-
-	if r.store != nil {
+	if !job.entry.stored.Load() {
 		existing, err := r.store.GetInstructionFile(file.Hash)
-		if err != nil {
-			slog.Error("failed to check existing instruction file", "error", err)
-		}
-		if existing != nil {
-			_ = r.store.IncrementInstructionFileSessionCount(file.Hash, now)
+		// SQLite replaces on save. A failed lookup cannot establish absence.
+		if r.storeFailed("lookup_file", err) {
 			return
 		}
+		if existing == nil {
+			r.registerFile(job, now)
+			return
+		}
+		job.entry.stored.Store(true)
 	}
+	r.storeFailed("increment_count", r.store.IncrementInstructionFileSessionCount(file.Hash, now))
+}
 
+func (r *Registry) registerFile(job asyncJob, now time.Time) {
+	file := job.file
+	status := string(job.entry.status)
 	r.mu.RLock()
 	red := r.redactor
 	r.mu.RUnlock()
@@ -314,37 +335,35 @@ func (r *Registry) processJob(job asyncJob) {
 		SourcePath:   file.SourcePath,
 		Content:      content,
 		ScanStatus:   status,
-		ScanResults:  job.result.Violations,
+		ScanResults:  job.entry.scanResult.Violations,
 		FirstSeen:    now,
 		LastSeen:     now,
 		SessionCount: 1,
 	}
 
-	if r.store != nil {
-		if err := r.store.SaveInstructionFile(record); err != nil {
-			slog.Error("failed to persist instruction file", "hash", truncHash(file.Hash), "error", err)
-			return
-		}
-
-		// A medium-confidence file was picked out by a heuristic, so its
-		// ordinary rule hits are recorded without raising an alarm.
-		severity := "info"
-		if status == string(ScanStatusFlagged) &&
-			(file.Confidence != ConfidenceMedium || job.result.hasHiddenContent()) {
-			severity = "critical"
-		}
-		_ = r.store.SaveEvent(Event{
-			Timestamp: now,
-			EventType: "instruction_integrity",
-			SessionID: job.sessionID,
-			Severity:  severity,
-			Data: map[string]interface{}{
-				"hash":        file.Hash,
-				"file_type":   file.Type.String(),
-				"change_type": "first_seen",
-				"status":      status,
-				"violations":  len(job.result.Violations),
-			},
-		})
+	if r.storeFailed("save_file", r.store.SaveInstructionFile(record)) {
+		return
 	}
+	job.entry.stored.Store(true)
+
+	// A medium-confidence file was picked out by a heuristic, so its
+	// ordinary rule hits are recorded without raising an alarm.
+	severity := "info"
+	if status == string(ScanStatusFlagged) &&
+		(file.Confidence != ConfidenceMedium || job.entry.scanResult.hasHiddenContent()) {
+		severity = "critical"
+	}
+	r.storeFailed("save_first_seen", r.store.SaveEvent(Event{
+		Timestamp: now,
+		EventType: "instruction_integrity",
+		SessionID: job.sessionID,
+		Severity:  severity,
+		Data: map[string]interface{}{
+			"hash":        file.Hash,
+			"file_type":   file.Type.String(),
+			"change_type": "first_seen",
+			"status":      status,
+			"violations":  len(job.entry.scanResult.Violations),
+		},
+	}))
 }

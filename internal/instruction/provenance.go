@@ -313,6 +313,7 @@ func (r *Registry) LoadPathVersions() error {
 	}
 	rows, err := r.store.ListPathVersions(MaxLoadedPathVersions)
 	if err != nil {
+		r.storageErrors.Add(1)
 		return err
 	}
 	r.tracker.load(rows)
@@ -1106,6 +1107,8 @@ type Stats struct {
 	TrackedPaths         int   `json:"tracked_paths"`
 	Changes              int64 `json:"changes"`             // since start
 	SuppressedFindings   int64 `json:"suppressed_findings"` // since start
+	DroppedJobs          int64 `json:"dropped_jobs"`
+	StorageErrors        int64 `json:"storage_errors"`
 	ChangedSinceLastSeen bool  `json:"changed_since_last_seen"`
 }
 
@@ -1114,6 +1117,8 @@ func (r *Registry) Stats() Stats {
 	var st Stats
 	r.tracker.addStats(&st)
 	r.privateTracker.addStats(&st)
+	st.DroppedJobs = r.droppedJobs.Load()
+	st.StorageErrors = r.storageErrors.Load()
 	return st
 }
 

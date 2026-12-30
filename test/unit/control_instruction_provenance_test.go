@@ -13,6 +13,7 @@ import (
 
 	"elida/internal/control"
 	"elida/internal/instruction"
+	"elida/internal/instructionstore"
 	"elida/internal/session"
 	"elida/internal/storage"
 )
@@ -74,9 +75,41 @@ func TestControlStatsKeepsItsKeys(t *testing.T) {
 	}
 	var env map[string]json.RawMessage
 	_ = json.Unmarshal(body, &env)
-	wantII := []string{"changed_since_last_seen", "changes", "fallback_sessions", "identified_sessions", "suppressed_findings", "tracked_paths"}
+	wantII := []string{"changed_since_last_seen", "changes", "dropped_jobs", "fallback_sessions", "identified_sessions", "storage_errors", "suppressed_findings", "tracked_paths"}
 	if got := keysOf(t, env["instruction_integrity"]); !reflect.DeepEqual(got, wantII) {
 		t.Fatalf("instruction_integrity keys: got %v want %v", got, wantII)
+	}
+}
+
+func TestControlStatsReportsInstructionHistoryLoss(t *testing.T) {
+	store := newInstructionTestStore(t)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reg := instruction.NewRegistry(nil, instructionstore.NewSQLiteAdapter(store), 4)
+	t.Cleanup(reg.Stop)
+	if err := reg.LoadPathVersions(); err == nil {
+		t.Fatal("expected the closed store to reject the startup read")
+	}
+	observe := func(hash string) {
+		reg.Observe("session", true, &instruction.InstructionFile{Hash: hash, SourcePath: "/repo/CLAUDE.md", Content: hash}, instruction.ScanResult{})
+	}
+	observe("first")
+	observe("second")
+	reg.Stop()
+	observe("third")
+	h, _ := newProvenanceControl(t, nil, control.WithInstructionRegistry(reg))
+	status, body := getBody(h, http.MethodGet, "/control/stats")
+	var stats struct {
+		Integrity instruction.Stats `json:"instruction_integrity"`
+	}
+	if status != http.StatusOK || json.Unmarshal(body, &stats) != nil {
+		t.Fatalf("stats response: %d %s", status, body)
+	}
+	// One initial read, two version rows and a change event failed. After
+	// shutdown the third version and its change event never reached storage.
+	if got := stats.Integrity; got.StorageErrors != 4 || got.DroppedJobs != 2 || got.Changes != 2 {
+		t.Fatalf("unexpected counters: %+v", got)
 	}
 }
 

@@ -1478,7 +1478,7 @@ store.
 | `tracked_types` | File types tracked: `claude_md`, `cursorrules`, `cursor_rules`, `agents_md`, `windsurfrules`. |
 | `shape_detection` | Also tracks unnamed text whose shape suggests it is addressed to an agent, at medium confidence. |
 | `shape_confidence_threshold` | A 0-1 score for that shape test. A lower value tracks more text, including some documentation. |
-| `async_queue_size` | Length of the queue to the background writer. A full queue drops the write, never the request. |
+| `async_queue_size` | Maximum queued history jobs, including count updates for known files. A full queue drops the job. The queue does not affect the scan decision. |
 | `rules` | The scan rules (name, patterns, severity, action). Omitted, the defaults load. |
 | `changed_since_last_seen` | Grades a named file that a session first shows with bytes the proxy has not seen at that path. YAML only. Default true. |
 
@@ -1494,10 +1494,15 @@ suppressed findings.
 
 Both routes sit behind the same authentication as the other control routes.
 
-- `GET /control/stats` keeps every existing key and adds `instruction_integrity` when the feature is on:
-  `identified_sessions` and `fallback_sessions` (sessions currently tracked, counted once an observation has
-  run for them), `tracked_paths`, `changes` and `suppressed_findings` (since start), and
-  `changed_since_last_seen`.
+- `GET /control/stats` includes an `instruction_integrity` object when tracking is on.
+  `identified_sessions`, `fallback_sessions` and `tracked_paths` describe the current tracker.
+  A session counts after its first observation. `changed_since_last_seen` shows whether the rule is on.
+  `changes` and `suppressed_findings` count observations since startup.
+- Two counters in that object help explain gaps in stored history. `dropped_jobs` counts jobs refused
+  when the queue is full or closed. `storage_errors` counts failed registry reads and writes,
+  including a failed startup load. Both reset at startup. One file can generate several jobs.
+  A later scan can retry a missing file registration. It cannot reconstruct earlier counts or
+  replay missed changes. Check storage health and queue capacity if either counter rises.
 - `GET /control/instructions/paths` lists the version history of each named file, oldest version first:
   hashes, change type, whether a tool call caused it, the cause tool name, line counts, rule names and
   timestamps. It holds no file text. The optional `limit` caps the number of versions read (default 500,
