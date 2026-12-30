@@ -105,15 +105,15 @@ type Registry struct {
 	entries      map[string]*registryEntry
 	metadataOnly func(string) bool
 
-	jobCh         chan asyncJob
+	fileJobs      chan asyncJob
+	historyJobs   chan asyncJob
 	done          chan struct{}
 	stopOnce      sync.Once
 	droppedJobs   atomic.Int64
 	storageErrors atomic.Int64
 
-	// sendMu guards closed and every send on jobCh: senders hold the read
-	// lock (sends never block), Stop takes the write lock to close the
-	// channel, so a send can never meet a closed channel.
+	// Senders hold a read lock until enqueue returns. Stop holds the
+	// write lock while closing both queues.
 	sendMu sync.RWMutex
 	closed bool
 }
@@ -129,7 +129,8 @@ func NewRegistry(scanner *Scanner, store Store, queueSize int) *Registry {
 		tracker:        newTracker(scanner),
 		privateTracker: newTracker(scanner),
 		entries:        make(map[string]*registryEntry),
-		jobCh:          make(chan asyncJob, queueSize),
+		fileJobs:       make(chan asyncJob, queueSize),
+		historyJobs:    make(chan asyncJob, queueSize),
 		done:           make(chan struct{}),
 	}
 	go r.worker()
@@ -163,7 +164,8 @@ func (r *Registry) Stop() {
 	r.stopOnce.Do(func() {
 		r.sendMu.Lock()
 		r.closed = true
-		close(r.jobCh)
+		close(r.fileJobs)
+		close(r.historyJobs)
 		r.sendMu.Unlock()
 	})
 	<-r.done
@@ -178,8 +180,14 @@ func (r *Registry) enqueue(job asyncJob, hash string) {
 		r.droppedJobs.Add(1)
 		return
 	}
+	// The proxy checks every file before submitting version and change
+	// evidence. A batch of cache hits must leave room for that evidence.
+	queue := r.historyJobs
+	if job.kind == jobInstructionFile {
+		queue = r.fileJobs
+	}
 	select {
-	case r.jobCh <- job:
+	case queue <- job:
 	default:
 		r.droppedJobs.Add(1)
 		slog.Warn("instruction async queue full, dropping job", "hash", truncHash(hash))
@@ -272,11 +280,25 @@ func (r *Registry) queueFile(sessionID string, file *InstructionFile, entry *reg
 	r.enqueue(job, file.Hash)
 }
 
-// worker processes async jobs.
+// One writer keeps each queue in order and drains both on shutdown.
 func (r *Registry) worker() {
 	defer close(r.done)
-	for job := range r.jobCh {
-		r.processJob(job)
+	files, history := r.fileJobs, r.historyJobs
+	for files != nil || history != nil {
+		select {
+		case job, ok := <-files:
+			if !ok {
+				files = nil
+				continue
+			}
+			r.processJob(job)
+		case job, ok := <-history:
+			if !ok {
+				history = nil
+				continue
+			}
+			r.processJob(job)
+		}
 	}
 }
 

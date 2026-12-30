@@ -224,6 +224,42 @@ func TestRegistryQueueFull(t *testing.T) {
 	})
 }
 
+func TestCachedHitsCannotDisplaceInstructionChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &gatedInstructionStore{newMockStore(), make(chan struct{})}
+		close(store.release)
+		reg := NewRegistry(nil, store, 2)
+		observe(reg, "s", true, provPath, provA)
+		synctest.Wait()
+
+		// The proxy checks all files before it observes changes. Keep the
+		// worker busy while one changed file and many cached files arrive.
+		store.release = make(chan struct{})
+		changed := &InstructionFile{Type: FileTypeClaudeMD, SourcePath: provPath, Content: provB, Hash: hashContent(provB), Confidence: ConfidenceHigh}
+		result := reg.Check("s", changed)
+		synctest.Wait()
+		for i := 0; i < 8; i++ {
+			reg.Check("s", &InstructionFile{Hash: hashContent(provA), Content: provA, Type: FileTypeClaudeMD, Confidence: ConfidenceHigh})
+		}
+		reg.Observe("s", true, changed, result)
+		close(store.release)
+		reg.Stop()
+
+		if row := store.get(hashContent(provA)); row == nil || row.SessionCount != 3 {
+			t.Error("expected the baseline file and both accepted count updates")
+		}
+		if rows := store.pathVersions(provPath); len(rows) != 2 {
+			t.Errorf("saved %d versions, want baseline and edit", len(rows))
+		}
+		if events := store.eventsOfType("instruction_file_changed"); len(events) != 1 || events[0].Data["hash"] != changed.Hash {
+			t.Errorf("missing or misattributed change event: %+v", events)
+		}
+		if st := reg.Stats(); st.DroppedJobs != 6 || st.StorageErrors != 0 {
+			t.Errorf("only six excess cache hits should drop: %+v", st)
+		}
+	})
+}
+
 type failingInstructionWriter struct {
 	*mockStore
 	attempts int

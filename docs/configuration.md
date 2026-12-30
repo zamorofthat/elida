@@ -1478,7 +1478,7 @@ store.
 | `tracked_types` | File types tracked: `claude_md`, `cursorrules`, `cursor_rules`, `agents_md`, `windsurfrules`. |
 | `shape_detection` | Also tracks unnamed text whose shape suggests it is addressed to an agent, at medium confidence. |
 | `shape_confidence_threshold` | A 0-1 score for that shape test. A lower value tracks more text, including some documentation. |
-| `async_queue_size` | Maximum queued history jobs, including count updates for known files. A full queue drops the job. The queue does not affect the scan decision. |
+| `async_queue_size` | Capacity of each of two queues. One holds file registrations and count updates. The other reserves space for path versions and change events. A full queue drops the job without changing the scan decision. |
 | `rules` | The scan rules (name, patterns, severity, action). Omitted, the defaults load. |
 | `changed_since_last_seen` | Grades a named file that a session first shows with bytes the proxy has not seen at that path. YAML only. Default true. |
 
@@ -1501,6 +1501,7 @@ Both routes sit behind the same authentication as the other control routes.
 - Two counters in that object help explain gaps in stored history. `dropped_jobs` counts jobs refused
   when the queue is full or closed. `storage_errors` counts failed registry reads and writes,
   including a failed startup load. Both reset at startup. One file can generate several jobs.
+  A single worker preserves order within each queue. Writes from the two queues can interleave.
   A later scan can retry a missing file registration. It cannot reconstruct earlier counts or
   replay missed changes. Check storage health and queue capacity if either counter rises.
 - `GET /control/instructions/paths` lists the version history of each named file, oldest version first:
