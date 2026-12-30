@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"elida/internal/a2a"
 	"elida/internal/approval"
 	"elida/internal/config"
 	"elida/internal/identity"
@@ -80,6 +81,11 @@ const (
 )
 
 func newAgentFixtureWithCatalog(t *testing.T, id string, catalog *mcpcatalog.Registration, access catalogPolicy) *agentFixture {
+	t.Helper()
+	return newAgentFixtureWithRoutes(t, id, catalog, nil, access)
+}
+
+func newAgentFixtureWithRoutes(t *testing.T, id string, catalog *mcpcatalog.Registration, agent *a2a.CatalogRoute, access catalogPolicy) *agentFixture {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "sbc-")
 	if err != nil {
@@ -156,6 +162,13 @@ func newAgentFixtureWithCatalog(t *testing.T, id string, catalog *mcpcatalog.Reg
 		cfg.AgentControls.Runners[0].MCPCatalog = catalog
 		actor.Profile, actor.MCPCatalog = "reader", *catalog
 	}
+	if agent != nil {
+		runner := &cfg.AgentControls.Runners[0]
+		runner.Profiles = []string{"reader"}
+		runner.A2ACatalog = agent
+		runner.BackendsAfterCatalogRead = []string{"fallback"}
+		actor.Profile, actor.A2ACatalog = "reader", *agent
+	}
 	tokens, err := cfg.ResolveRunnerTokens()
 	if err != nil {
 		t.Fatal(err)
@@ -196,7 +209,7 @@ func newAgentFixtureWithCatalog(t *testing.T, id string, catalog *mcpcatalog.Reg
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := toolauth.Service{ReviewAll: access == catalogReview, Runs: f.runs, Queue: f.queue, Policy: remote, Drafts: f.history, Clients: map[string]string{"local": "dev"}}
+	service := toolauth.Service{ReviewAll: access == catalogReview, Runs: f.runs, Queue: f.queue, Policy: remote, Drafts: f.history, Clients: cfg.AgentControls.LocalDraftClients()}
 	srv, err := runnerapi.Listen(cfg.AgentControls.Socket, service, tokens)
 	if err != nil {
 		t.Fatal(err)
