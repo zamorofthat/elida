@@ -121,6 +121,17 @@ func TestRunnerEnforcesDecision(t *testing.T) {
 	}
 }
 
+func TestReserveRejectsUnsupportedPathsBeforeSend(t *testing.T) {
+	r := New("unused", "secret", "ar_"+rand.Text(), session.NodeID(rand.Text()), nil)
+	r.client.Transport = unexpectedRequest{t}
+	for _, path := range []string{"/v1/messages?token=private-marker", "/v1/chat/completions/private-marker", "/v1/responses"} {
+		grant, err := r.Reserve(t.Context(), path, []byte("private-body"))
+		if !errors.Is(err, errUnavailable) || grant != (session.ToolTurnGrant{}) {
+			t.Fatalf("unexpected reservation for %q: %+v, %v", path, grant, err)
+		}
+	}
+}
+
 func TestWorkerCannotSelectAuthority(t *testing.T) {
 	job := "ar_" + rand.Text()
 	node := session.NodeID(rand.Text())
