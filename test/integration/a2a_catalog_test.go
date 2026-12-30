@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ import (
 )
 
 func TestA2AManagedDelegation(t *testing.T) {
-	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "dispatch-write-failure", "transport-write-failure", "lost-response", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure", "kill-at-card", "kill-at-reply", "kill-stalled", "stream", "stream-kill"} {
+	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "dispatch-write-failure", "transport-write-failure", "lost-response", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure", "kill-at-card", "kill-at-reply", "kill-stalled", "stream", "stream-kill", "stream-timeout"} {
 		t.Run(mode, func(t *testing.T) { exerciseDelegation(t, mode) })
 	}
 }
@@ -42,12 +43,6 @@ func exerciseDelegation(t *testing.T, mode string) {
 	if stream {
 		method = "SendStreamingMessage"
 	}
-	card := func(endpoint string) string {
-		return fmt.Sprintf(`{"name":"Stock","version":"1","description":"private fixture","capabilities":{"streaming":%t},
-            "supportedInterfaces":[{"protocolBinding":"JSONRPC","protocolVersion":"1.0","url":%q}],
-            "defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],
-            "skills":[{"id":"catalog.read","name":"Read","description":"availability","tags":["inventory"]}]}`, stream, endpoint)
-	}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Elida-API-Key") != "" || r.Header.Get("X-Session-ID") != "" {
@@ -58,7 +53,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 			if mode == "kill-at-card" {
 				(<-kill)()
 			}
-			raw := card("https://" + r.Host + "/agent")
+			raw := stockCard("https://"+r.Host+"/agent", "JSONRPC", stream)
 			if mode == "card-change" {
 				raw += " "
 			}
@@ -84,7 +79,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 				return
 			}
 		}
-		if mode == "kill-stalled" || mode == "stream-kill" {
+		if mode == "kill-stalled" || mode == "stream-kill" || mode == "stream-timeout" {
 			if !stream {
 				_, _ = io.WriteString(w, `{"jsonrpc":`)
 			}
@@ -92,10 +87,15 @@ func exerciseDelegation(t *testing.T, mode string) {
 				t.Error(err)
 				return
 			}
-			(<-kill)()
+			limit := time.Second
+			if mode == "stream-timeout" {
+				limit = 4 * time.Second
+			} else {
+				(<-kill)()
+			}
 			select {
 			case <-r.Context().Done():
-			case <-time.After(time.Second):
+			case <-time.After(limit):
 				t.Error("local dispatch did not drop the stalled stream")
 			}
 			return
@@ -118,10 +118,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"message":{"messageId":"reply","role":"ROLE_AGENT","parts":[{"mediaType":"application/json","data":{"status":"available"}}]}}}`, rpc.ID)
 	}))
 	defer srv.Close()
-	endpoint := srv.URL + "/agent"
-	expiry := time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)
-	raw := fmt.Sprintf(`{"profile":"catalog.read/v1","agent_id":"stock","enabled":true,"expires_at":%q,"endpoint":%q,"inventory":{"streaming":%t,"binding":"JSONRPC","protocol_version":"1.0","card_sha256":"%x","skill_ids":["catalog.read"]}}`, expiry, endpoint, stream, sha256.Sum256([]byte(card(endpoint))))
-	route := a2a.CatalogRoute{AgentID: "stock", PolicySHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(raw))), ExpiresAt: expiry}
+	route, raw := stockPolicy(srv.URL+"/agent", "JSONRPC", stream)
 	access := catalogAllow
 	switch mode {
 	case "policy-denial":
@@ -238,10 +235,10 @@ func exerciseDelegation(t *testing.T, mode string) {
 		if err != nil || n != 1 {
 			t.Fatal("incorrect task evidence", n, err)
 		}
-	case "stream", "stream-kill":
+	case "stream", "stream-kill", "stream-timeout":
 		wantCards, wantPosts = 1, 1
 		wantState, count, wantErr := "TASK_STATE_FAILED", 2, toolrunner.ErrA2ATaskObserved
-		if mode == "stream-kill" {
+		if mode != "stream" {
 			wantState, count, wantErr = "TASK_STATE_WORKING", 1, toolrunner.ErrA2AUnknown
 		}
 		if !errors.Is(err, wantErr) || rec.OperationID != op.OperationID || rec.Outcome != "unknown" {
@@ -345,18 +342,17 @@ func exerciseDelegation(t *testing.T, mode string) {
 	if err != nil || grants != wantGrants || success != wantReceipts {
 		t.Fatal("persisted grant or result disagrees", grants, success, err)
 	}
-	var out, diag bytes.Buffer
-	handled, code := cli.Main([]string{"a2a", "audit", filepath.Join(f.dir, "events.db"), op.JobID}, "test", &out, &diag)
-	var audit storage.A2AAudit
-	if !handled || code != 0 || diag.Len() != 0 || json.Unmarshal(out.Bytes(), &audit, json.RejectUnknownMembers(true)) != nil {
-		t.Fatal("A2A audit export failed", code)
-	}
+	audit := f.exportA2A(t)
 	var auditedPosts, auditedGrants, auditedDeliveries, auditedTransport, auditedTasks, policyDenials int32
 	for _, e := range audit.Events {
 		if e.OperationRef != "" && e.OperationRef != session.A2AOperationRef(op.OperationID) {
 			t.Fatal("unrelated operation")
 		}
 		switch e.Kind {
+		case "closed":
+			if mode == "stream-timeout" {
+				t.Fatal("grant deadline closed the session")
+			}
 		case "read_denied":
 			if e.Reason == "a2a_policy_denied" {
 				policyDenials++
@@ -387,7 +383,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 	switch mode {
 	case "stream":
 		wantTasks = 2
-	case "task", "stream-kill":
+	case "task", "stream-kill", "stream-timeout":
 		wantTasks = 1
 	}
 	if auditedTransport != wantReports || auditedTasks != wantTasks || auditedPosts != posts.Load() || auditedGrants != wantGrants || auditedDeliveries != delivered.Load() {
@@ -405,5 +401,176 @@ func exerciseDelegation(t *testing.T, mode string) {
 		}
 	} else if w.Code != 200 || f.primary.Load() != before+1 {
 		t.Fatal("unexposed job blocked", w.Code)
+	}
+}
+
+func stockCard(endpoint, binding string, stream bool) string {
+	return fmt.Sprintf(`{"name":"Stock","version":"1","description":"private fixture","capabilities":{"streaming":%t},
+            "supportedInterfaces":[{"protocolBinding":%q,"protocolVersion":"1.0","url":%q}],
+            "defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],
+            "skills":[{"id":"catalog.read","name":"Read","description":"availability","tags":["inventory"]}]}`, stream, binding, endpoint)
+}
+
+func stockPolicy(endpoint, binding string, stream bool) (a2a.CatalogRoute, string) {
+	expiry := time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)
+	raw := fmt.Sprintf(`{"profile":"catalog.read/v1","agent_id":"stock","enabled":true,"expires_at":%q,"endpoint":%q,"inventory":{"streaming":%t,"binding":%q,"protocol_version":"1.0","card_sha256":"%x","skill_ids":["catalog.read"]}}`, expiry, endpoint, stream, binding, sha256.Sum256([]byte(stockCard(endpoint, binding, stream))))
+	route := a2a.CatalogRoute{AgentID: "stock", PolicySHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(raw))), ExpiresAt: expiry}
+	return route, raw
+}
+
+func (f *agentFixture) exportA2A(t *testing.T) storage.A2AAudit {
+	t.Helper()
+	var out, diag bytes.Buffer
+	handled, code := cli.Main([]string{"a2a", "audit", filepath.Join(f.dir, "events.db"), f.ticket.JobID}, "test", &out, &diag)
+	var audit storage.A2AAudit
+	for _, raw := range []string{"shared-task", "shared-context", "private-task", "private-conversation", "private output", f.ticket.JobID} {
+		if bytes.Contains(out.Bytes(), []byte(raw)) {
+			t.Fatal("unredacted identifier or remote data")
+		}
+	}
+	if !handled || code != 0 || diag.Len() != 0 || json.Unmarshal(out.Bytes(), &audit, json.RejectUnknownMembers(true)) != nil {
+		t.Fatal("A2A audit export failed", code)
+	}
+	return audit
+}
+
+// The remote reuses both identifiers. Only the authorized operation can
+// distinguish which stream ended locally and which task finished remotely.
+func TestA2AConcurrentStreamAudit(t *testing.T) {
+	var cards, posts, completions, deliveries atomic.Int32
+	disconnected := make(chan struct{}, 2)
+	complete := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.RequestURI == "/.well-known/agent-card.json" {
+			cards.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, stockCard("https://"+r.Host+"/agent", "HTTP+JSON", true))
+			return
+		}
+		if r.Method != "POST" || r.RequestURI != "/agent/message:stream" || r.Header.Get("Accept") != "text/event-stream" {
+			t.Error("unexpected agent request")
+			return
+		}
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Error(err)
+			return
+		}
+		posts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: "+`{"task":{"id":"shared-task","contextId":"shared-context","status":{"state":"TASK_STATE_WORKING"}}}`+"\n\n")
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Error(err)
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			disconnected <- struct{}{}
+		case <-complete:
+			completions.Add(1)
+			_, _ = io.WriteString(w, "data: "+`{"statusUpdate":{"taskId":"shared-task","contextId":"shared-context","status":{"state":"TASK_STATE_COMPLETED"}}}`+"\n\n")
+		case <-time.After(5 * time.Second):
+			t.Error("stream did not close")
+		}
+	}))
+	defer srv.Close()
+	route, raw := stockPolicy(srv.URL+"/agent", "HTTP+JSON", true)
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	f := newAgentFixtureWithRoutes(t, "a2a", nil, &route, catalogAllow)
+	f.bind(t, "root", "")
+	f.bind(t, "reader", "root")
+	prepare := func(role string) toolauth.Operation {
+		t.Helper()
+		runner, err := toolrunner.NewA2AReader(toolrunner.A2AReaderConfig{
+			Stream: true, Socket: f.cfg.AgentControls.Socket, Token: f.token, Job: f.ticket.JobID, Node: f.nodes[role], Route: route, Roots: roots,
+			Policy:  func(context.Context) ([]byte, error) { return []byte(raw), nil },
+			Deliver: func(string) { deliveries.Add(1) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.runner[role] = runner
+		p := f.propose(t, role, "read")
+		return toolauth.NewA2ARead(p.JobID, p.NodeID, p.TurnID, p.CallID, route)
+	}
+	parent, child := prepare("root"), prepare("reader")
+	var calls sync.WaitGroup
+	defer calls.Wait()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dispatch := func(role string, op toolauth.Operation) <-chan error {
+		done := make(chan error, 1)
+		calls.Go(func() {
+			rec, err := f.runner[role].Dispatch(ctx, op)
+			if rec.OperationID != op.OperationID || rec.Outcome != "unknown" {
+				t.Error("claimed worker delivery or lost operation")
+			}
+			done <- err
+		})
+		return done
+	}
+	parentDone, childDone := dispatch("root", parent), dispatch("reader", child)
+	// Revoke only once both first observations have committed.
+	principal := session.RunnerPrincipal{Runner: "local"}
+	for _, op := range []toolauth.Operation{parent, child} {
+		for {
+			if state, err := f.runs.A2ATaskStatus(principal, op.OperationID); err == nil && state.State == "TASK_STATE_WORKING" {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("missing initial task")
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}
+	if !f.manager.Kill(f.current(t, "reader").ID) {
+		t.Fatal("kill reader")
+	}
+	select {
+	case <-disconnected:
+	case <-ctx.Done():
+		t.Fatal("missing stream disconnect")
+	}
+	close(complete)
+	childErr, parentErr := <-childDone, <-parentDone
+	if !errors.Is(childErr, toolrunner.ErrA2AUnknown) || !errors.Is(parentErr, toolrunner.ErrA2ATaskObserved) {
+		t.Fatal("incorrect stream outcome", childErr, parentErr)
+	}
+	if cards.Load() != 2 || posts.Load() != 2 || completions.Load() != 1 || deliveries.Load() != 0 {
+		t.Fatal("unexpected remote requests or worker delivery")
+	}
+	audit := f.exportA2A(t)
+	states := make(map[string][]storage.A2AAuditEvent)
+	var grants, sent, responses int32
+	var closed []storage.A2AAuditEvent
+	for _, event := range audit.Events {
+		switch event.Kind {
+		case "closed":
+			closed = append(closed, event)
+		case "read_authorized":
+			grants++
+		case "a2a_dispatch_intent":
+			sent++
+		case "a2a_transport":
+			if event.Reason == session.A2AHTTPResponse {
+				responses++
+			}
+		case "a2a_task":
+			states[event.OperationRef] = append(states[event.OperationRef], event)
+		case "read_succeeded", "read_failed":
+			t.Fatal("inferred a terminal receipt")
+		}
+	}
+	p, c := states[session.A2AOperationRef(parent.OperationID)], states[session.A2AOperationRef(child.OperationID)]
+	if audit.MissingSequences != 0 || grants != posts.Load() || sent != posts.Load() || responses != posts.Load() || len(states) != 2 || len(p) != 2 || len(c) != 1 {
+		t.Fatal("export disagrees with independent counters")
+	}
+	if len(closed) != 1 || closed[0].Link != c[0].Link || closed[0].Reason != "killed" || closed[0].Budget.Used != 2 {
+		t.Fatal("wrong branch or budget at revocation")
+	}
+	if p[0].Reason != "TASK_STATE_WORKING" || p[1].Reason != "TASK_STATE_COMPLETED" || c[0].Reason != "TASK_STATE_WORKING" ||
+		p[0].TaskRef == c[0].TaskRef || p[0].ContextRef == c[0].ContextRef || c[0].Link.ParentRef != p[0].Link.NodeRef {
+		t.Fatal("crossed stream identities or claimed remote cancellation")
 	}
 }
