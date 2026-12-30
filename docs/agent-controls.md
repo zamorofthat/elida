@@ -91,9 +91,25 @@ SQLite `agent_events` records `read_intent` before authorization, `read_authoriz
 
 To stop the pilot, suspend the runner, reconcile any missing receipts, switch to `observe` or `off` and restart. Keep the adapter isolated. To run the synthetic Unix socket fixture without provider keys, use `go test -race ./internal/proxy -run 'TestToolTurn'`.
 
-### Reserve a runner for MCP discovery
+### Enroll a managed A2A reader
 
-**Experimental and off by default.** Leave `mcp_catalog` unset for existing adapters. Adding it reserves one dedicated runner with `profiles: [reader]` in enforce mode. ELIDA validates the registration and refuses job tickets and local draft reconciliation for this runner. Finish outstanding drafts before repurposing a writer. Unknown keys in runner entries are rejected to prevent a misspelled registration from activating a local adapter. Starting ELIDA does not launch a server. On Linux and macOS, the trusted host calls `toolrunner.OpenMCPCatalog(ctx, registration, executable, resource)` with the configured registration and its own file paths. Keep the context alive and defer `Close()`. Check `Binding()` for a live generation and watch `Done()` for process exit. Discovery alone never grants permission to call a tool.
+**Experimental and opt-in.** For a dedicated `reader` runner in enforce mode, copy the three values from `catalog_route` in the output of `elida a2a check POLICY.json`. The reviewed policy must select `catalog.read/v1`. Add the following fields to the runner and replace the placeholders with the checked values and a permitted model backend.
+
+```yaml
+backends_after_catalog_read: [private]
+a2a_catalog:
+  agent_id: "<reviewed alias>"
+  policy_sha256: "<64 lowercase hex characters>"
+  expires_at: "<canonical UTC timestamp>"
+```
+
+Only an assigned OIDC operator can start the job. The request accepts the configured runner and profile. The runner cannot supply a different destination, select a local adapter or combine this route with `mcp_catalog`. Job and grant lifetimes end no later than the pin expiry. An expired pin denies new jobs on that runner. Change the pin through operator configuration and start a fresh job after review.
+
+Enrollment binds the private authorization API. It does not send remote messages. Existing A2A proxy traffic retains its session IDs and does not enroll automatically.
+
+### Bind catalog reads to a registered MCP server
+
+**Experimental and off by default.** Leave `mcp_catalog` unset for existing adapters. Adding it reserves one dedicated runner with `profiles: [reader]` in enforce mode. ELIDA issues a job ticket only for the configured operator, named client and reader profile. The dedicated runner cannot reconcile local drafts. Finish outstanding drafts before repurposing a writer. Unknown keys in runner entries are rejected to prevent a misspelled registration from activating a local adapter. Starting ELIDA does not launch a server. On Linux and macOS, the trusted host calls `toolrunner.OpenMCPCatalog(ctx, registration, executable, resource)` with the configured registration and its own file paths. Keep the context alive and defer `Close()`. Check `Binding()` for a live generation and watch `Done()` for process exit. Discovery alone never grants permission to call a tool.
 
 Place this mapping under the dedicated `agent_controls.runners[]` entry. Replace both placeholders with lowercase SHA-256 digests of the approved files. Use a new positive revision for each change.
 
@@ -109,7 +125,50 @@ mcp_catalog:
 
 The trusted runner supplies absolute paths to read-only files owned by root or the runner. It checks private copies of the executable (up to 128 MiB) and catalog (up to 1 MiB) against the registration. The child receives the catalog on read-only file descriptor 3 and an empty environment. Keep the files and runner outside worker access. The operator must independently trust and isolate the executable.
 
-Discovery accepts only `catalog-local` version `1.0.0` advertising one `catalog_read` tool for `dependency-01`. The output schema permits only a required `status` of `available` or `unavailable`. The runner sends `server/discover` and `tools/list` once each, with a five-second deadline and a 64 KiB frame limit. Unexpected messages, catalog changes and process loss invalidate the binding. A restart gets a new generation.
+Discovery accepts only `catalog-local` version `1.0.0` advertising one `catalog_read` tool for `dependency-01`. The output schema permits only a required `status` of `available` or `unavailable`. The runner sends `server/discover` and `tools/list` at startup and repeats both checks on the same connection before each authorization attempt, including a review retry. Each pair has a five-second deadline and a 64 KiB limit per frame. Unexpected messages, catalog changes and process loss invalidate the binding. A restart gets a new generation.
+
+The trusted runner includes the live binding in the private turn reservation and the matching authorization request. ELIDA checks the operator’s registration against the server ID, revision and contract digest. The delivered turn and any human approval also cover the process generation. After a restart, discard the old proposal and reserve a fresh model turn. An ordinary local adapter cannot spend an MCP grant.
+
+Approvers see the server alias and registration revision under `tool_context`. The v1 external policy input still describes the logical `catalog.read` operation. It cannot distinguish MCP servers. ELIDA relies on the trusted runner to check that the child is still live. The trusted host must keep the child, runner socket, credentials and approval handle private.
+
+#### Dispatch one catalog read
+
+On Linux and macOS, a trusted Go host can open a managed reader with `toolrunner.NewMCPReader`. It owns its own connection and discovers the pinned catalog. Keep the host context alive and defer `Close()`. The operator must isolate the server and catalog from the worker. Ordinary sessions and the discovery-only API never send `tools/call`.
+
+1. Reserve the exact inference body with `Runner.Reserve`. Only use a complete, validated proposal from the winning reply. ELIDA must independently confirm that same turn and call.
+2. Use `Runner.MCPBinding()` and `toolauth.NewMCPRead` to bind the proposal to the live process. Call `Runner.Dispatch`. If it returns a `PendingReview`, retain that handle privately. Only an independent approval can allow `Retry` to send the same operation.
+3. A fresh allow permits one attempt before the grant expires. The read has a separate five-second result budget. The host's `Deliver` callback receives only `available` or `unavailable`. Treat the status as untrusted tool data. Never use it as instructions.
+
+A canceled read can still finish. A confirmed success with unsafe supplementary content or a canceled caller produces a successful receipt with delivery withheld. A confirmed tool error produces a failed receipt. The runner returns `ErrMCPToolFailed` once that receipt is acknowledged. Malformed replies cannot establish either outcome. A missing or invalid reply returns `ErrMCPUnknown`. Investigate the operation ID and never replay the call. If only reporting failed, use `Lookup` and retry `Record` with the original receipt while the job is live.
+
+#### Run the one-turn host
+
+Build on Linux or macOS with `go build -o ./bin/elida-mcp-runner ./cmd/elida-mcp-runner`. Register the reader with the named client, `X-Session-ID` and catalog offer above. Provide your own sandbox. Keep the server, catalog, pipes and credentials private from workers.
+
+Launch without arguments for each subsequent turn. Send two newline-terminated JSON objects over private stdin.
+
+1. **Settings (16 KiB maximum).** Fill this template from the registration and serialize it on one line. Keep secrets out of logs and environment variables.
+2. **Request (1 MiB maximum).** Send the exact inference body for `/v1/chat/completions` or `/v1/messages`.
+
+```json
+{
+  "runner_socket": "/run/elida/runner.sock", "runner_token": "<private runner token>",
+  "job_id": "<job>", "node_id": "<reader>", "session_id": "<original ID without client prefix>",
+  "proxy_port": 8421, "proxy_key": "<named client key>", "proxy_tls": {},
+  "path": "/v1/chat/completions",
+  "executable": "/opt/catalog/server", "resource": "/opt/catalog/data",
+  "revision": 1, "binary_sha256": "<lowercase digest>", "resource_sha256": "<lowercase digest>"
+}
+```
+
+`proxy_tls` verifies 127.0.0.1 against system roots. Set `server_name` inside it to verify another certificate name or `ca_pem` to replace system roots. The connection stays on loopback. Omit `proxy_tls` only for HTTP. TLS errors stop the turn.
+
+Watch the private stdout pipe. The host has a ten-minute timeout.
+
+- On `approval_required`, wait for independent approval in ELIDA, then send `retry` once on its own line. Close stdin to cancel.
+- For uncertain outcomes, look up `operation_id` before the job expires. The host sent no call for `authorization_unknown` (possible grant) or `not_sent` (confirmed grant). With `unknown`, the tool may have run.
+- For `receipt_pending`, reconcile the same receipt. Never repeat inference or execution to recover evidence.
+- Exit zero confirms success and a stored receipt. Respect `delivery_withheld` and forward only a present `status` as untrusted data.
 
 ## Review a tool operation
 
@@ -162,6 +221,8 @@ Use a separate endpoint and credential from inference policy. Local denial takes
 ```
 
 Return HTTP 200 with a versioned result such as `{"result":{"decision":"require_approval","revision":"rules-7"}}`. Valid decisions are `allow`, `deny` and `require_approval`. Use a revision of 1–128 ASCII letters, digits or `._:/-` and change it when rules change. ELIDA rejects booleans, ambiguous or malformed responses, redirects, timeouts and responses over 16 KiB. The endpoint receives no operator subject, session ID, prompt, arguments or review handle. Inference policy continues to use its existing contract.
+
+For an A2A-bound catalog read, the policy destination is `a2a-catalog`. A rule that allows only `catalog` will not match it. The private approval record also shows the operator’s agent alias and policy digest under `tool_context`. The external policy endpoint receives neither value. The approval covers that exact route and expires no later than its policy pin. This internal contract does not enable remote execution.
 
 ## Restrict model destinations after a catalog read
 
@@ -227,7 +288,7 @@ A policy reload invalidates registrations waiting for delivery. If enforcement s
 
 ## Lineage history
 
-With SQLite storage enabled, `agent_events` records each registration and closure once per node, up to 128 lifecycle rows per job. Read and draft reservations add separate rows. Query by `job_id` and order by `sequence` to reconstruct the transitions. Concurrent writes can complete out of order. The rows contain opaque job, root, node and parent IDs, a bounded profile label, time, policy revision, event kind and closure reason. Custom profiles appear as `custom`. The `operation_id` column links pilot operation events. Draft rows add `runner_ref`, a digest of the runner and client names, and `record_ref` on success. For enforced agent jobs, the proxy omits debug previews, captured bodies, transcript text and tool arguments even when capture-all is enabled. Policy still inspects the content. The session retains tool counts and rule findings with sensitive matches redacted. Unrecognized tool names and types appear as `unknown`. Call IDs in turn history are session-scoped digests. This table omits session IDs, operator identities, tokens, prompts, arguments and tool outputs. Other sessions continue to use their configured capture settings.
+With SQLite storage enabled, `agent_events` records each registration and closure once per node, up to 128 lifecycle rows per job. Read and draft reservations add separate rows. Query by `job_id` and order by `sequence` to reconstruct the transitions. Concurrent writes can complete out of order. The rows contain opaque job, root, node and parent IDs, a bounded profile label, time, policy revision, event kind and closure reason. Custom profiles appear as `custom`. The `operation_id` column links pilot operation events. Each MCP read records `mcp_server` and `mcp_revision` from the registration. Both are empty for local and older rows. A2A reads use `a2a_agent` and `a2a_policy_sha256` for the reviewed alias and policy digest. These columns are empty on older rows and other adapters. A successful receipt with `delivery_withheld=1` means the runner reported success but withheld the output. A missing receipt leaves the outcome unknown. Process generations and contract digests stay out of this table. Draft rows add `runner_ref`, a digest of the runner and client names, and `record_ref` on success. For enforced agent jobs, the proxy omits debug previews, captured bodies, transcript text and tool arguments even when capture-all is enabled. Policy still inspects the content. The session retains tool counts and rule findings with sensitive matches redacted. Unrecognized tool names and types appear as `unknown`. Call IDs in turn history are session-scoped digests. This table omits session IDs, operator identities, tokens, prompts, arguments and tool outputs. Other sessions continue to use their configured capture settings.
 
 For enforced jobs, instruction integrity still scans tagged files, blocks prohibited content and scores changes. It keeps a separate in-memory history for change detection. Change events retain hashes, counts and rule names. The proxy skips file storage and omits instruction paths, tool names and matched text from these findings. A restart clears the private baseline.
 

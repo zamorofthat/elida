@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"elida/internal/mcpcatalog"
 	"elida/internal/policy"
 )
 
@@ -29,9 +30,17 @@ var localRunner = RunnerPrincipal{Runner: "local"}
 
 func proposeRead(t *testing.T, m *Manager, n NodeView, suffix string) ToolBinding {
 	t.Helper()
-	r := m.agentRuns
-	req := ToolTurnRequest{JobID: n.JobID, NodeID: n.NodeID, Method: "POST", Path: "/v1/messages", BodySHA256: digest([]byte("body"))}
-	grant, err := r.ReserveToolTurn(t.Context(), localRunner, req)
+	return proposeReadOnRoute(t, m, n, suffix, mcpcatalog.Binding{})
+}
+
+func proposeReadOnRoute(t *testing.T, m *Manager, n NodeView, suffix string, route mcpcatalog.Binding) ToolBinding {
+	t.Helper()
+	return proposeCatalogRead(t, m, n, suffix, catalogTurn(n, route))
+}
+
+func proposeCatalogRead(t *testing.T, m *Manager, n NodeView, suffix string, req ToolTurnRequest) ToolBinding {
+	t.Helper()
+	grant, err := m.agentRuns.ReserveToolTurn(t.Context(), localRunner, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +50,7 @@ func proposeRead(t *testing.T, m *Manager, n NodeView, suffix string) ToolBindin
 		t.Fatal("cannot claim")
 	}
 	turn.Finish(workerTerms(), "backend", "call-a", "catalog_read")
-	return ToolBinding{JobID: n.JobID, NodeID: n.NodeID, TurnID: grant.TurnID, CallID: "call-a", OperationID: n.JobID + "." + rand.Text()}
+	return ToolBinding{JobID: n.JobID, NodeID: n.NodeID, TurnID: grant.TurnID, CallID: "call-a", OperationID: n.JobID + "." + rand.Text(), MCP: req.MCP, A2A: req.A2A}
 }
 
 func TestReadReservationInvalidation(t *testing.T) {
@@ -203,16 +212,16 @@ func TestReadTurnConflict(t *testing.T) {
 					t.Fatal(err)
 				}
 				m.Kill(sid)
-				if state, ok := r.ToolState(localRunner, q.OperationID); !ok || state != "unknown" {
+				if state, ok := r.ToolState(localRunner, q.OperationID); !ok || state.Outcome != "unknown" {
 					t.Fatal("missing receipt claimed success")
 				}
 				if _, ok := r.ToolState(RunnerPrincipal{Runner: "other"}, q.OperationID); ok {
 					t.Fatal("receipt leak")
 				}
-				if err := r.RecordRead(localRunner, q.OperationID, "succeeded"); err != nil {
+				if err := r.RecordRead(localRunner, q.OperationID, ToolResult{Outcome: "succeeded"}); err != nil {
 					t.Fatal("lost late receipt", err)
 				}
-				if state, ok := r.ToolState(localRunner, q.OperationID); !ok || state != "succeeded" {
+				if state, ok := r.ToolState(localRunner, q.OperationID); !ok || state.Outcome != "succeeded" {
 					t.Fatal("receipt missing")
 				}
 				*now = now.Add(time.Hour)
@@ -270,7 +279,7 @@ func TestReadTurnConcurrentReceipts(t *testing.T) {
 		r.SetEventSink(func([]AgentEvent) error { writes.Add(1); <-persist; return nil })
 		results := make(chan error, 2)
 		for range 2 {
-			go func() { results <- r.RecordRead(localRunner, q.OperationID, "succeeded") }()
+			go func() { results <- r.RecordRead(localRunner, q.OperationID, ToolResult{Outcome: "succeeded"}) }()
 		}
 		synctest.Wait()
 		close(persist)
