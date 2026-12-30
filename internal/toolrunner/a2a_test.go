@@ -87,7 +87,7 @@ func TestA2ATaskEnvelope(t *testing.T) {
 
 func TestA2ACatalogAdapter(t *testing.T) {
 	for _, binding := range []string{"HTTP+JSON", "JSONRPC"} {
-		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "task-accepted", "task-unconfirmed", "watch-rejected", "wrong-watch", "delivery-rejected", "mixed", "task-null", "extra", "oversize", "redirect", "error", "lost-receipt"} {
+		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "task-accepted", "task-unconfirmed", "watch-rejected", "wrong-watch", "delivery-rejected", "stream", "stream-disconnect", "stream-off", "stream-unsupported", "mixed", "task-null", "extra", "oversize", "redirect", "error", "lost-receipt"} {
 			t.Run(binding+"/"+mode, func(t *testing.T) {
 				runA2ACatalog(t, binding, mode)
 			})
@@ -98,12 +98,14 @@ func TestA2ACatalogAdapter(t *testing.T) {
 func runA2ACatalog(t *testing.T, binding, mode string) {
 	t.Helper()
 	var cards, posts, forbidden, decisions, receipts, deliveries atomic.Int32
+	stream := strings.HasPrefix(mode, "stream") && mode != "stream-off"
+	supported := strings.HasPrefix(mode, "stream") && mode != "stream-unsupported"
 	var observations atomic.Int32
 	var revoked atomic.Bool
 	bad := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { forbidden.Add(1) }))
 	defer bad.Close()
 	card := func(endpoint string) string {
-		return fmt.Sprintf(`{"name":"Catalog","description":"private","version":"1","supportedInterfaces":[{"url":%q,"protocolBinding":%q,"protocolVersion":"1.0"}],"capabilities":{},"defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],"skills":[{"id":"catalog.read","name":"Read","description":"stock","tags":["inventory"]}]}`, endpoint, binding)
+		return fmt.Sprintf(`{"name":"Catalog","description":"private","version":"1","supportedInterfaces":[{"url":%q,"protocolBinding":%q,"protocolVersion":"1.0"}],"capabilities":{"streaming":%t},"defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],"skills":[{"id":"catalog.read","name":"Read","description":"stock","tags":["inventory"]}]}`, endpoint, binding, supported)
 	}
 	endpoint := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -128,7 +130,7 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 	defer endpoint.Close()
 	target := endpoint.URL + "/catalog"
 	expiry := time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)
-	raw := fmt.Sprintf(`{"profile":"catalog.read/v1","agent_id":"stock","enabled":true,"expires_at":%q,"endpoint":%q,"inventory":{"binding":%q,"protocol_version":"1.0","card_sha256":"%x","skill_ids":["catalog.read"]}}`, expiry, target, binding, sha256.Sum256([]byte(card(target))))
+	raw := fmt.Sprintf(`{"profile":"catalog.read/v1","agent_id":"stock","enabled":true,"expires_at":%q,"endpoint":%q,"inventory":{"streaming":%t,"binding":%q,"protocol_version":"1.0","card_sha256":"%x","skill_ids":["catalog.read"]}}`, expiry, target, supported, binding, sha256.Sum256([]byte(card(target))))
 	route := a2a.CatalogRoute{AgentID: "stock", PolicySHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(raw))), ExpiresAt: expiry}
 	if mode == "identity-change" {
 		route.AgentID = "another"
@@ -195,9 +197,13 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 			}
 			w.WriteHeader(204)
 		case "/v1/tool-operations/a2a-task":
-			observations.Add(1)
+			number := observations.Add(1)
+			wantState := a2a.TaskState("TASK_STATE_WORKING")
+			if number == 2 {
+				wantState = "TASK_STATE_COMPLETED"
+			}
 			var q session.A2ATaskUpdate
-			if r.Method != "POST" || json.UnmarshalRead(r.Body, &q, json.RejectUnknownMembers(true)) != nil || !toolauth.ValidOperationID(q.OperationID) || q.NodeID == "" || q.Route != route || q.TaskID != "private-task" || q.ContextID != "private-context" || q.State != "TASK_STATE_WORKING" || q.Number != 1 {
+			if r.Method != "POST" || json.UnmarshalRead(r.Body, &q, json.RejectUnknownMembers(true)) != nil || !toolauth.ValidOperationID(q.OperationID) || q.NodeID == "" || q.Route != route || q.TaskID != "private-task" || q.ContextID != "private-context" || q.State != wantState || int64(q.Number) != int64(number) {
 				t.Error("lost task identity")
 			}
 			if mode == "task-unconfirmed" {
@@ -221,7 +227,7 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 	pool.AddCert(endpoint.Certificate())
 	pool.AddCert(bad.Certificate())
 	job, node := "ar_"+rand.Text(), session.NodeID(rand.Text())
-	cfg := A2AReaderConfig{Socket: "unused", Token: "secret", Job: job, Node: node, Route: route, Roots: pool,
+	cfg := A2AReaderConfig{Stream: stream, Socket: "unused", Token: "secret", Job: job, Node: node, Route: route, Roots: pool,
 		Policy: func(context.Context) ([]byte, error) {
 			if mode == "policy-unavailable" {
 				return nil, errors.New("unavailable")
@@ -264,6 +270,16 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 	if (errors.Is(err, ErrA2AAuthorizationUnknown) || errors.Is(err, ErrA2AUnknown) || errors.Is(err, ErrA2ANotSent)) && (rec.OperationID != op.OperationID || rec.Outcome != "unknown") {
 		t.Fatal("lost operation reference on uncertain receipt", err)
 	}
+	if mode == "stream" || mode == "stream-disconnect" {
+		want, count := ErrA2ATaskObserved, int32(2)
+		if mode == "stream-disconnect" {
+			want, count = ErrA2AUnknown, 1
+		}
+		if !errors.Is(err, want) || observations.Load() != count || posts.Load() != 1 || deliveries.Load() != 0 || receipts.Load() != 0 || forbidden.Load() != 0 || rec.OperationID != op.OperationID || rec.Outcome != "unknown" {
+			t.Fatal("stream handling", err, observations.Load())
+		}
+		return
+	}
 	if mode == "task-accepted" || mode == "task-unconfirmed" {
 		expected := ErrA2ATaskObserved
 		if mode == "task-unconfirmed" {
@@ -286,7 +302,7 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 			t.Fatal("lost delivery check", err)
 		}
 		return
-	case "allow", "review", "lost-receipt":
+	case "allow", "review", "lost-receipt", "stream-off":
 		if (err != nil) != (mode == "lost-receipt") || cards.Load() != 1 || posts.Load() != 1 || deliveries.Load() != 1 || receipts.Load() != 1 || rec.OperationID != op.OperationID || rec.Outcome != "succeeded" {
 			t.Fatal("lost confirmed read", err)
 		}
@@ -299,7 +315,7 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 		if !errors.Is(err, ErrA2AAuthorizationUnknown) {
 			t.Fatal(err)
 		}
-	case "watch-rejected", "wrong-watch", "policy-unavailable", "policy-drift", "identity-change", "expired-grant", "card-drift", "revoked-during-discovery", "review-drift":
+	case "stream-unsupported", "watch-rejected", "wrong-watch", "policy-unavailable", "policy-drift", "identity-change", "expired-grant", "card-drift", "revoked-during-discovery", "review-drift":
 		if !errors.Is(err, ErrA2ANotSent) {
 			t.Fatal("incorrectly classified grant", err)
 		}
@@ -312,7 +328,7 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 	if posts.Load() != 0 || deliveries.Load() != 0 || receipts.Load() != 0 {
 		t.Fatal("unauthorized task or receipt")
 	}
-	if mode == "watch-rejected" || mode == "wrong-watch" || mode == "card-drift" || mode == "revoked-during-discovery" {
+	if mode == "stream-unsupported" || mode == "watch-rejected" || mode == "wrong-watch" || mode == "card-drift" || mode == "revoked-during-discovery" {
 		if cards.Load() != 1 {
 			t.Fatal("did not reach discovery")
 		}
@@ -324,8 +340,16 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 func replyCatalog(t *testing.T, w http.ResponseWriter, r *http.Request, binding, mode, redirect string) {
 	t.Helper()
 	path := "/catalog"
+	method, suffix, accept := "SendMessage", "/message:send", "application/json"
+	streaming := mode == "stream" || mode == "stream-disconnect"
+	if streaming {
+		method, suffix, accept = "SendStreamingMessage", "/message:stream", "text/event-stream"
+	}
+	if r.Header.Get("Accept") != accept {
+		t.Error("wrong response format")
+	}
 	if binding == "HTTP+JSON" {
-		path += "/message:send"
+		path += suffix
 	}
 	if r.Method != "POST" || r.RequestURI != path || r.Header.Get("A2A-Version") != "1.0" || r.Header.Get("Content-Type") != "application/json" {
 		t.Error("invalid task request")
@@ -342,7 +366,7 @@ func replyCatalog(t *testing.T, w http.ResponseWriter, r *http.Request, binding,
 		Params  jsontext.Value `json:"params"`
 	}
 	if binding == "JSONRPC" {
-		if json.Unmarshal(body, &rpc, json.RejectUnknownMembers(true)) != nil || rpc.Version != "2.0" || rpc.Method != "SendMessage" || rpc.ID == "" {
+		if json.Unmarshal(body, &rpc, json.RejectUnknownMembers(true)) != nil || rpc.Version != "2.0" || rpc.Method != method || rpc.ID == "" {
 			t.Error("invalid RPC envelope")
 		}
 		body = rpc.Params
@@ -364,6 +388,22 @@ func replyCatalog(t *testing.T, w http.ResponseWriter, r *http.Request, binding,
 	}
 	if json.Unmarshal(body, &in, json.RejectUnknownMembers(true)) != nil || in.Message.Role != "ROLE_USER" || len(in.Message.ID) != 26 || len(in.Message.Parts) != 1 || in.Message.Parts[0].Data.ID != "dependency-01" || in.Message.Parts[0].Media != "application/json" || len(in.Configuration.Modes) != 1 || in.Configuration.Modes[0] != "application/json" {
 		t.Error("identity, arguments or metadata leaked into request")
+	}
+	if streaming {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, item := range []string{
+			`{"task":{"id":"private-task","contextId":"private-context","status":{"state":"TASK_STATE_WORKING"}}}`,
+			`{"statusUpdate":{"taskId":"private-task","contextId":"private-context","status":{"state":"TASK_STATE_COMPLETED"}}}`,
+		} {
+			if binding == "JSONRPC" {
+				item = fmt.Sprintf(`{"jsonrpc":"2.0","id":%q,"result":%s}`, rpc.ID, item)
+			}
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", item)
+			if mode == "stream-disconnect" {
+				return
+			}
+		}
+		return
 	}
 	result := `{"message":{"messageId":"response","role":"ROLE_AGENT","parts":[{"mediaType":"application/json","data":{"status":"available"}}]}}`
 	switch mode {

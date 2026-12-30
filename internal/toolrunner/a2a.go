@@ -38,6 +38,7 @@ type A2AReaderConfig struct {
 	Policy             func(context.Context) ([]byte, error)
 	Roots              *x509.CertPool
 	Deliver            func(string)
+	Stream             bool // Requires streaming in both the pinned inventory and the fresh card.
 }
 
 type a2aReader struct {
@@ -45,6 +46,7 @@ type a2aReader struct {
 	policy  func(context.Context) ([]byte, error)
 	roots   *x509.CertPool
 	deliver func(string)
+	stream  bool
 }
 
 func NewA2AReader(cfg A2AReaderConfig) (*Runner, error) {
@@ -56,7 +58,7 @@ func NewA2AReader(cfg A2AReaderConfig) (*Runner, error) {
 		cfg.Roots = cfg.Roots.Clone()
 	}
 	r := New(cfg.Socket, cfg.Token, cfg.Job, cfg.Node, nil)
-	r.agent = &a2aReader{route: cfg.Route, policy: cfg.Policy, roots: cfg.Roots, deliver: cfg.Deliver}
+	r.agent = &a2aReader{route: cfg.Route, policy: cfg.Policy, roots: cfg.Roots, deliver: cfg.Deliver, stream: cfg.Stream}
 	return r, nil
 }
 
@@ -77,7 +79,7 @@ func (a *a2aReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 		return unconfirmedA2A(op, ErrA2ANotSent)
 	}
 	target, err := a.route.Resolve(send, raw, a.roots)
-	if err != nil {
+	if err != nil || a.stream && !target.Streaming {
 		return unconfirmedA2A(op, ErrA2ANotSent)
 	}
 	// A policy can be revoked while the card request is outstanding.
@@ -89,12 +91,16 @@ func (a *a2aReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 	if err = r.watchA2A(send, q, cancel); err != nil {
 		return unconfirmedA2A(op, err)
 	}
-	reply, err := a.send(send, target)
+	record := func(task remoteTask, number uint32) error { return r.reportA2ATask(ctx, op, task, number) }
+	reply, err := a.send(send, target, record)
 	if err != nil {
 		return unconfirmedA2A(op, err)
 	}
 	if reply.task != nil {
-		return unconfirmedA2A(op, r.reportA2ATask(ctx, op, *reply.task))
+		if err = record(*reply.task, 1); err != nil {
+			return unconfirmedA2A(op, err)
+		}
+		return unconfirmedA2A(op, ErrA2ATaskObserved)
 	}
 	withheld := r.request(send, "/v1/tool-operations/a2a-deliver", q, nil, "") != nil || send.Err() != nil
 	rec := toolauth.Receipt{OperationID: op.OperationID, Outcome: "succeeded", DeliveryWithheld: withheld}
@@ -106,15 +112,19 @@ func (a *a2aReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 
 // The reviewed skill has a single fixed input. The fresh protocol ID is
 // unrelated to the job, worker, call, approval and operation identifiers.
-func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget) (catalogResult, error) {
+func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget, record func(remoteTask, uint32) error) (catalogResult, error) {
 	id := rand.Text()
 	body := fmt.Sprintf(`{"message":{"messageId":%q,"role":"ROLE_USER","parts":[{"mediaType":"application/json","data":{"id":"dependency-01"}}]},"configuration":{"acceptedOutputModes":["application/json"]}}`, id)
+	method, suffix, accept := "SendMessage", "/message:send", "application/json"
+	if a.stream {
+		method, suffix, accept = "SendStreamingMessage", "/message:stream", "text/event-stream"
+	}
 	endpoint := target.Endpoint
 	switch target.Binding {
 	case "HTTP+JSON":
-		endpoint = strings.TrimSuffix(endpoint, "/") + "/message:send"
+		endpoint = strings.TrimSuffix(endpoint, "/") + suffix
 	case "JSONRPC":
-		body = fmt.Sprintf(`{"jsonrpc":"2.0","method":"SendMessage","id":%q,"params":%s}`, id, body)
+		body = fmt.Sprintf(`{"jsonrpc":"2.0","method":%q,"id":%q,"params":%s}`, method, id, body)
 	default:
 		return catalogResult{}, ErrA2ANotSent
 	}
@@ -125,7 +135,7 @@ func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget) (catalog
 	req.GetBody = nil
 	req.Header.Set("A2A-Version", "1.0")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", accept)
 	tr := &http.Transport{
 		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: a.roots},
 		DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 32 << 10,
@@ -138,8 +148,11 @@ func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget) (catalog
 	}
 	defer func() { _ = resp.Body.Close() }()
 	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if resp.StatusCode != 200 || err != nil || media != "application/json" || len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 {
+	if resp.StatusCode != 200 || err != nil || media != accept || len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 {
 		return catalogResult{}, ErrA2AUnknown
+	}
+	if a.stream {
+		return catalogStream(ctx, resp.Body, target.Binding, id, record)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, toolauth.MaxBody+1))
 	if err != nil || len(data) > toolauth.MaxBody {
@@ -154,12 +167,13 @@ type catalogResult struct {
 }
 
 type responseEnvelope struct {
-	Message jsontext.Value `json:"message"`
-	Task    jsontext.Value `json:"task"`
+	Message  jsontext.Value `json:"message"`
+	Task     jsontext.Value `json:"task"`
+	Status   jsontext.Value `json:"statusUpdate"`
+	Artifact jsontext.Value `json:"artifactUpdate"`
 }
 
-// Only a direct, single-part reply can deliver a result to the worker.
-func catalogReply(data []byte, binding, id string) (catalogResult, error) {
+func decodeEnvelope(data []byte, binding, id string) (responseEnvelope, error) {
 	var result responseEnvelope
 	if binding == "JSONRPC" {
 		var rpc struct {
@@ -168,16 +182,35 @@ func catalogReply(data []byte, binding, id string) (catalogResult, error) {
 			Result  responseEnvelope `json:"result"`
 		}
 		if json.Unmarshal(data, &rpc, json.RejectUnknownMembers(true)) != nil || rpc.Version != "2.0" || rpc.ID != id {
-			return catalogResult{}, ErrA2AUnknown
+			return responseEnvelope{}, ErrA2AUnknown
 		}
 		result = rpc.Result
 	} else if json.Unmarshal(data, &result, json.RejectUnknownMembers(true)) != nil {
-		return catalogResult{}, ErrA2AUnknown
+		return responseEnvelope{}, ErrA2AUnknown
 	}
-	if result.Task != nil {
-		if result.Message != nil {
-			return catalogResult{}, ErrA2AUnknown
+	fields := 0
+	for _, raw := range []jsontext.Value{result.Message, result.Task, result.Status, result.Artifact} {
+		if raw != nil {
+			fields++
 		}
+	}
+	if fields != 1 {
+		return responseEnvelope{}, ErrA2AUnknown
+	}
+	return result, nil
+}
+
+func catalogReply(data []byte, binding, id string) (catalogResult, error) {
+	result, err := decodeEnvelope(data, binding, id)
+	if err != nil {
+		return catalogResult{}, err
+	}
+	return result.initial()
+}
+
+// Only a direct, single-part reply can deliver a result to the worker.
+func (result responseEnvelope) initial() (catalogResult, error) {
+	if result.Task != nil {
 		task, err := parseTask(result.Task)
 		return catalogResult{task: task}, err
 	}

@@ -16,17 +16,19 @@ type remoteTask struct {
 	state         a2a.TaskState
 }
 
+type remoteStatus struct {
+	State     a2a.TaskState  `json:"state"`
+	Message   jsontext.Value `json:"message"`
+	Timestamp jsontext.Value `json:"timestamp"`
+}
+
 // Project a bounded Task onto its identifiers and state. Never deliver or
 // retain status messages, artifacts, history or metadata.
 func parseTask(raw jsontext.Value) (*remoteTask, error) {
 	var t struct {
-		ID      string         `json:"id"`
-		Context jsontext.Value `json:"contextId"`
-		Status  struct {
-			State     a2a.TaskState  `json:"state"`
-			Message   jsontext.Value `json:"message"`
-			Timestamp jsontext.Value `json:"timestamp"`
-		} `json:"status"`
+		ID        string         `json:"id"`
+		Context   jsontext.Value `json:"contextId"`
+		Status    remoteStatus   `json:"status"`
 		History   jsontext.Value `json:"history"`
 		Metadata  jsontext.Value `json:"metadata"`
 		Artifacts jsontext.Value `json:"artifacts"`
@@ -43,15 +45,15 @@ func parseTask(raw jsontext.Value) (*remoteTask, error) {
 
 // A Task is evidence of delegation even if the caller has disconnected.
 // Report it on the private socket without retrying the remote operation.
-func (r *Runner) reportA2ATask(ctx context.Context, op toolauth.Operation, task remoteTask) error {
+func (r *Runner) reportA2ATask(ctx context.Context, op toolauth.Operation, task remoteTask, number uint32) error {
 	report, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	update := session.A2ATaskUpdate{
 		OperationID: op.OperationID, NodeID: op.NodeID, Route: op.A2A,
-		TaskID: task.id, ContextID: task.contextID, State: task.state, Number: 1,
+		TaskID: task.id, ContextID: task.contextID, State: task.state, Number: number,
 	}
 	if r.request(report, "/v1/tool-operations/a2a-task", update, nil, "") != nil {
 		return ErrA2ATaskUnconfirmed
 	}
-	return ErrA2ATaskObserved
+	return nil
 }

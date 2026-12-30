@@ -16,6 +16,7 @@ import (
 // CatalogTarget contains only the operator-selected interface. Do not log it.
 type CatalogTarget struct {
 	Binding, Endpoint string
+	Streaming         bool
 }
 
 func (route CatalogRoute) MatchesPolicy(body []byte) bool {
@@ -44,5 +45,5 @@ func (route CatalogRoute) Resolve(ctx context.Context, body []byte, roots *x509.
 	if err != nil || match.CatalogRoute != route {
 		return CatalogTarget{}, invalid
 	}
-	return CatalogTarget{Binding: p.Inventory.Binding, Endpoint: p.Endpoint}, nil
+	return CatalogTarget{Binding: p.Inventory.Binding, Endpoint: p.Endpoint, Streaming: p.Inventory.Streaming}, nil
 }
