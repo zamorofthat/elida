@@ -32,18 +32,19 @@ const draftToken = "draft-runner-private"
 const draftSchema = `{"additionalProperties":false,"properties":{"target":{"enum":["local-drafts"],"type":"string"},"template":{"enum":["dependency-review-v1"],"type":"string"}},"required":["template","target"],"type":"object"}`
 
 type draftFixture struct {
-	dir, job string
-	node     session.NodeID
-	manager  *session.Manager
-	sess     *session.Session
-	runs     *session.AgentRuns
-	queue    *approval.Queue
-	audit    *storage.SQLiteStore
-	db       *DraftStore
-	observer *sql.DB
-	server   *runnerapi.Server
-	done     chan error
-	writer   *Runner
+	reviewAll bool
+	dir, job  string
+	node      session.NodeID
+	manager   *session.Manager
+	sess      *session.Session
+	runs      *session.AgentRuns
+	queue     *approval.Queue
+	audit     *storage.SQLiteStore
+	db        *DraftStore
+	observer  *sql.DB
+	server    *runnerapi.Server
+	done      chan error
+	writer    *Runner
 }
 
 func newDraftFixture(t testing.TB) *draftFixture {
@@ -109,7 +110,7 @@ func (f *draftFixture) start(t testing.TB, client string) {
 		t.Fatal(err)
 	}
 	f.queue = approval.New(approval.Config{Enabled: true})
-	service := toolauth.Service{Runs: f.runs, Queue: f.queue, Drafts: f.audit, Clients: map[string]string{"local": client}}
+	service := toolauth.Service{ReviewAll: f.reviewAll, Runs: f.runs, Queue: f.queue, Drafts: f.audit, Clients: map[string]string{"local": client}}
 	socket := filepath.Join(f.dir, "api.sock")
 	f.server, err = runnerapi.Listen(socket, service, map[string]string{"local": draftToken})
 	if err != nil {

@@ -2,7 +2,9 @@ package integration
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"strconv"
 	"testing"
 	"unsafe"
 
@@ -30,5 +32,36 @@ func restrictWorker(t *testing.T) {
 	result, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, unix.SECCOMP_FILTER_FLAG_TSYNC, uintptr(unsafe.Pointer(&program)))
 	if result != 0 || errno != 0 {
 		t.Fatal("cannot restrict worker process", result, errno)
+	}
+}
+
+func checkWorkerDescriptors(t *testing.T) {
+	t.Helper()
+	// Enumerate before seccomp denies openat. The directory's own descriptor
+	// is closed by ReadDir. Runtime epoll and eventfd carry no authority here.
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fd < 3 {
+			continue
+		}
+		var st unix.Stat_t
+		err = unix.Fstat(fd, &st)
+		if err == unix.EBADF {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFREG, unix.S_IFSOCK, unix.S_IFIFO, unix.S_IFDIR:
+			t.Fatal("unexpected open worker descriptor", fd)
+		}
 	}
 }

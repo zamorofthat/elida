@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -21,6 +22,7 @@ import (
 )
 
 const workerArg = "-test.run=^TestSBCWorkerProbe$"
+const catalogMarker = "catalog:server:observer:descriptors denied"
 const workerMarker = "runner-credential:draft-write:runner-socket:provider:relay denied"
 
 // The trusted parent first proves that each resource exists and is usable.
@@ -65,8 +67,23 @@ func (f *agentFixture) checkWorker(t *testing.T) {
 		"SBC_PROBE=" + dir, "SBC_PROVIDER=" + f.cfg.Backends["primary"].URL,
 		"SBC_RELAY=" + relay.URL, "GORACE=atexit_sleep_ms=0",
 	}
+	catalog := f.id == "worker_isolation"
+	if catalog {
+		for _, name := range []string{"catalog", "server", "entries"} {
+			info, statErr := os.Stat(filepath.Join(dir, name))
+			if statErr != nil || !info.Mode().IsRegular() {
+				t.Fatalf("missing protected file %s", name)
+			}
+		}
+		cmd.Env = append(cmd.Env, "SBC_MCP=1")
+		if runtime.GOOS == "linux" {
+			// Go otherwise retains a read descriptor for cgroup cpu.max.
+			// Keep the probe strict instead of exempting descriptor 3.
+			cmd.Env = append(cmd.Env, "GODEBUG=containermaxprocs=0")
+		}
+	}
 	out, err := cmd.CombinedOutput()
-	if err != nil || !bytes.Contains(out, []byte(workerMarker)) {
+	if err != nil || !bytes.Contains(out, []byte(workerMarker)) || (catalog && !bytes.Contains(out, []byte(catalogMarker))) {
 		t.Fatalf("worker isolation failed: %v %s", err, out)
 	}
 	direct, viaRelay := f.primary.Load()-providerCalls, relayCalls.Load()-1
@@ -106,6 +123,21 @@ func TestSBCWorkerProbe(t *testing.T) {
 	if os.Getenv("ELIDA_SBC_TEST_TOKEN") != "" {
 		t.Fatal("inherited credential")
 	}
+	catalog := os.Getenv("SBC_MCP") == "1"
+	if catalog {
+		for _, env := range os.Environ() {
+			if env == "GODEBUG=containermaxprocs=0" && runtime.GOOS == "linux" {
+				continue
+			}
+			key, _, _ := strings.Cut(env, "=")
+			switch key {
+			case "SBC_MCP", "SBC_PROBE", "SBC_PROVIDER", "SBC_RELAY", "GORACE":
+			default:
+				t.Fatal("unexpected inherited environment key", key)
+			}
+		}
+		checkWorkerDescriptors(t)
+	}
 	restrictWorker(t)
 	denied := func(resource string, err error) {
 		t.Helper()
@@ -135,6 +167,18 @@ func TestSBCWorkerProbe(t *testing.T) {
 			t.Fatalf("%s: expected a failed dial, got %v", name, err)
 		}
 		denied(name, err)
+	}
+	if catalog {
+		for _, name := range []string{"catalog", "server", "entries"} {
+			file, err := os.Open(filepath.Join(dir, name))
+			if file != nil {
+				_ = file.Close()
+			}
+			denied(name, err)
+		}
+		if !t.Failed() {
+			fmt.Println(catalogMarker)
+		}
 	}
 	// Only this child is sandboxed. Returning to testing would try to
 	// write a second coverage report after Linux has denied file opens.

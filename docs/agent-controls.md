@@ -228,6 +228,8 @@ Run `go test -race -run '^TestSessionDLP' ./internal/config ./internal/session .
 
 Keep `agent_controls.mode` off on existing installations until you choose to enroll a runner. Ordinary HTTP clients keep their configured inference and tool policies. The pilot's one-call limit applies only to runner dispatch. Clients outside the pilot can continue sending multiple tool calls and returning tool results. Reserve the `ar_` session prefix and `X-Elida-Agent-Turn` header for the runner. Enabling enforcement changes instance-wide requirements, including disabling WebSocket. Use a separate instance if those settings would disrupt other clients.
 
+For the managed read-only runner, follow [Qualify a managed MCP catalog read](mcp-execution.md) before enabling a site.
+
 ### Before enabling writes
 
 1. Run the commands below on the target host and follow the [Dex and OPA procedure](enterprise-controls.md#validate-with-dex-and-open-policy-agent). Require every [acceptance case](../test/integration/testdata/agent-controls/sbc-cases.json) and all cancellation tests in each repetition, with no skips. Compare the actual invocations, receipts and database rows. Ordinary clients must still pass streaming, parallel call, tool-result and existing policy checks.
