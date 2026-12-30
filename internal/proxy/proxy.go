@@ -709,7 +709,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Extracts instruction files from trusted tag content (which policy skips)
 	if p.instructionRegistry != nil && len(requestBody) > 0 {
 		// Tool calls in the history are possible causes of a file change.
-		p.instructionRegistry.MarkCauses(sess.ID, instructionToolUses(toolCalls))
+		p.instructionRegistry.MarkCauses(sess.ID, identified, instructionToolUses(toolCalls))
 		if files := p.extractInstructionFiles(requestBody); len(files) > 0 {
 			auditMode := p.policy != nil && p.policy.IsAuditMode()
 			results := make([]instruction.ScanResult, len(files))

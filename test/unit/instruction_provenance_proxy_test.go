@@ -277,6 +277,39 @@ func TestProxyNamedExplicitInstructionChanges(t *testing.T) {
 	}
 }
 
+func TestProxyNamedFallbackAndExplicitIDCollision(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		middle []map[string]any
+	}{
+		{"shown version", []map[string]any{reminder(provB)}},
+		{"pending edit", []map[string]any{reminder(provA), editCall("edit-1")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pp := newProvenanceProxy(t, "enforce", config.ProxyAuthKey{Name: "alice", Key: "key-a"})
+			fallback := map[string]string{"X-Elida-API-Key": "key-a"}
+			explicit := map[string]string{"X-Elida-API-Key": "key-a", "X-Session-ID": "default-default"}
+			post := func(headers map[string]string, messages ...map[string]any) {
+				t.Helper()
+				status, id := send(t, pp, headers, messages...)
+				assertStatus(t, status, http.StatusOK)
+				if id != "alice:default-default" {
+					t.Fatalf("external session ID changed to %q", id)
+				}
+			}
+			post(explicit, reminder(provA))
+			post(fallback, reminder(provA))
+			post(fallback, tc.middle...)
+			assertScore(t, pp, "alice:default-default", 0)
+			post(explicit, reminder(provB))
+			assertScore(t, pp, "alice:default-default", 3)
+			if stats := pp.reg.Stats(); stats.IdentifiedSessions != 1 || stats.FallbackSessions != 1 {
+				t.Errorf("expected independent provenance chains, got %+v", stats)
+			}
+		})
+	}
+}
+
 func TestProxyClaudeHeaderIsIdentity(t *testing.T) {
 	const cc = "0c1d2e3f-aaaa-bbbb-cccc-000000000001"
 	pp := newProvenanceProxy(t, "enforce")

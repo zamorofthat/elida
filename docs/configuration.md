@@ -1490,6 +1490,9 @@ A named API key identifies the client. Several conversations can share its gener
 session, just as they can share an IP-based fallback. Both fallbacks still enforce file rules
 and record static hits. They count suppressed change findings without adding change risk.
 Send a distinct session ID for each conversation to enable change scoring.
+If an explicit ID equals a generated one, the tracker keeps separate versions and tool marks
+for each conversation type and counts both in its statistics. The external session ID, risk
+score and global path history remain shared.
 
 ### Control routes
 

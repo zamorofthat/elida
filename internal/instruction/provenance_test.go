@@ -45,7 +45,7 @@ func observe(reg *Registry, session string, identified bool, path, content strin
 }
 
 func markEdit(reg *Registry, session, id string) {
-	reg.MarkCauses(session, []ToolUse{{ID: id, Name: "Edit", Arguments: `{"file_path":"` + provPath + `"}`}})
+	reg.MarkCauses(session, true, []ToolUse{{ID: id, Name: "Edit", Arguments: `{"file_path":"` + provPath + `"}`}})
 }
 
 func TestFirstSightIsBaseline(t *testing.T) {
@@ -208,7 +208,7 @@ func TestCauseTools(t *testing.T) {
 		t.Run(r.tool+" "+r.args, func(t *testing.T) {
 			reg := newProvenanceRegistry(t)
 			observe(reg, "s1", true, r.path, provA)
-			reg.MarkCauses("s1", []ToolUse{{ID: "toolu_1", Name: r.tool, Arguments: r.args}})
+			reg.MarkCauses("s1", true, []ToolUse{{ID: "toolu_1", Name: r.tool, Arguments: r.args}})
 			o := observe(reg, "s1", true, r.path, provB)
 			if o.Change != ChangeInSession {
 				t.Fatalf("Change = %q, want %q", o.Change, ChangeInSession)
@@ -275,7 +275,7 @@ func TestObserveConcurrent(t *testing.T) {
 			for i := 0; i < 200; i++ {
 				s := fmt.Sprintf("s%d", (g+i)%4)
 				p := paths[i%len(paths)]
-				reg.MarkCauses(s, []ToolUse{{ID: fmt.Sprintf("t%d-%d", g, i), Name: "Edit", Arguments: p}})
+				reg.MarkCauses(s, true, []ToolUse{{ID: fmt.Sprintf("t%d-%d", g, i), Name: "Edit", Arguments: p}})
 				observe(reg, s, i%2 == 0, p, fmt.Sprintf("%s%d\n", provA, i%5))
 			}
 		}(g)
@@ -311,12 +311,12 @@ func TestBasenameOnlyCallIsNeverACause(t *testing.T) {
 
 	reg := newProvenanceRegistry(t)
 	observe(reg, "s1", true, provPath, provA) // a chain, for another path
-	reg.MarkCauses("s1", call)                // names only a tracked basename
+	reg.MarkCauses("s1", true, call)          // names only a tracked basename
 	if o := observe(reg, "s1", true, provPath, provB); o.Caused {
 		t.Fatal("CLAUDE.md change caused by a call naming only AGENTS.md")
 	}
 	observe(reg, "s1", true, agents, provA) // AGENTS.md now has a chain
-	reg.MarkCauses("s1", call)              // replayed: it now names a chain path
+	reg.MarkCauses("s1", true, call)        // replayed: it now names a chain path
 	o := observe(reg, "s1", true, agents, provB)
 	if o.Change != ChangeInSession {
 		t.Fatalf("Change = %q, want %q", o.Change, ChangeInSession)
@@ -461,7 +461,7 @@ func TestCauseToolsTwoClaudeMD(t *testing.T) {
 	})
 	t.Run("relative reference is one cause", func(t *testing.T) {
 		reg := setup(t)
-		reg.MarkCauses("s1", []ToolUse{{ID: "toolu_2", Name: "Bash", Arguments: `{"command":"git add CLAUDE.md"}`}})
+		reg.MarkCauses("s1", true, []ToolUse{{ID: "toolu_2", Name: "Bash", Arguments: `{"command":"git add CLAUDE.md"}`}})
 		if o := observe(reg, "s1", true, provPath, provB); !o.Caused {
 			t.Fatal("first consumer: not caused")
 		}
@@ -530,7 +530,7 @@ func TestUnidentifiedCauseIsNotGlobal(t *testing.T) {
 	reg := newProvenanceRegistry(t)
 	observe(reg, "fb", false, provPath, provA)
 	observe(reg, "s2", true, provPath, provA)
-	markEdit(reg, "fb", "toolu_1")
+	reg.MarkCauses("fb", false, []ToolUse{{ID: "toolu_1", Name: "Edit", Arguments: `{"file_path":"` + provPath + `"}`}})
 	if o := observe(reg, "fb", false, provPath, provB); !o.Caused {
 		t.Fatal("unidentified session: its own cause lost")
 	}
@@ -553,7 +553,7 @@ func observeT(reg *Registry, path, content string) Observation {
 func shownEntries(reg *Registry, session string) (total, fifo int) {
 	reg.tracker.mu.Lock()
 	defer reg.tracker.mu.Unlock()
-	s := sessionOf(reg.tracker.sessions[session])
+	s := sessionOf(reg.tracker.sessions[sessionKey{id: session, identified: true}])
 	for _, ch := range s.chains {
 		total += len(ch.shown)
 	}
@@ -615,7 +615,7 @@ func TestToolNameIsBounded(t *testing.T) {
 	for _, r := range rows {
 		reg := newProvenanceRegistry(t)
 		observe(reg, "s1", true, provPath, provA)
-		reg.MarkCauses("s1", []ToolUse{{ID: "toolu_1", Name: r.name, Arguments: `{"file_path":"` + provPath + `"}`}})
+		reg.MarkCauses("s1", true, []ToolUse{{ID: "toolu_1", Name: r.name, Arguments: `{"file_path":"` + provPath + `"}`}})
 		o := observe(reg, "s1", true, provPath, provB)
 		if !o.Caused || o.CauseTool != r.want {
 			t.Errorf("CauseTool is %d bytes (%.20q...), want %d bytes (%.20q...)", len(o.CauseTool), o.CauseTool, len(r.want), r.want)
@@ -668,7 +668,7 @@ func TestFullPathNeedsBoundary(t *testing.T) {
 		t.Run(r.args, func(t *testing.T) {
 			reg := newProvenanceRegistry(t)
 			observe(reg, "s1", true, provPath, provA)
-			reg.MarkCauses("s1", []ToolUse{{ID: "toolu_1", Name: r.tool, Arguments: r.args}})
+			reg.MarkCauses("s1", true, []ToolUse{{ID: "toolu_1", Name: r.tool, Arguments: r.args}})
 			o := observe(reg, "s1", true, provPath, provB)
 			if o.Change != ChangeInSession || o.Caused != r.caused {
 				t.Fatalf("change=%q caused=%v, want caused=%v", o.Change, o.Caused, r.caused)
@@ -701,7 +701,7 @@ func TestShownCapEvictionTerminates(t *testing.T) {
 		observeT(reg, fmt.Sprintf("/repo/d%d/CLAUDE.md", i), provA)
 	}
 	reg.tracker.mu.Lock()
-	s := sessionOf(reg.tracker.sessions["s1"])
+	s := sessionOf(reg.tracker.sessions[sessionKey{id: "s1", identified: true}])
 	// Run the eviction with a bound below the number of protected entries.
 	reg.tracker.evictShown(s, 1)
 	n := len(s.shownOrder)
