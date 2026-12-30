@@ -137,7 +137,7 @@ func TestRunnerLive_BudgetChangeApplies(t *testing.T) {
 func TestRunnerLive_AsyncDeliveryUsesTheModeInForceAtDelivery(t *testing.T) {
 	r, pe := auditRunner(t, "enforce", "enforce", highInjection)
 	sess := session.NewSession("sess-live-async", "https://backend", "127.0.0.1:1")
-	r.Bind(sess)
+	key := r.Bind(sess)
 	t.Cleanup(func() { r.Unbind(sess) })
 
 	l := r.Live()
@@ -145,7 +145,7 @@ func TestRunnerLive_AsyncDeliveryUsesTheModeInForceAtDelivery(t *testing.T) {
 	if err := r.Reconfigure(l); err != nil {
 		t.Fatalf("Reconfigure: %v", err)
 	}
-	r.OnAsync(scheduler.Request{SessionID: sess.ID, RequestID: "req-queued-under-enforce"}, asyncInput(), asyncAssessment(0.91, f64(0.02), true))
+	r.OnAsync(scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: "req-queued-under-enforce"}, asyncInput(), asyncAssessment(0.91, f64(0.02), true))
 	if v := semanticEntry(t, pe, sess.ID); !v.EvidenceOnly {
 		t.Fatal("a result delivered after the downgrade must be evidence-only")
 	}
@@ -198,7 +198,7 @@ func TestRunnerLive_EnforceRefusedWithoutAThresholdMatch(t *testing.T) {
 func TestRunnerLive_ReconfigureRacesAsyncDelivery(t *testing.T) {
 	r, pe := auditRunner(t, "enforce", "enforce", highInjection)
 	sess := session.NewSession("sess-live-race-async", "https://backend", "127.0.0.1:1")
-	r.Bind(sess)
+	key := r.Bind(sess)
 	t.Cleanup(func() { r.Unbind(sess) })
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -207,7 +207,7 @@ func TestRunnerLive_ReconfigureRacesAsyncDelivery(t *testing.T) {
 		defer wg.Done()
 		<-start
 		for i := 0; i < 20; i++ {
-			r.OnAsync(scheduler.Request{SessionID: sess.ID, RequestID: "req-async"}, asyncInput(), asyncAssessment(0.91, f64(0.02), i%2 == 0))
+			r.OnAsync(scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: "req-async"}, asyncInput(), asyncAssessment(0.91, f64(0.02), i%2 == 0))
 		}
 	}()
 	go func() {

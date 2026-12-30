@@ -665,7 +665,7 @@ func TestRunner_AsyncRecordsFutureActivityOnce(t *testing.T) {
 		t.Fatal("an async result for an unbound session must land nowhere")
 	}
 
-	r.Bind(sess)
+	req.BindingKey = r.Bind(sess)
 	r.OnAsync(req, in, a)
 	r.OnAsync(req, in, a) // a redelivery of the same decision
 	got := sess.GetSemanticShadow()
@@ -990,9 +990,9 @@ func TestRunner_UnbindDropsLateAsyncResults(t *testing.T) {
 			{Signal: decision.SignalInjection, Probability: 0.8, Answered: true, Window: w},
 		},
 	}
-	r.Bind(sess)
+	key := r.Bind(sess)
 	r.Unbind(sess)
-	r.OnAsync(scheduler.Request{SessionID: sess.ID, RequestID: "req-1"}, decision.Input{SourceRole: "tool"}, a)
+	r.OnAsync(scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: "req-1"}, decision.Input{SourceRole: "tool"}, a)
 	if len(sess.GetSemanticShadow()) != 0 {
 		t.Fatal("an async result after Unbind must not land on the ended session")
 	}

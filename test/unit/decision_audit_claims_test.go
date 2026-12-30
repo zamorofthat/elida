@@ -104,8 +104,8 @@ func TestAuditClaims_ConcurrentRedeliveryRecordsOnce(t *testing.T) {
 	rec := &recordingPolicy{}
 	r := recorderRunner(t, "audit", 0.3, rec, nil)
 	sess := session.NewSession("sess-redeliver", "https://backend", "127.0.0.1:1")
-	r.Bind(sess)
-	req := scheduler.Request{SessionID: sess.ID, RequestID: "req-1"}
+	key := r.Bind(sess)
+	req := scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: "req-1"}
 	a := asyncAssessment(0.91, f64(0.02), false)
 
 	var wg sync.WaitGroup
@@ -147,6 +147,7 @@ func TestAuditClaims_InlineThenAsyncSameWindowRecordsOnce(t *testing.T) {
 	}
 
 	// The async lane delivers the same window of the same request.
+	key := r.Bind(sess)
 	sh := shadow[0]
 	w := decision.Window{
 		StartByte: sh.WindowStartByte, EndByte: sh.WindowEndByte,
@@ -164,7 +165,7 @@ func TestAuditClaims_InlineThenAsyncSameWindowRecordsOnce(t *testing.T) {
 	if len(vs) != 1 || vs[0].DecisionID != sh.DecisionID {
 		t.Fatalf("fixture: the async window must have the inline DecisionID %q, got %+v", sh.DecisionID, vs)
 	}
-	r.OnAsync(scheduler.Request{SessionID: sess.ID, RequestID: "req-1"}, in, a)
+	r.OnAsync(scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: "req-1"}, in, a)
 
 	if n := len(rec.snapshot()); n != 1 {
 		t.Fatalf("an inline+async pair for one window must record one violation, got %d", n)
@@ -178,9 +179,9 @@ func TestAuditClaims_ShadowModeNeverCallsThePolicy(t *testing.T) {
 	rec := &recordingPolicy{}
 	r := recorderRunner(t, "shadow", 0.3, rec, nil)
 	sess := session.NewSession("sess-shadow-rec", "https://backend", "127.0.0.1:1")
-	r.Bind(sess)
+	key := r.Bind(sess)
 	for i, p := range []float64{0.95, 0.35, 0.1} {
-		r.OnAsync(scheduler.Request{SessionID: sess.ID, RequestID: fmt.Sprintf("req-%d", i)}, asyncInput(), asyncAssessment(p, f64(0.01), true))
+		r.OnAsync(scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: fmt.Sprintf("req-%d", i)}, asyncInput(), asyncAssessment(p, f64(0.01), true))
 	}
 	if n := len(rec.snapshot()); n != 0 {
 		t.Fatalf("shadow mode must never record a violation, got %d", n)
@@ -197,9 +198,9 @@ func TestAuditClaims_EnforceRecordsOrdinaryInjectionAndEvidenceOnlyElevated(t *t
 		t.Fatalf("fixture: EffectiveMode = %q", r.EffectiveMode())
 	}
 	sess := session.NewSession("sess-enforce-now", "https://backend", "127.0.0.1:1")
-	r.Bind(sess)
-	r.OnAsync(scheduler.Request{SessionID: sess.ID, RequestID: "req-hi"}, asyncInput(), asyncAssessment(0.91, f64(0.01), true))
-	r.OnAsync(scheduler.Request{SessionID: sess.ID, RequestID: "req-lo"}, asyncInput(), asyncAssessment(0.35, f64(0.01), true))
+	key := r.Bind(sess)
+	r.OnAsync(scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: "req-hi"}, asyncInput(), asyncAssessment(0.91, f64(0.01), true))
+	r.OnAsync(scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: "req-lo"}, asyncInput(), asyncAssessment(0.35, f64(0.01), true))
 
 	calls := rec.snapshot()
 	if len(calls) != 2 {
@@ -244,8 +245,8 @@ func TestAuditClaims_ElevatedSemantics(t *testing.T) {
 			rec := &recordingPolicy{}
 			r := recorderRunner(t, "audit", tc.elevated, rec, nil)
 			sess := session.NewSession("sess-elev-sem", "https://backend", "127.0.0.1:1")
-			r.Bind(sess)
-			r.OnAsync(scheduler.Request{SessionID: sess.ID, RequestID: "req-1"}, asyncInput(), asyncAssessment(tc.inj, tc.aux, tc.complete))
+			key := r.Bind(sess)
+			r.OnAsync(scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: "req-1"}, asyncInput(), asyncAssessment(tc.inj, tc.aux, tc.complete))
 
 			calls := rec.snapshot()
 			if tc.want == "" {
@@ -291,9 +292,9 @@ func TestAuditClaims_UnansweredInjectionRecordsNothing(t *testing.T) {
 	rec := &recordingPolicy{}
 	r := recorderRunner(t, "audit", 0.3, rec, nil)
 	sess := session.NewSession("sess-unans", "https://backend", "127.0.0.1:1")
-	r.Bind(sess)
+	key := r.Bind(sess)
 	w := decision.Window{EndByte: 40, LocalEndByte: 40}
-	r.OnAsync(scheduler.Request{SessionID: sess.ID, RequestID: "req-1"}, asyncInput(), decision.Assessment{
+	r.OnAsync(scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: "req-1"}, asyncInput(), decision.Assessment{
 		Decisions: []decision.Decision{
 			{Signal: decision.SignalInjection, Probability: 0.99, Answered: false, Window: w},
 			{Signal: decision.SignalHumanDirected, Probability: 0.01, Answered: true, Window: w},
