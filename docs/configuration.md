@@ -1492,7 +1492,8 @@ and record static hits. They count suppressed change findings without adding cha
 Send a distinct session ID for each conversation to enable change scoring.
 If an explicit ID equals a generated one, the tracker keeps separate versions and tool marks
 for each conversation type and counts both in its statistics. The external session ID, risk
-score and global path history remain shared.
+score and global path history remain shared. Both chains share up to 512 static rule
+marks while either is tracked. Additional distinct hits beyond that limit can score again.
 
 ### Control routes
 

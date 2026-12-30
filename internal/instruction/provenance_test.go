@@ -171,6 +171,25 @@ func TestStaticHitsOncePerSessionPathRule(t *testing.T) {
 	}
 }
 
+func TestStaticHitsFollowPolicySessionEviction(t *testing.T) {
+	reg := newProvenanceRegistry(t)
+	reg.tracker.maxSessions = 2
+	check := func(id string, identified bool, want int) {
+		t.Helper()
+		o := observe(reg, id, identified, provPath, "x = eval(y)\n")
+		if len(o.Static) != want {
+			t.Fatalf("%s identified=%v: got %d static hits, want %d", id, identified, len(o.Static), want)
+		}
+	}
+	check("shared", true, 1)
+	check("shared", false, 0)
+	check("second", true, 1) // evicts the explicit chain only
+	check("shared", true, 0)
+	check("third", true, 1)
+	check("fourth", true, 1) // both shared chains are now gone
+	check("shared", false, 1)
+}
+
 func TestShapeDetectedFileHasNoChain(t *testing.T) {
 	reg := newProvenanceRegistry(t)
 	c1 := "x = eval(y)\n"

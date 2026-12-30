@@ -665,6 +665,18 @@ func sessionOf(el *list.Element) *sessionState {
 	return s
 }
 
+// Static hits count once per public policy session. Share their marks
+// until both provenance chains leave the LRU. Caller holds t.mu.
+func (t *Tracker) staticMarksFor(key sessionKey) map[uint64]struct{} {
+	peer := sessionKey{id: key.id, identified: !key.identified}
+	if el := t.sessions[peer]; el != nil {
+		if s := sessionOf(el); s != nil {
+			return s.staticMarks
+		}
+	}
+	return make(map[uint64]struct{})
+}
+
 // touchSession returns the session's state, creating it and evicting the
 // least recently observed session beyond the bound.
 func (t *Tracker) touchSession(key sessionKey) *sessionState {
@@ -678,7 +690,7 @@ func (t *Tracker) touchSession(key sessionKey) *sessionState {
 		key:         key,
 		chains:      make(map[string]*chain),
 		causeMarks:  make(map[uint64]struct{}),
-		staticMarks: make(map[uint64]struct{}),
+		staticMarks: t.staticMarksFor(key),
 	}
 	t.sessions[key] = t.sessionLRU.PushFront(s)
 	for len(t.sessions) > t.maxSessions {
