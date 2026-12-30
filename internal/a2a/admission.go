@@ -2,8 +2,10 @@ package a2a
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
 	"slices"
@@ -15,6 +17,7 @@ const maxPolicyBytes = 16 << 10
 var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type policy struct {
+	Profile   string    `json:"profile"`
 	AgentID   string    `json:"agent_id"`
 	Endpoint  string    `json:"endpoint"`
 	Enabled   bool      `json:"enabled"`
@@ -24,9 +27,10 @@ type policy struct {
 
 // Match reports one successful comparison. It grants no permission to invoke an agent.
 type Match struct {
-	AgentID    string    `json:"agent_id"`
-	CardSHA256 string    `json:"card_sha256"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	CatalogRoute CatalogRoute `json:"catalog_route,omitzero"`
+	AgentID      string       `json:"agent_id"`
+	CardSHA256   string       `json:"card_sha256"`
+	ExpiresAt    time.Time    `json:"expires_at"`
 }
 
 // Check takes a trusted operator policy. Only that policy selects the destination.
@@ -54,11 +58,25 @@ func check(ctx context.Context, r io.Reader, fetch func(context.Context, string,
 	if ctx.Err() != nil || !time.Now().Before(p.ExpiresAt) {
 		return Match{}, errors.New("agent review expired or check canceled during discovery")
 	}
-	return Match{AgentID: p.AgentID, CardSHA256: current.CardSHA256, ExpiresAt: p.ExpiresAt}, nil
+	match := Match{AgentID: p.AgentID, CardSHA256: current.CardSHA256, ExpiresAt: p.ExpiresAt}
+	if p.Profile == catalogProfile {
+		if !current.supportsCatalog {
+			return Match{}, errors.New("agent card does not support the catalog profile")
+		}
+		match.CatalogRoute = CatalogRoute{
+			AgentID:      p.AgentID,
+			PolicySHA256: fmt.Sprintf("%x", sha256.Sum256(body)),
+			ExpiresAt:    p.ExpiresAt.UTC().Format(time.RFC3339Nano),
+		}
+	}
+	return match, nil
 }
 
 func (p policy) valid() bool {
 	v := p.Inventory
+	if p.Profile != "" && (p.Profile != catalogProfile || len(v.SkillIDs) != 1 || v.SkillIDs[0] != "catalog.read") {
+		return false
+	}
 	if !skillID.MatchString(p.AgentID) || !digestPattern.MatchString(v.CardSHA256) ||
 		v.ProtocolVersion != protocolVersion || len(v.SkillIDs) == 0 {
 		return false

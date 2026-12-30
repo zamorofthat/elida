@@ -257,6 +257,14 @@ The file limit is 16 KiB. The local agent ID follows the skill ID format. Use an
 
 A match applies to that snapshot only. It grants no task access and makes no claim about the publisher's signing key. Set `enabled` to false to withdraw the review for future checks. Review changes independently before replacing a pin.
 
+#### Pin a read-only catalog interface
+
+For an operator-reviewed catalog service, add `"profile": "catalog.read/v1"` to the top level of the policy. This optional ELIDA profile requires exactly one advertised skill, `catalog.read`. Its effective input and output modes must each be exactly `["application/json"]`. Skill-specific modes override the defaults. The pilot supports no agent or skill authentication requirements. Use only an independently controlled service with network access restricted to the trusted host.
+
+Run `elida a2a check POLICY.json` again. A match now also returns `catalog_route` with the local agent ID, UTC expiry and `policy_sha256`. The digest covers the exact policy file, including the destination, binding, card pin, scope, expiry and whitespace. Keep the reviewed file and route together. Recheck after any change.
+
+A route identifies the operator's selection. It cannot prove a remote service honors the read-only contract. This check sends no task and gives no runner permission to act. Omit the profile to perform an ordinary card comparison.
+
 ---
 
 ## Claude Code / Cursor / AI IDEs

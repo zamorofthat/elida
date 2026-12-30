@@ -4,6 +4,7 @@ package a2a
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ const (
 // Inventory contains untrusted claims about one explicitly selected interface.
 // CardSHA256 covers the original bytes, including fields omitted from the inventory.
 type Inventory struct {
+	supportsCatalog   bool
 	CardSHA256        string   `json:"card_sha256"`
 	ProtocolVersion   string   `json:"protocol_version"`
 	Binding           string   `json:"binding"`
@@ -91,9 +93,10 @@ func plainPath(p string) bool {
 }
 
 type agentCard struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Version     string `json:"version"`
+	Security    jsontext.Value `json:"securityRequirements"`
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Version     string         `json:"version"`
 	Interfaces  []struct {
 		URL     string `json:"url"`
 		Binding string `json:"protocolBinding"`
@@ -111,10 +114,13 @@ type agentCard struct {
 	Input  []string `json:"defaultInputModes"`
 	Output []string `json:"defaultOutputModes"`
 	Skills []struct {
-		ID          string   `json:"id"`
-		Name        string   `json:"name"`
-		Description string   `json:"description"`
-		Tags        []string `json:"tags"`
+		Security    jsontext.Value `json:"securityRequirements"`
+		Input       jsontext.Value `json:"inputModes"`
+		Output      jsontext.Value `json:"outputModes"`
+		ID          string         `json:"id"`
+		Name        string         `json:"name"`
+		Description string         `json:"description"`
+		Tags        []string       `json:"tags"`
 	} `json:"skills"`
 }
 
@@ -153,6 +159,7 @@ func inspect(body []byte, binding, endpoint string) (Inventory, error) {
 		ids = append(ids, s.ID)
 	}
 	return Inventory{
+		supportsCatalog:   c.supportsCatalog(),
 		CardSHA256:        fmt.Sprintf("%x", sha256.Sum256(body)),
 		ProtocolVersion:   protocolVersion,
 		Binding:           binding,
