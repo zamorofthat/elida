@@ -8,6 +8,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"elida/internal/a2a"
+	"elida/internal/mcpcatalog"
 )
 
 // AgentJobPrefix marks runner-owned IDs for removal from provider headers.
@@ -22,6 +25,8 @@ var (
 // AgentInitiator is supplied by the authenticated control plane only.
 type AgentInitiator struct {
 	Issuer, Subject, Runner, Client, Profile string
+	MCPCatalog                               mcpcatalog.Registration `json:"-"`
+	A2ACatalog                               a2a.CatalogRoute        `json:"-"`
 }
 
 type AgentTicket struct {
@@ -78,10 +83,21 @@ type NodeView struct {
 	Denied      uint64           `json:"children_denied"`
 }
 
+// A2ABudget counts local reservations across a managed job, including
+// grants whose final audit or delivery could not be confirmed.
+type A2ABudget struct {
+	Limit int `json:"limit"`
+	Used  int `json:"used"`
+}
+
+const maxA2AReservations = 16
+
 type RunView struct {
-	JobID     string     `json:"job_id"`
-	ExpiresAt time.Time  `json:"expires_at"`
-	Nodes     []NodeView `json:"nodes"`
+	A2AOperations []A2AOperationView `json:"a2a_operations,omitempty"`
+	A2ABudget     *A2ABudget         `json:"a2a_budget,omitempty"`
+	JobID         string             `json:"job_id"`
+	ExpiresAt     time.Time          `json:"expires_at"`
+	Nodes         []NodeView         `json:"nodes"`
 }
 
 type agentJob struct {
@@ -94,6 +110,11 @@ type agentJob struct {
 	nodes                 []*agentNode
 	operations            map[string]*toolOperation
 	catalogReadAuthorized bool
+	a2aReservations       int
+}
+
+func (j *agentJob) a2aExhausted() bool {
+	return j.a2aReservations >= maxA2AReservations
 }
 
 // AgentRuns is process-local. No job, ticket or incarnation comes from history.
@@ -134,6 +155,18 @@ func (r *AgentRuns) Start(op AgentInitiator, expiry time.Time) (AgentTicket, err
 	now := r.now()
 	if op.Subject == "" || op.Issuer == "" || op.Client == "" || op.Runner == "" || op.Profile == "" || !now.Before(expiry) {
 		return AgentTicket{}, errors.New("invalid agent initiator")
+	}
+	if op.MCPCatalog != (mcpcatalog.Registration{}) && (!r.ToolsEnabled() || op.Profile != "reader" || !op.MCPCatalog.Valid()) {
+		return AgentTicket{}, ErrToolDenied
+	}
+	if !op.A2ACatalog.IsZero() {
+		limit, ok := op.A2ACatalog.Deadline()
+		if !r.ToolsEnabled() || op.Profile != "reader" || op.MCPCatalog != (mcpcatalog.Registration{}) || !ok || !now.Before(limit) {
+			return AgentTicket{}, ErrToolDenied
+		}
+		if expiry.After(limit) {
+			expiry = limit
+		}
 	}
 	pending := 0
 	for _, j := range r.jobs {
