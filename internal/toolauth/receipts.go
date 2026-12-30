@@ -12,11 +12,11 @@ type DraftHistory interface {
 }
 
 func (r Receipt) ValidRead() bool {
-	return ValidOperationID(r.OperationID) && r.RecordRef == "" && (r.Outcome == "succeeded" || r.Outcome == "failed")
+	return ValidOperationID(r.OperationID) && r.RecordRef == "" && (r.Outcome == "succeeded" || r.Outcome == "failed" && !r.DeliveryWithheld)
 }
 
 func (r Receipt) ValidDraft() bool {
-	if !ValidOperationID(r.OperationID) {
+	if r.DeliveryWithheld || !ValidOperationID(r.OperationID) {
 		return false
 	}
 	switch r.Outcome {
@@ -32,7 +32,7 @@ func (s *Service) Record(ctx context.Context, p session.RunnerPrincipal, receipt
 	id := receipt.OperationID
 	if receipt.ValidRead() {
 		if _, ok := s.Runs.ToolState(p, id); ok {
-			return s.Runs.RecordRead(p, id, receipt.Outcome)
+			return s.Runs.RecordRead(p, id, session.ToolResult{Outcome: receipt.Outcome, DeliveryWithheld: receipt.DeliveryWithheld})
 		}
 	}
 	if !receipt.ValidDraft() || s.Drafts == nil || s.Clients[p.Runner] == "" {
@@ -51,7 +51,7 @@ func (s *Service) Lookup(ctx context.Context, p session.RunnerPrincipal, id stri
 		return Receipt{}, session.ErrToolDenied
 	}
 	if state, ok := s.Runs.ToolState(p, id); ok {
-		return Receipt{OperationID: id, Outcome: state}, nil
+		return Receipt{OperationID: id, Outcome: state.Outcome, DeliveryWithheld: state.DeliveryWithheld}, nil
 	}
 	if s.Drafts == nil || s.Clients[p.Runner] == "" {
 		return Receipt{}, session.ErrToolDenied
