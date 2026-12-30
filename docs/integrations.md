@@ -215,6 +215,20 @@ session:
 - ELIDA does not parse A2A messages. Policy rules scan the request and response text as they do for any backend.
 - `contextId` is sent by the client. See the security note under [Body-Derived Session Identity](configuration.md#body-derived-session-identity-sessionderive_from).
 
+### Inspect a public Agent Card (experimental)
+
+Choose an interface URL from a trusted operator inventory. For example, to inspect an agent that serves JSON-RPC at `/a2a`, run
+
+```sh
+elida a2a discover JSONRPC https://agent.example/a2a
+```
+
+The command requests `https://agent.example/.well-known/agent-card.json` once, directly over HTTPS. It requires exactly one matching [A2A 1.0 interface](https://a2a-protocol.org/latest/specification/) for the supplied URL and binding (`JSONRPC` or `HTTP+JSON`). Use the exact URL, including any trailing slash. The URL must have a plain path without dot segments, percent escapes, credentials, query or fragment. Use this command only with destinations you administer or have approved.
+
+The JSON result lists the binding, protocol version, skill IDs, and advertised support for streaming, push notifications and extended cards. The `card_sha256` digest covers every byte of the response body. A formatting change alone can change it. Treat the inventory as untrusted. Review changes independently before trusting an agent. The command does not verify card signatures, register agents, send tasks or grant permissions.
+
+Discovery uses a five-second timeout, accepts up to 256 KiB of uncompressed `application/json`, and ignores proxy environment variables. It sends no credentials and follows no redirects or links in the card. This pilot excludes tenant-specific interfaces and required extensions. Skill IDs must be unique, start with an ASCII letter or digit and use at most 128 ASCII letters, digits, dots, colons, underscores or hyphens. Other interfaces on the card are never contacted. These constraints apply only to the discovery command.
+
 ---
 
 ## Claude Code / Cursor / AI IDEs
