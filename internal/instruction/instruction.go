@@ -1,6 +1,7 @@
 package instruction
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -174,4 +175,25 @@ type Record struct {
 	SessionCount int         `json:"session_count"`
 	PrevHash     string      `json:"prev_hash,omitempty"`
 	Diff         string      `json:"diff,omitempty"`
+}
+
+// Redact prepares a history row for storage or display under the current policy.
+func (r *Record) Redact(red Redactor) {
+	if red == nil {
+		return
+	}
+	if toggle, ok := red.(interface{ IsEnabled() bool }); ok && !toggle.IsEnabled() {
+		return
+	}
+	r.Content = red.Redact(r.Content)
+	if r.Diff != "" {
+		r.Diff = red.Redact(r.Diff)
+	}
+
+	// A match can lack the surrounding label needed by a redaction pattern.
+	// Drop excerpts on a copy so the live scan and its cache stay intact.
+	r.ScanResults = slices.Clone(r.ScanResults)
+	for i := range r.ScanResults {
+		r.ScanResults[i].MatchedText = ""
+	}
 }

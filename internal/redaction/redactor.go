@@ -462,6 +462,9 @@ func NewFromConfig(cfg Config) (*PatternRedactor, error) {
 // NoopRedactor is a redactor that does nothing (for when redaction is disabled)
 type NoopRedactor struct{}
 
+// IsEnabled reports that this redactor leaves captured evidence intact.
+func (*NoopRedactor) IsEnabled() bool { return false }
+
 // Redact returns the content unchanged
 func (r *NoopRedactor) Redact(content string) string {
 	return content
