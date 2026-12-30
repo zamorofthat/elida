@@ -412,6 +412,9 @@ func (r *AgentRuns) RecordRead(p RunnerPrincipal, id string, result ToolResult) 
 	r.mu.Lock()
 	defer r.unlock()
 	op.writing = nil
+	if op.a2a != nil {
+		op.a2a.receiptUnconfirmed = err != nil
+	}
 	defer close(pending.done)
 	if err != nil {
 		pending.err = ErrToolUnavailable

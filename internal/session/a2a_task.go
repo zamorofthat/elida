@@ -17,18 +17,20 @@ type A2ATaskUpdate struct {
 // A2ATaskStatus contains only operation-scoped references. Neither raw
 // remote identifier is retained in the registry or written to history.
 type A2ATaskStatus struct {
-	TaskRef, ContextRef string
-	State               a2a.TaskState
-	Number              uint32
+	TaskRef    string        `json:"task_ref"`
+	ContextRef string        `json:"context_ref,omitempty"`
+	State      a2a.TaskState `json:"state"`
+	Number     uint32        `json:"number"`
 }
 
 // Limit history growth even if a peer sends many updates for one read.
 const maxTaskUpdates = 64
 
 type taskObservationState struct {
-	status  A2ATaskStatus
-	pending *AgentEvent
-	writing bool
+	status    A2ATaskStatus
+	committed A2ATaskStatus
+	pending   *AgentEvent
+	writing   bool
 }
 
 func (u A2ATaskUpdate) status() A2ATaskStatus {
@@ -78,7 +80,11 @@ func (r *AgentRuns) ObserveA2ATask(p RunnerPrincipal, u A2ATaskUpdate) error {
 		event := r.operationEvent(j, op, u.OperationID, "a2a_task", string(status.State))
 		event.A2ATaskRef, event.A2AContextRef = status.TaskRef, status.ContextRef
 		event.A2AUpdate = status.Number
-		op.task = &taskObservationState{status: status, pending: &event}
+		if op.task == nil {
+			op.task = &taskObservationState{}
+		}
+		op.task.status = status
+		op.task.pending = &event
 	}
 
 	// Reserve the exact observation and sequence across failed writes.
@@ -102,6 +108,7 @@ func (r *AgentRuns) ObserveA2ATask(p RunnerPrincipal, u A2ATaskUpdate) error {
 	if err != nil {
 		return ErrToolUnavailable
 	}
+	task.committed = task.status
 	task.pending = nil
 	return nil
 }

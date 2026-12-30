@@ -2,8 +2,10 @@ package control
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"elida/internal/mcpcatalog"
 	"elida/internal/policy"
 	"elida/internal/session"
+	"elida/internal/toolauth"
 )
 
 type jobLogin struct{ fakeLogin }
@@ -159,9 +162,8 @@ func catalogControl(t *testing.T, managed config.AgentRunner) (*Handler, *sessio
 	return h, m, runs
 }
 
-func configuredCatalogTurn(t *testing.T, managed config.AgentRunner, pin string) (*session.AgentRuns, session.RunnerPrincipal, session.ToolTurnRequest) {
+func configuredCatalogTurn(t *testing.T, managed config.AgentRunner, pin string, h *Handler, m *session.Manager, runs *session.AgentRuns) (session.RunnerPrincipal, session.ToolTurnRequest) {
 	t.Helper()
-	h, m, runs := catalogControl(t, managed)
 	for body, want := range map[string]int{
 		`{"runner":"managed","profile":"reader","a2a":{}}`:         400,
 		`{"runner":"managed","profile":"reader","a2a_catalog":{}}`: 400,
@@ -203,13 +205,14 @@ func configuredCatalogTurn(t *testing.T, managed config.AgentRunner, pin string)
 	if _, err = runs.ReserveToolTurn(t.Context(), runner, turn); err == nil {
 		t.Fatal("control job silently selected local adapter")
 	}
-	return runs, runner, turn
+	return runner, turn
 }
 
 func TestA2ARegisteredRunner(t *testing.T) {
 	route := a2a.CatalogRoute{AgentID: "stock-private", PolicySHA256: strings.Repeat("a", 64), ExpiresAt: time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339Nano)}
 	managed := config.AgentRunner{Name: "managed", Client: "catalog", Operators: []string{"person-operator"}, Profiles: []string{"reader"}, A2ACatalog: &route, BackendsAfterCatalogRead: []string{"private"}}
-	runs, runner, turn := configuredCatalogTurn(t, managed, route.AgentID)
+	h, m, runs := catalogControl(t, managed)
+	runner, turn := configuredCatalogTurn(t, managed, route.AgentID, h, m, runs)
 	turn.A2A = route
 	changed := turn
 	changed.A2A.PolicySHA256 = strings.Repeat("b", 64)
@@ -218,6 +221,66 @@ func TestA2ARegisteredRunner(t *testing.T) {
 	}
 	if _, err := runs.ReserveToolTurn(t.Context(), runner, turn); err != nil {
 		t.Fatal("lost configured A2A route", err)
+	}
+}
+
+func TestA2AInspectOperationAccess(t *testing.T) {
+	route := a2a.CatalogRoute{AgentID: "stock-private", PolicySHA256: strings.Repeat("a", 64), ExpiresAt: time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)}
+	managed := config.AgentRunner{Name: "managed", Client: "catalog", Operators: []string{"person-operator"}, Profiles: []string{"reader"}, A2ACatalog: &route, BackendsAfterCatalogRead: []string{"private"}}
+	h, m, runs := catalogControl(t, managed)
+	runner, turn := configuredCatalogTurn(t, managed, route.AgentID, h, m, runs)
+	turn.A2A = route
+	body := []byte("private-input")
+	turn.BodySHA256 = fmt.Sprintf("%x", sha256.Sum256(body))
+	grant, err := runs.ReserveToolTurn(t.Context(), runner, turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := turn.JobID + ".root"
+	s, ok := m.Get(session.NamedSessionID(managed.Client, raw, ""))
+	if !ok {
+		t.Fatal("session")
+	}
+	proposal, ok := m.ClaimToolTurn(s, grant.TurnID, turn.Method, turn.Path, body)
+	if !ok || proposal == nil {
+		t.Fatal("claim")
+	}
+	terms := session.Terms{Model: "model", Tools: map[string]string{mcpcatalog.Tool: mcpcatalog.SchemaDigest()}}
+	proposal.Finish(terms, "backend", "call", "catalog_read")
+	op := toolauth.NewA2ARead(turn.JobID, turn.NodeID, grant.TurnID, "call", route)
+	if _, err := runs.ReserveTool(t.Context(), runner, op.ToolBinding, op.Tool, nil); err != nil {
+		t.Fatal(err)
+	}
+	u := session.A2ATaskUpdate{OperationID: op.OperationID, NodeID: turn.NodeID, Route: route, TaskID: "private-task", ContextID: "private-context", State: a2a.Submitted, Number: 1}
+	if err := runs.ObserveA2ATask(runner, u); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Kill(s.ID) {
+		t.Fatal("kill")
+	}
+	path := "agent-runs/" + turn.JobID
+	for _, token := range []string{"unassigned", "viewer", "admin-key"} {
+		w := opRequest(h, token, "GET", path, "", "")
+		missing := opRequest(h, token, "GET", "agent-runs/missing", "", "")
+		if w.Code < 400 || w.Code != missing.Code || w.Body.String() != missing.Body.String() {
+			t.Fatal("operation existence leaked")
+		}
+	}
+	for _, token := range []string{"operator", "admin"} {
+		w := opRequest(h, token, "GET", path, "", "")
+		var view session.RunView
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(w.Body.Bytes(), &view) != nil || len(view.A2AOperations) != 1 {
+			t.Fatal("missing operation")
+		}
+		got := view.A2AOperations[0]
+		if got.OperationRef != session.A2AOperationRef(op.OperationID) || !got.BranchClosed || got.Task == nil || got.Task.State != a2a.Submitted || got.CancelRequest != "unsupported" {
+			t.Fatal("wrong remote status after kill")
+		}
+		for _, private := range []string{raw, string(body), "person-operator", u.TaskID, u.ContextID, op.OperationID, route.AgentID, route.PolicySHA256} {
+			if strings.Contains(w.Body.String(), private) {
+				t.Fatal("private data in operation")
+			}
+		}
 	}
 }
 
@@ -252,7 +315,8 @@ func TestA2ACatalogCannotStartLocalJob(t *testing.T) {
 func TestMCPRegisteredRunner(t *testing.T) {
 	reg := mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 2, ProtocolVersion: mcpcatalog.ProtocolVersion, SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: strings.Repeat("a", 64), ResourceSHA256: strings.Repeat("b", 64)}
 	managed := config.AgentRunner{Name: "managed", Client: "catalog", Operators: []string{"person-operator"}, Profiles: []string{"reader"}, MCPCatalog: &reg}
-	runs, runner, turn := configuredCatalogTurn(t, managed, reg.BinarySHA256)
+	h, m, runs := catalogControl(t, managed)
+	runner, turn := configuredCatalogTurn(t, managed, reg.BinarySHA256, h, m, runs)
 	turn.MCP = reg.NewBinding()
 	stale := turn
 	stale.MCP.Revision--

@@ -93,10 +93,11 @@ type A2ABudget struct {
 const maxA2AReservations = 16
 
 type RunView struct {
-	A2ABudget *A2ABudget `json:"a2a_budget,omitempty"`
-	JobID     string     `json:"job_id"`
-	ExpiresAt time.Time  `json:"expires_at"`
-	Nodes     []NodeView `json:"nodes"`
+	A2AOperations []A2AOperationView `json:"a2a_operations,omitempty"`
+	A2ABudget     *A2ABudget         `json:"a2a_budget,omitempty"`
+	JobID         string             `json:"job_id"`
+	ExpiresAt     time.Time          `json:"expires_at"`
+	Nodes         []NodeView         `json:"nodes"`
 }
 
 type agentJob struct {

@@ -113,6 +113,17 @@ All branches of a managed A2A job share 16 catalog read reservations. The operat
 
 ELIDA charges a slot after the final policy and approval checks, before writing the grant. An earlier refusal or failed intent write costs no slot. A failed grant write, lost reply, missing receipt or killed branch leaves the reservation spent. This conservative count can exceed the number of calls that reached the agent. Once all slots are spent, ELIDA refuses new tool turns and rejects outstanding proposals with the audit reason `a2a_budget_exhausted`.
 
+#### Inspect a managed read
+
+The initiating OIDC operator or an administrator from the same issuer can inspect `a2a_operations` on the live run. Match each `node_id` to the run tree. The list is sorted by `operation_ref`, a digest of the job-scoped operation ID. Local and MCP runs omit the list.
+
+- `authorization` records the local decision. A grant alone leaves the receipt unknown.
+- `receipt` and `delivery_withheld` describe a direct read. A remote task can report completion without supplying a direct result.
+- `task` shows the last acknowledged observation. For result evidence, `missing` means no receipt or task observation, `recorded` means a confirmed write and `unconfirmed` means a write is pending or failed. The previous confirmed task remains visible while a newer write is unconfirmed.
+- `branch_closed` describes local authority. The anonymous catalog profile reports `cancel_request` as `unsupported` because it cannot authenticate task ownership for cancellation. Only a reported task state of `TASK_STATE_CANCELED` indicates that the peer reported cancellation.
+
+This live view expires with the job. It cannot restore authority after restart.
+
 #### Dispatch one A2A catalog read
 
 A trusted Go host can construct `toolrunner.NewA2AReader` with the private runner socket, credentials, job, node and approved route. Its `Policy` callback must read a fresh snapshot of the operator file, honor cancellation, enforce the 16 KiB limit and return an error if review is withdrawn. `Roots` defaults to system TLS trust. Keep this host, the policy file and the remote network path out of worker control.

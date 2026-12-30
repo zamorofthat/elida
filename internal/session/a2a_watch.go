@@ -16,9 +16,10 @@ type A2ADispatch struct {
 }
 
 type a2aGrant struct {
-	until           time.Time
-	disconnected    <-chan struct{}
-	deliveryClaimed bool
+	until              time.Time
+	disconnected       <-chan struct{}
+	deliveryClaimed    bool
+	receiptUnconfirmed bool
 }
 
 func (r *AgentRuns) visitA2AGrant(ctx context.Context, p RunnerPrincipal, q A2ADispatch, visit func(*agentNode, *a2aGrant) error) error {

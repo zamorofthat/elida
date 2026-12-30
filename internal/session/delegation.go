@@ -186,6 +186,7 @@ func (r *AgentRuns) Inspect(id, issuer, subject string, admin bool) (RunView, bo
 	r.refresh(j)
 	view := RunView{JobID: id, ExpiresAt: j.expiresAt, Nodes: make([]NodeView, 0, len(j.nodes))}
 	if !j.initiator.A2ACatalog.IsZero() {
+		view.A2AOperations = j.a2aOperations()
 		view.A2ABudget = &A2ABudget{Limit: maxA2AReservations, Used: j.a2aReservations}
 	}
 	for _, n := range j.nodes {
