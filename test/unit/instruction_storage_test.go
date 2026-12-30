@@ -1,11 +1,14 @@
 package unit
 
 import (
+	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"elida/internal/instruction"
+	"elida/internal/instructionstore"
 	"elida/internal/storage"
 )
 
@@ -23,6 +26,51 @@ func newInstructionTestStore(t *testing.T) *storage.SQLiteStore {
 		t.Fatal(err)
 	}
 	return store
+}
+
+type failedInstructionRead struct {
+	instruction.Store
+}
+
+func (failedInstructionRead) GetInstructionFile(string) (*instruction.Record, error) {
+	return nil, errors.New("read /private/AGENTS.md: synthetic-secret")
+}
+
+func TestInstructionLookupFailurePreservesHistory(t *testing.T) {
+	store := newInstructionTestStore(t)
+	t.Cleanup(func() { _ = store.Close() })
+	before := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	original := instruction.Record{
+		Hash: "existing", FileType: "claude_md", Confidence: "high", Content: "[redacted]",
+		SourcePath: "/first/CLAUDE.md", ScanStatus: "clean", FirstSeen: before, LastSeen: before, SessionCount: 7,
+	}
+	if err := store.SaveInstructionFile(original); err != nil {
+		t.Fatal(err)
+	}
+	logs := captureSlog(t)
+	reg := instruction.NewRegistry(nil, failedInstructionRead{instructionstore.NewSQLiteAdapter(store)}, 2)
+	reg.Check("later", &instruction.InstructionFile{
+		Hash: original.Hash, Type: instruction.FileTypeClaudeMD, Confidence: instruction.ConfidenceHigh,
+		SourcePath: "/second/CLAUDE.md", Content: "synthetic file",
+	})
+	reg.Stop()
+	out := logs.String()
+	if !strings.Contains(out, "operation=lookup_file") || !strings.Contains(out, "error_type=") {
+		t.Fatal("missing storage lookup diagnostics")
+	}
+	if strings.Contains(out, "/private/AGENTS.md") || strings.Contains(out, "synthetic-secret") {
+		t.Fatal("storage diagnostics included private error text")
+	}
+	if st := reg.Stats(); st.StorageErrors != 1 || st.DroppedJobs != 0 {
+		t.Fatalf("want one failed lookup: %+v", st)
+	}
+	got, err := store.GetInstructionFile(original.Hash)
+	if err != nil || got == nil {
+		t.Fatalf("read original row: got %v, error %v", got, err)
+	}
+	if got.SessionCount != original.SessionCount || !got.FirstSeen.Equal(original.FirstSeen) || got.SourcePath != original.SourcePath || got.Content != original.Content {
+		t.Fatalf("failed lookup replaced stored evidence: count=%d path=%q first_seen=%v", got.SessionCount, got.SourcePath, got.FirstSeen)
+	}
 }
 
 func TestSaveAndGetInstructionFile(t *testing.T) {

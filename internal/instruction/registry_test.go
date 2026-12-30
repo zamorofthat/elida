@@ -1,9 +1,11 @@
 package instruction
 
 import (
+	"errors"
 	"sort"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -159,24 +161,141 @@ func TestRegistryCheckNilFile(t *testing.T) {
 	}
 }
 
-func TestRegistryQueueFull(t *testing.T) {
-	store := newMockStore()
-	scanner, _ := NewScanner(nil)
-	// Queue size of 1 — will fill quickly
-	reg := NewRegistry(scanner, store, 1)
-	defer reg.Stop()
+type gatedInstructionStore struct {
+	*mockStore
+	release chan struct{}
+}
 
-	// Send multiple files rapidly to overflow the queue
-	for i := 0; i < 10; i++ {
-		file := &InstructionFile{
-			Type: FileTypeClaudeMD, Content: "# Rules " + string(rune('A'+i)),
-			Hash: "hash" + string(rune('A'+i)), Confidence: ConfidenceHigh,
+func (m *gatedInstructionStore) GetInstructionFile(hash string) (*Record, error) {
+	<-m.release
+	return m.mockStore.GetInstructionFile(hash)
+}
+
+func TestRegistryHitDuringFirstWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &gatedInstructionStore{newMockStore(), make(chan struct{})}
+		reg := NewRegistry(nil, store, 1)
+		file := &InstructionFile{Type: FileTypeClaudeMD, Hash: "one", Content: "first", Confidence: ConfidenceHigh}
+		reg.Check("s1", file)
+		synctest.Wait()
+		reg.Check("s2", file)
+		synctest.Wait()
+		close(store.release)
+		synctest.Wait()
+		reg.Check("s3", file)
+		reg.Stop()
+		if st := reg.Stats(); st.StorageErrors != 0 || st.DroppedJobs != 0 {
+			t.Errorf("unexpected persistence counters: %+v", st)
 		}
-		result := reg.Check("session", file)
-		// Should never panic or block, just drop async jobs
-		_ = result
+		if got := store.get(file.Hash); got == nil || got.SessionCount != 3 {
+			t.Errorf("lost an observation: %+v", got)
+		}
+		if len(store.events) != 1 {
+			t.Errorf("first-seen events = %d, want 1", len(store.events))
+		}
+	})
+}
+
+func TestRegistryQueueFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &gatedInstructionStore{newMockStore(), make(chan struct{})}
+		reg := NewRegistry(nil, store, 1)
+		check := func(hash string) {
+			reg.Check("s1", &InstructionFile{Type: FileTypeClaudeMD, Hash: hash, Content: hash, Confidence: ConfidenceHigh})
+		}
+		check("writing")
+		synctest.Wait() // The worker is in GetInstructionFile, leaving one queue slot.
+		check("queued")
+		check("dropped")
+		close(store.release)
+		synctest.Wait()
+		if store.get("queued") == nil || store.get("dropped") != nil {
+			t.Error("expected exactly the third file to be dropped")
+		}
+		// A later observation can recover the file, even with the scan already cached.
+		check("dropped")
+		reg.Stop()
+		if st := reg.Stats(); st.StorageErrors != 0 || st.DroppedJobs != 1 {
+			t.Errorf("unexpected persistence counters: %+v", st)
+		}
+		if got := store.get("dropped"); got == nil || got.SessionCount != 1 {
+			t.Errorf("dropped registration did not recover: %+v", got)
+		}
+	})
+}
+
+func TestCachedHitsCannotDisplaceInstructionChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &gatedInstructionStore{newMockStore(), make(chan struct{})}
+		close(store.release)
+		reg := NewRegistry(nil, store, 2)
+		observe(reg, "s", true, provPath, provA)
+		synctest.Wait()
+
+		// The proxy checks all files before it observes changes. Keep the
+		// worker busy while one changed file and many cached files arrive.
+		store.release = make(chan struct{})
+		changed := &InstructionFile{Type: FileTypeClaudeMD, SourcePath: provPath, Content: provB, Hash: hashContent(provB), Confidence: ConfidenceHigh}
+		result := reg.Check("s", changed)
+		synctest.Wait()
+		for i := 0; i < 8; i++ {
+			reg.Check("s", &InstructionFile{Hash: hashContent(provA), Content: provA, Type: FileTypeClaudeMD, Confidence: ConfidenceHigh})
+		}
+		reg.Observe("s", true, changed, result)
+		close(store.release)
+		reg.Stop()
+
+		if row := store.get(hashContent(provA)); row == nil || row.SessionCount != 3 {
+			t.Error("expected the baseline file and both accepted count updates")
+		}
+		if rows := store.pathVersions(provPath); len(rows) != 2 {
+			t.Errorf("saved %d versions, want baseline and edit", len(rows))
+		}
+		if events := store.eventsOfType("instruction_file_changed"); len(events) != 1 || events[0].Data["hash"] != changed.Hash {
+			t.Errorf("missing or misattributed change event: %+v", events)
+		}
+		if st := reg.Stats(); st.DroppedJobs != 6 || st.StorageErrors != 0 {
+			t.Errorf("only six excess cache hits should drop: %+v", st)
+		}
+	})
+}
+
+type failingInstructionWriter struct {
+	*mockStore
+	attempts int
+}
+
+func (s *failingInstructionWriter) SaveInstructionFile(record Record) error {
+	s.attempts++
+	if s.attempts == 1 {
+		return errors.New("first write failed")
 	}
-	// If we got here without deadlock or panic, the test passes
+	return s.mockStore.SaveInstructionFile(record)
+}
+
+func (*failingInstructionWriter) SaveEvent(Event) error {
+	return errors.New("event write failed")
+}
+
+func (*failingInstructionWriter) IncrementInstructionFileSessionCount(string, time.Time) error {
+	return errors.New("count update failed")
+}
+
+func TestRegistryRetriesFileAfterWriteFailure(t *testing.T) {
+	store := &failingInstructionWriter{mockStore: newMockStore()}
+	reg := NewRegistry(nil, store, 3)
+	file := &InstructionFile{Type: FileTypeClaudeMD, Hash: "retry", Content: "draft", Confidence: ConfidenceHigh}
+	reg.Check("s1", file)
+	reg.Check("s2", file)
+	reg.Check("s3", file)
+	reg.Stop()
+	if store.attempts != 2 || store.get(file.Hash) == nil {
+		t.Fatal("expected the next observation to retry the failed insert once")
+	}
+	// The first insert, the first-seen event after recovery and the count update failed.
+	if st := reg.Stats(); st.StorageErrors != 3 || st.DroppedJobs != 0 {
+		t.Fatalf("unexpected persistence counters: %+v", st)
+	}
 }
 
 func TestRegistryAsyncPersists(t *testing.T) {
