@@ -104,11 +104,26 @@ func TestOnAsync_UnboundJobCannotAdoptALaterBinding(t *testing.T) {
 	sess.Kill()
 	_, in := asyncDelivery(sess.ID)
 	r.AssessRequest(t.Context(), sess, "unbound", []Message{{Role: in.SourceRole, Content: in.Content}})
-	if len(jobs) != 1 || r.Bound(sess.ID) || !sess.Resume() {
+	if len(jobs) != 1 || r.Bound(sess.ID) {
 		t.Fatal("expected one job submitted without a binding before resume")
+	}
+	if !sess.Resume() {
+		t.Fatal("could not resume the killed session")
 	}
 	r.Bind(sess)
 	r.OnAsync(jobs[0], in, answeredAssessment())
+	if calls.Load() != 0 || len(sess.GetSemanticShadow()) != 0 || r.AsyncDroppedNoSession() != 1 {
+		t.Fatalf("persists=%d shadows=%d drops=%d", calls.Load(), len(sess.GetSemanticShadow()), r.AsyncDroppedNoSession())
+	}
+}
+
+func TestOnAsync_MissingKeyCannotTargetALiveSession(t *testing.T) {
+	var calls atomic.Int32
+	r := persisterRunner(t, config.DecisionModeShadow, countingPersister(&calls, nil))
+	sess := lifecycleSession("missing-key")
+	r.Bind(sess)
+	req, in := asyncDelivery(sess.ID)
+	r.OnAsync(req, in, answeredAssessment())
 	if calls.Load() != 0 || len(sess.GetSemanticShadow()) != 0 || r.AsyncDroppedNoSession() != 1 {
 		t.Fatalf("persists=%d shadows=%d drops=%d", calls.Load(), len(sess.GetSemanticShadow()), r.AsyncDroppedNoSession())
 	}
@@ -119,9 +134,8 @@ func TestOnAsync_PersistsOnceWhenTheDeliveryRecordedAShadowEntry(t *testing.T) {
 	var got atomic.Pointer[session.Session]
 	r := persisterRunner(t, config.DecisionModeShadow, countingPersister(&calls, &got))
 	sess := lifecycleSession("sess-persist")
-	r.Bind(sess)
-
-	req, in := asyncDelivery("sess-persist")
+	req, in := asyncDelivery(sess.ID)
+	req.BindingKey = r.Bind(sess)
 	r.OnAsync(req, in, answeredAssessment())
 
 	if len(sess.GetSemanticShadow()) != 1 {
@@ -138,8 +152,8 @@ func TestOnAsync_DoesNotPersistADeliveryThatRecordedNothing(t *testing.T) {
 	var calls atomic.Int32
 	r := persisterRunner(t, config.DecisionModeShadow, countingPersister(&calls, nil))
 	sess := lifecycleSession("sess-quiet")
-	r.Bind(sess)
-	req, in := asyncDelivery("sess-quiet")
+	req, in := asyncDelivery(sess.ID)
+	req.BindingKey = r.Bind(sess)
 
 	r.OnAsync(req, in, decision.Assessment{}) // empty/unanswered
 	unanswered := decision.Assessment{Decisions: []decision.Decision{{
@@ -168,9 +182,9 @@ func TestOnAsync_DoesNotPersistWhenTheResultHasNowhereToLand(t *testing.T) {
 	}
 
 	sess := lifecycleSession("sess-ended")
-	r.Bind(sess)
+	req, in = asyncDelivery(sess.ID)
+	req.BindingKey = r.Bind(sess)
 	r.Unbind(sess)
-	req, in = asyncDelivery("sess-ended")
 	r.OnAsync(req, in, answeredAssessment())
 	if calls.Load() != 0 {
 		t.Fatalf("an ended session must not be persisted by a late result: %d calls", calls.Load())
@@ -181,8 +195,8 @@ func TestOnAsync_DoesNotPersistInDisabledMode(t *testing.T) {
 	var calls atomic.Int32
 	r := persisterRunner(t, config.DecisionModeDisabled, countingPersister(&calls, nil))
 	sess := lifecycleSession("sess-disabled")
-	r.Bind(sess)
-	req, in := asyncDelivery("sess-disabled")
+	req, in := asyncDelivery(sess.ID)
+	req.BindingKey = r.Bind(sess)
 	r.OnAsync(req, in, answeredAssessment())
 	if calls.Load() != 0 || len(sess.GetSemanticShadow()) != 0 || r.AsyncDroppedDisabled() != 1 {
 		t.Fatalf("disabled mode records and persists nothing: %d persists, %d entries, %d dropped-disabled", calls.Load(), len(sess.GetSemanticShadow()), r.AsyncDroppedDisabled())
@@ -197,10 +211,10 @@ func TestOnAsync_WithoutAPersisterRecordsTheSameState(t *testing.T) {
 	without := persisterRunner(t, config.DecisionModeShadow, nil)
 
 	a, b := lifecycleSession("sess-with"), lifecycleSession("sess-without")
-	with.Bind(a)
-	without.Bind(b)
-	reqA, in := asyncDelivery("sess-with")
-	reqB, _ := asyncDelivery("sess-without")
+	reqA, in := asyncDelivery(a.ID)
+	reqB, _ := asyncDelivery(b.ID)
+	reqA.BindingKey = with.Bind(a)
+	reqB.BindingKey = without.Bind(b)
 	with.OnAsync(reqA, in, answeredAssessment())
 	without.OnAsync(reqB, in, answeredAssessment())
 
@@ -234,8 +248,8 @@ func TestBind_StillAcceptsASessionAfterPersistSawAMovedOnStoredLifecycle(t *test
 	if !sess.IsActive() {
 		t.Fatalf("Persist flipped the live session to %v", sess.GetState())
 	}
-	r.Bind(sess)
-	req, in := asyncDelivery("sess-bind")
+	req, in := asyncDelivery(sess.ID)
+	req.BindingKey = r.Bind(sess)
 	r.OnAsync(req, in, answeredAssessment())
 	if r.AsyncDroppedNoSession() != 0 || len(sess.GetSemanticShadow()) != 1 || calls.Load() != 1 {
 		t.Fatalf("Bind refused the session: dropped=%d shadow=%d persists=%d", r.AsyncDroppedNoSession(), len(sess.GetSemanticShadow()), calls.Load())

@@ -999,8 +999,17 @@ func (b *boundSession) matches(sess *session.Session) bool {
 // new generation before forgetting the retired one outside boundMu. The
 // delayed old cleanup therefore cannot touch state observed by the new
 // binding, even when the same session object is rebound.
-func (r *Runner) Bind(sess *session.Session) {
-	r.bind(sess)
+//
+// Bind returns the key for queued work, or an empty string if refused.
+func (r *Runner) Bind(sess *session.Session) string {
+	return r.bind(sess).key()
+}
+
+func (b *boundSession) key() string {
+	if b == nil {
+		return ""
+	}
+	return b.shadowKey
 }
 
 // bind returns the binding installed under boundMu. Looking up the ID again
@@ -1482,13 +1491,9 @@ func (r *Runner) assessMessage(ctx context.Context, sess *session.Session, bindi
 	if r.assessor != nil {
 		// Queue only the immutable key. A job must not retain a session's
 		// message history after Unbind.
-		var key string
-		if binding != nil {
-			key = binding.shadowKey
-		}
 		req := scheduler.Request{
 			SessionID:  sess.ID,
-			BindingKey: &key,
+			BindingKey: binding.key(),
 			RequestID:  requestID,
 			Elevated:   elevated,
 			PreSignals: pre.Signals,
@@ -1562,7 +1567,7 @@ func (r *Runner) asyncTarget(req scheduler.Request) (*boundSession, *session.Ses
 	r.boundMu.Lock()
 	defer r.boundMu.Unlock()
 	b := r.bound[req.SessionID]
-	if b == nil || (req.BindingKey != nil && *req.BindingKey != b.shadowKey) || !b.matches(b.sess) {
+	if b == nil || req.BindingKey != b.shadowKey || !b.matches(b.sess) {
 		return nil, nil
 	}
 	return b, b.sess

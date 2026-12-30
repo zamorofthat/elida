@@ -41,10 +41,9 @@ type AdmissionPolicy struct {
 type Request struct {
 	// SessionID identifies the proxied session.
 	SessionID string
-	// BindingKey accompanies queued windows back to their originating runner.
-	// A nil key means the caller supplied only an ID. The runner always
-	// supplies a key, including an empty one when it could not bind.
-	BindingKey *string
+	// BindingKey identifies the originating runner binding. An empty key
+	// cannot deliver results to a session.
+	BindingKey string
 	// RequestID identifies the proxied request within the session.
 	RequestID string
 	// Elevated is true when the session's risk score is already elevated.

@@ -31,10 +31,10 @@ func TestRunner_SameIndexToolVerdictIsNotDroppedBehindUserText(t *testing.T) {
 	}
 	r := shadowOnlyRunner(t)
 	sess := session.NewSession("sess-same-index", "https://backend", "127.0.0.1:1")
-	r.Bind(sess)
+	key := r.Bind(sess)
 	w := decision.Window{StartByte: 0, EndByte: 20, LocalStartByte: 0, LocalEndByte: 20}
 	deliver := func(role, content string, p float64) {
-		r.OnAsync(scheduler.Request{SessionID: sess.ID, RequestID: "req-1"},
+		r.OnAsync(scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: "req-1"},
 			decision.Input{Content: content, SourceRole: role, MessageIndex: 2, Direction: decision.DirectionRequest},
 			decision.Assessment{
 				Scope: decision.ScopeCurrentRequest,

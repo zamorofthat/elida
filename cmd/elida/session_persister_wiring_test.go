@@ -29,7 +29,7 @@ func TestSessionPersisterWiring_AsyncShadowReachesTheStore(t *testing.T) {
 	t.Cleanup(func() { a.shutdownDecision(context.Background()) })
 
 	sess := a.manager.GetOrCreate("sess-wired", "http://b", "127.0.0.1")
-	a.decisionRunner.Bind(sess)
+	key := a.decisionRunner.Bind(sess)
 	if got, _ := store.Get("sess-wired"); len(got.SemanticShadow) != 0 {
 		t.Fatal("fixture: nothing recorded yet")
 	}
@@ -40,7 +40,7 @@ func TestSessionPersisterWiring_AsyncShadowReachesTheStore(t *testing.T) {
 		Signal: decision.SignalInjection, Probability: 0.1, Answered: true,
 		Window: decision.Window{StartByte: 0, EndByte: 7},
 	}}}
-	a.decisionRunner.OnAsync(scheduler.Request{SessionID: "sess-wired", RequestID: "req-1"},
+	a.decisionRunner.OnAsync(scheduler.Request{SessionID: sess.ID, BindingKey: key, RequestID: "req-1"},
 		decision.Input{SourceRole: "tool", Content: "payload"}, answered)
 
 	got, ok := store.Get("sess-wired")
