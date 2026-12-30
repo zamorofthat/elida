@@ -341,6 +341,29 @@ func exerciseDelegation(t *testing.T, mode string) {
 	if err != nil || grants != wantGrants || success != wantReceipts {
 		t.Fatal("persisted grant or result disagrees", grants, success, err)
 	}
+	audit, err := f.history.A2AAudit(t.Context(), op.JobID)
+	if err != nil {
+		t.Fatal("read audit", err)
+	}
+	var auditedPosts, auditedGrants, auditedDeliveries int32
+	for _, e := range audit.Events {
+		if e.OperationRef != "" && e.OperationRef != session.A2AOperationRef(op.OperationID) {
+			t.Fatal("unrelated operation")
+		}
+		switch e.Kind {
+		case "read_authorized":
+			auditedGrants++
+		case "a2a_dispatch_intent":
+			auditedPosts++
+		case "read_succeeded":
+			if !e.DeliveryWithheld {
+				auditedDeliveries++
+			}
+		}
+	}
+	if auditedPosts != posts.Load() || auditedGrants != wantGrants || auditedDeliveries != delivered.Load() {
+		t.Fatal("operator history and fixture counts disagree")
+	}
 	if mode == "parent-kill" {
 		return
 	}

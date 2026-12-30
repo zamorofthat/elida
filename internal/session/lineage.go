@@ -92,6 +92,10 @@ type A2ABudget struct {
 
 const maxA2AReservations = 16
 
+func (b A2ABudget) Valid() bool {
+	return b.Limit == maxA2AReservations && b.Used >= 0 && b.Used <= b.Limit
+}
+
 type RunView struct {
 	A2AOperations []A2AOperationView `json:"a2a_operations,omitempty"`
 	A2ABudget     *A2ABudget         `json:"a2a_budget,omitempty"`

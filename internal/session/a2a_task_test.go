@@ -169,7 +169,7 @@ func TestA2ATaskUpdateBound(t *testing.T) {
 	m, r, _, _, _ := setupRead(t)
 	_, u := authorizedTask(t, m)
 	u.ContextID = u.TaskID
-	for ; u.Number <= maxTaskUpdates; u.Number++ {
+	for ; u.Number <= MaxA2ATaskUpdates; u.Number++ {
 		if err := r.ObserveA2ATask(localRunner, u); err != nil {
 			t.Fatal(err)
 		}
@@ -178,7 +178,7 @@ func TestA2ATaskUpdateBound(t *testing.T) {
 		t.Fatal("unbounded history", err)
 	}
 	got, err := r.A2ATaskStatus(localRunner, u.OperationID)
-	if err != nil || got.Number != maxTaskUpdates || got.ContextRef == got.TaskRef {
+	if err != nil || got.Number != MaxA2ATaskUpdates || got.ContextRef == got.TaskRef {
 		t.Fatal("incorrect last observation", err)
 	}
 	_, restarted, _, _, _ := setupRead(t)

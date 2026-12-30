@@ -23,8 +23,8 @@ type A2ATaskStatus struct {
 	Number     uint32        `json:"number"`
 }
 
-// Limit history growth even if a peer sends many updates for one read.
-const maxTaskUpdates = 64
+// MaxA2ATaskUpdates bounds the live and stored observations for a read.
+const MaxA2ATaskUpdates = 64
 
 type taskObservationState struct {
 	status    A2ATaskStatus
@@ -58,7 +58,7 @@ func (s A2ATaskStatus) follows(prev *taskObservationState) bool {
 // ObserveA2ATask accepts evidence after local revocation, just like a late
 // read receipt. No update reopens the grant or proves delivery to the worker.
 func (r *AgentRuns) ObserveA2ATask(p RunnerPrincipal, u A2ATaskUpdate) error {
-	if !u.State.Valid() || !a2a.ValidRemoteID(u.TaskID) || u.ContextID != "" && !a2a.ValidRemoteID(u.ContextID) || u.Number == 0 || u.Number > maxTaskUpdates {
+	if !u.State.Valid() || !a2a.ValidRemoteID(u.TaskID) || u.ContextID != "" && !a2a.ValidRemoteID(u.ContextID) || u.Number == 0 || u.Number > MaxA2ATaskUpdates {
 		return ErrToolDenied
 	}
 	r.mu.Lock()
