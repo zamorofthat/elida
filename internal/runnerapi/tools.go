@@ -45,6 +45,17 @@ func tools(w http.ResponseWriter, r *http.Request, service toolauth.Service, run
 			d.Binding = q.Binding()
 			reply = d
 		}
+	case r.Method == "POST" && r.URL.Path == "/v1/tool-operations/a2a-task":
+		var update session.A2ATaskUpdate
+		if len(r.Header.Values(approval.Header)) != 0 || !decode(&update) || !toolauth.ValidOperationID(update.OperationID) {
+			http.Error(w, "invalid task observation", 400)
+			return
+		}
+		err = runs.ObserveA2ATask(p, update)
+		if err == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 	case r.Method == "POST" && r.URL.Path == "/v1/tool-operations/receipt":
 		var receipt toolauth.Receipt
 		if !decode(&receipt) || !receipt.ValidRead() && !receipt.ValidDraft() {
