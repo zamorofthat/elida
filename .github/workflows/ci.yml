@@ -5,7 +5,7 @@ on:
     branches: [main, master, staging, "features/**"]
     tags: ["v*"]
   pull_request:
-    branches: [main, master, staging]
+    branches: [main, master, staging, dev]
   workflow_call:
 
 # Restrict permissions to read-only by default (supply chain security)

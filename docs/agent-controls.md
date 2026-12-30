@@ -241,7 +241,27 @@ go test -race -count=10 -v ./test/integration -run '^TestAgentControls'
 go test ./internal/toolrunner -run '^$' -bench '^BenchmarkReviewedDraft$' -benchtime=100x
 ```
 
-The local fixtures use synthetic providers. The operator identity enters at the authenticated control-plane boundary. The worker test runs a separate copy of the test executable with no runner token. On macOS it uses a Seatbelt profile denying access to the private directory and outbound connections. On Linux it synchronizes a seccomp filter across threads to deny the probe's file opens and connection attempts. The parent checks the live resources first. The child must report OS permission errors on all four probes. A missing file, connection refusal or unavailable sandbox fails the test. These checks cover the specified probes only. Production containment requires its own deployment controls.
+### Verify managed worker egress
+
+ELIDA can enforce policy only on traffic it receives. For this pilot the trusted runner holds the named client key and submits requests through ELIDA. The worker has no network access. A managed CLI with its own network access needs separate endpoint and network rules. Inventory unmanaged laptops, extensions and workloads separately.
+
+| Owner | Deployment requirement |
+|---|---|
+| Endpoint administrator | Isolate workers and their children from the trusted runner. Prevent access to provider keys, inherited connections, proxy settings and the runner socket. |
+| Network administrator | Deny worker egress. For a managed client that connects to ELIDA directly, allow only the approved inference listener and required infrastructure. Check alternate relays, IPv4 and IPv6. Restrict ELIDA upstreams to approved providers or gateways. |
+| Operator | Correlate client identity, session, destination, policy decision and timestamps with independent network and destination logs. Exclude secrets and request content. |
+
+Before rollout, use synthetic data and instrumented test destinations. Confirm the provider and an unapproved relay are reachable from a trusted test host. Record the baseline counts. Send one approved request through ELIDA and verify one additional provider request. From the restricted worker try each destination directly. Require an explicit denial for each and zero additional requests at both destinations. Repeat after network or endpoint policy changes. If evidence is missing, keep the worker isolated and investigate.
+
+For an urgent request that policy allows subject to [human review](enterprise-controls.md#human-review), keep the network rules in force. Require an independent approver, record the incident reference and retry the exact request through ELIDA before expiry. Match the requested, reviewed and consumed log entries by `approval_id` and confirm one delivery. Test a changed request, replay and expiry with zero additional deliveries. A denial still wins. If the proxy is unavailable, stop the job.
+
+The [`private_store` case](../test/integration/testdata/agent-controls/sbc-cases.json) in `TestAgentControls` uses loopback destinations. The parent registers the job tree through ELIDA and checks the relay separately. The child runs without the runner token under macOS Seatbelt or a Linux seccomp filter synchronized across threads. It must get OS permission errors for the credential, draft file, runner socket, provider and relay. The parent checks both HTTP request counts. These probes cover the test process only. Verify production endpoint and network controls independently.
+
+Run the approval checks separately. They cover request binding, replay, policy changes, replica selection and expiry.
+
+```sh
+go test -race -count=1 -run '^(TestGovernedAdmission|TestGovernedApprovalBindsSelectedReplica|TestReviewBoundOnce|TestDenyExpiryAndCapacity)$' ./internal/proxy ./internal/approval
+```
 
 ### Expected branch behavior
 
