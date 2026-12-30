@@ -174,7 +174,7 @@ func (p *PendingReview) Retry(ctx context.Context) (toolauth.Receipt, error) {
 // Dispatch validates both first attempts and retries. Only PendingReview
 // can supply a handle, paired with the original operation captured by value.
 func (r *Runner) Dispatch(ctx context.Context, op toolauth.Operation) (toolauth.Receipt, error) {
-	if r == nil || !op.Valid() || op.JobID != r.job || op.NodeID != r.node {
+	if r == nil || !op.Valid() || !op.A2A.IsZero() || op.JobID != r.job || op.NodeID != r.node {
 		return toolauth.Receipt{}, session.ErrToolDenied
 	}
 	draft := op.Tool == "draft.create"

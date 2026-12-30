@@ -148,6 +148,8 @@ type AgentEvent struct {
 	RunnerRef                string
 	MCPServer                string
 	MCPRevision              uint64
+	A2AAgent                 string
+	A2APolicySHA256          string
 	DeliveryWithheld         bool
 }
 

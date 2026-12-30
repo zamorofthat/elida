@@ -35,7 +35,11 @@ func proposeRead(t *testing.T, m *Manager, n NodeView, suffix string) ToolBindin
 
 func proposeReadOnRoute(t *testing.T, m *Manager, n NodeView, suffix string, route mcpcatalog.Binding) ToolBinding {
 	t.Helper()
-	req := catalogTurn(n, route)
+	return proposeCatalogRead(t, m, n, suffix, catalogTurn(n, route))
+}
+
+func proposeCatalogRead(t *testing.T, m *Manager, n NodeView, suffix string, req ToolTurnRequest) ToolBinding {
+	t.Helper()
 	grant, err := m.agentRuns.ReserveToolTurn(t.Context(), localRunner, req)
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +50,7 @@ func proposeReadOnRoute(t *testing.T, m *Manager, n NodeView, suffix string, rou
 		t.Fatal("cannot claim")
 	}
 	turn.Finish(workerTerms(), "backend", "call-a", "catalog_read")
-	return ToolBinding{JobID: n.JobID, NodeID: n.NodeID, TurnID: grant.TurnID, CallID: "call-a", OperationID: n.JobID + "." + rand.Text(), MCP: route}
+	return ToolBinding{JobID: n.JobID, NodeID: n.NodeID, TurnID: grant.TurnID, CallID: "call-a", OperationID: n.JobID + "." + rand.Text(), MCP: req.MCP, A2A: req.A2A}
 }
 
 func TestReadReservationInvalidation(t *testing.T) {

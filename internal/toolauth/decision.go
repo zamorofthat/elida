@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"elida/internal/a2a"
 	"elida/internal/mcpcatalog"
 	"elida/internal/session"
 )
@@ -64,6 +65,15 @@ func NewMCPRead(job string, node session.NodeID, turn, call string, binding mcpc
 	return op
 }
 
+func NewA2ARead(job string, node session.NodeID, turn, call string, route a2a.CatalogRoute) Operation {
+	if !route.Valid() {
+		return Operation{}
+	}
+	op := NewRead(job, node, turn, call)
+	op.A2A = route
+	return op
+}
+
 func NewDraft(job string, node session.NodeID, turn, call string) Operation {
 	return Operation{
 		ToolBinding: session.ToolBinding{JobID: job, NodeID: node, TurnID: turn, CallID: call, OperationID: job + "." + rand.Text()},
@@ -74,6 +84,9 @@ func NewDraft(job string, node session.NodeID, turn, call string) Operation {
 func (o Operation) Valid() bool {
 	read := o.Tool == "catalog.read" && o.Target == "catalog" && o.Arguments == (Arguments{ID: "dependency-01"})
 	draft := o.Tool == "draft.create" && o.Target == "local-drafts" && o.Arguments == (Arguments{Template: "dependency-review-v1", Target: "local-drafts"})
+	if !o.A2A.IsZero() && (!read || !o.MCP.IsZero() || !o.A2A.Valid()) {
+		return false
+	}
 	return (read || draft) && (o.MCP.IsZero() || read && o.MCP.Valid()) && o.Version == 1 && o.Schema == 1 &&
 		BelongsTo(o.OperationID, o.JobID) && opaque.MatchString(string(o.NodeID)) && opaque.MatchString(o.TurnID) && callPattern.MatchString(o.CallID)
 }

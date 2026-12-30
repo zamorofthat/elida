@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"elida/internal/a2a"
 	"elida/internal/mcpcatalog"
 )
 
@@ -16,6 +17,7 @@ type ToolBinding struct {
 	CallID      string             `json:"call_id"`
 	OperationID string             `json:"operation_id"`
 	MCP         mcpcatalog.Binding `json:"mcp,omitzero"`
+	A2A         a2a.CatalogRoute   `json:"a2a,omitzero"`
 }
 
 type toolOperation struct {
@@ -38,6 +40,8 @@ func (r *AgentRuns) toolEvent(j *agentJob, op *toolOperation, id, kind string) A
 	e.OperationID = id
 	e.MCPServer = j.initiator.MCPCatalog.ServerID
 	e.MCPRevision = j.initiator.MCPCatalog.Revision
+	e.A2AAgent = j.initiator.A2ACatalog.AgentID
+	e.A2APolicySHA256 = j.initiator.A2ACatalog.PolicySHA256
 	if op.tool == "draft.create" {
 		e.RunnerRef = RunnerScope(j.initiator.Runner, j.initiator.Client)
 	}
@@ -68,7 +72,7 @@ func (r *AgentRuns) visitTool(ctx context.Context, p RunnerPrincipal, q ToolBind
 		return ErrToolDenied
 	}
 	t := n.turn
-	if t.req.MCP != q.MCP || !q.MCP.IsZero() && tool != "catalog.read" {
+	if !t.req.matchesRoute(q) || tool != "catalog.read" && (!q.MCP.IsZero() || !q.A2A.IsZero()) {
 		return ErrToolDenied
 	}
 	// Plain reads record their intent before the existing final risk check.
@@ -136,7 +140,7 @@ func (r *AgentRuns) delivering(p RunnerPrincipal, q ToolBinding) <-chan struct{}
 	j := r.runnerJobLocked(p.Runner, q.JobID)
 	if j != nil {
 		n, _ := j.find(q.NodeID, "")
-		if n != nil && n.turn != nil && n.turn.grant.TurnID == q.TurnID && n.turn.req.MCP == q.MCP {
+		if n != nil && n.turn != nil && n.turn.grant.TurnID == q.TurnID && n.turn.req.matchesRoute(q) {
 			return n.turn.ready
 		}
 	}
@@ -338,7 +342,7 @@ func (r *AgentRuns) RecordRead(p RunnerPrincipal, id string, result ToolResult) 
 	}
 	r.mu.Lock()
 	j, op := r.toolOperation(p, id)
-	if op == nil || op.tool != "catalog.read" || result.DeliveryWithheld && j.initiator.MCPCatalog.ServerID == "" {
+	if op == nil || op.tool != "catalog.read" || result.DeliveryWithheld && j.initiator.MCPCatalog.ServerID == "" && j.initiator.A2ACatalog.IsZero() {
 		r.unlock()
 		return ErrToolDenied
 	}

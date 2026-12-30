@@ -21,6 +21,27 @@ func matchCard(t *testing.T, policy, body string) (Match, error) {
 	})
 }
 
+func TestCatalogRouteWire(t *testing.T) {
+	route := CatalogRoute{AgentID: "stock", PolicySHA256: strings.Repeat("a", 64), ExpiresAt: "2030-01-01T00:00:00.123Z"}
+	raw, err := json.Marshal(route)
+	var got CatalogRoute
+	if err != nil || json.Unmarshal(raw, &got) != nil || got != route {
+		t.Fatal("canonical destination rejected", err)
+	}
+	for _, bad := range []string{
+		"null", "{}",
+		strings.Replace(string(raw), "stock", "other agent", 1),
+		strings.Replace(string(raw), route.PolicySHA256, strings.ToUpper(route.PolicySHA256), 1),
+		strings.Replace(string(raw), route.ExpiresAt, "tomorrow", 1),
+		strings.Replace(string(raw), "Z", "+00:00", 1),
+		strings.Replace(string(raw), ".123Z", ".1230Z", 1),
+	} {
+		if json.Unmarshal([]byte(bad), &got) == nil {
+			t.Fatal("accepted invalid destination", bad)
+		}
+	}
+}
+
 func TestCatalogRoute(t *testing.T) {
 	const endpoint = "https://agent.example/lookup"
 	body := strings.NewReplacer("ENDPOINT", endpoint, "text/plain", "application/json").Replace(card)

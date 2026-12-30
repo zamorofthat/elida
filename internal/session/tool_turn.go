@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"elida/internal/a2a"
 	"elida/internal/mcpcatalog"
 )
 
@@ -24,9 +25,17 @@ type ToolTurnRequest struct {
 	Path       string             `json:"path"`
 	BodySHA256 string             `json:"body_sha256"`
 	MCP        mcpcatalog.Binding `json:"mcp,omitzero"`
+	A2A        a2a.CatalogRoute   `json:"a2a,omitzero"`
+}
+
+func (q ToolTurnRequest) matchesRoute(op ToolBinding) bool {
+	return q.MCP == op.MCP && q.A2A == op.A2A
 }
 
 func (q ToolTurnRequest) Valid() bool {
+	if !q.A2A.IsZero() && (!q.A2A.Valid() || !q.MCP.IsZero()) {
+		return false
+	}
 	if len(q.BodySHA256) != 64 || !q.MCP.IsZero() && !q.MCP.Valid() {
 		return false
 	}
@@ -125,7 +134,7 @@ func (r *AgentRuns) ReserveToolTurn(ctx context.Context, p RunnerPrincipal, q To
 	r.mu.Lock()
 	defer r.unlock()
 	j := r.runnerJobLocked(p.Runner, q.JobID)
-	if j == nil || !q.Valid() || !j.initiator.MCPCatalog.Accepts(q.MCP) {
+	if j == nil || !q.Valid() || !j.initiator.MCPCatalog.Accepts(q.MCP) || j.initiator.A2ACatalog != q.A2A {
 		return ToolTurnGrant{}, ErrToolDenied
 	}
 	n, _ := j.find(q.NodeID, "")

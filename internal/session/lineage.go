@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"elida/internal/a2a"
 	"elida/internal/mcpcatalog"
 )
 
@@ -25,6 +26,7 @@ var (
 type AgentInitiator struct {
 	Issuer, Subject, Runner, Client, Profile string
 	MCPCatalog                               mcpcatalog.Registration `json:"-"`
+	A2ACatalog                               a2a.CatalogRoute        `json:"-"`
 }
 
 type AgentTicket struct {
@@ -140,6 +142,15 @@ func (r *AgentRuns) Start(op AgentInitiator, expiry time.Time) (AgentTicket, err
 	}
 	if op.MCPCatalog != (mcpcatalog.Registration{}) && (!r.ToolsEnabled() || op.Profile != "reader" || !op.MCPCatalog.Valid()) {
 		return AgentTicket{}, ErrToolDenied
+	}
+	if !op.A2ACatalog.IsZero() {
+		limit, ok := op.A2ACatalog.Deadline()
+		if !r.ToolsEnabled() || op.Profile != "reader" || op.MCPCatalog != (mcpcatalog.Registration{}) || !ok || !now.Before(limit) {
+			return AgentTicket{}, ErrToolDenied
+		}
+		if expiry.After(limit) {
+			expiry = limit
+		}
 	}
 	pending := 0
 	for _, j := range r.jobs {
