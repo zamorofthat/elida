@@ -27,8 +27,10 @@ func TestSBCWorkerLauncher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC); err != nil {
-		t.Fatal("isolate worker descriptors", err)
+	for _, fd := range workerDescriptors(t) {
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil && err != unix.EBADF {
+			t.Fatal("isolate worker descriptor", fd, err)
+		}
 	}
 	if err := unix.Exec(exe, []string{exe, workerArg}, os.Environ()); err != nil {
 		t.Fatal("start worker probe", err)
@@ -55,24 +57,32 @@ func restrictWorker(t *testing.T) {
 	}
 }
 
-func checkWorkerDescriptors(t *testing.T) {
+// ReadDir closes its own descriptor before returning, so callers can see
+// EBADF for that entry. Both processes enumerate before seccomp denies opens.
+func workerDescriptors(t *testing.T) []int {
 	t.Helper()
-	// Enumerate before seccomp denies openat. The directory's own descriptor
-	// is closed by ReadDir. Runtime epoll and eventfd carry no authority here.
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
 		t.Fatal(err)
 	}
+	var fds []int
 	for _, entry := range entries {
 		fd, err := strconv.Atoi(entry.Name())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if fd < 3 {
-			continue
+		if fd >= 3 {
+			fds = append(fds, fd)
 		}
+	}
+	return fds
+}
+
+func checkWorkerDescriptors(t *testing.T) {
+	t.Helper()
+	for _, fd := range workerDescriptors(t) {
 		var st unix.Stat_t
-		err = unix.Fstat(fd, &st)
+		err := unix.Fstat(fd, &st)
 		if err == unix.EBADF {
 			continue
 		}

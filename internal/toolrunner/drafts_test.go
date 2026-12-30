@@ -47,13 +47,21 @@ type draftFixture struct {
 	writer    *Runner
 }
 
-func newDraftFixture(t testing.TB) *draftFixture {
+// Keep api.sock below the Unix socket path limit even with a long TMPDIR.
+func runnerFixtureDir(t testing.TB) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "draft-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func newDraftFixture(t testing.TB) *draftFixture {
+	t.Helper()
+	dir := runnerFixtureDir(t)
+	var err error
 	f := &draftFixture{dir: dir}
 	f.start(t, "dev")
 	t.Cleanup(func() { f.stop(t) })

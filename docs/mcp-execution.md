@@ -10,7 +10,7 @@
 4. Register a dedicated reader and start the [one-turn host](agent-controls.md#run-the-one-turn-host). Require a separate approver for the pilot. Confirm approval alone leaves the handler counter unchanged. An approved retry must produce one entry and one matching receipt. Treat every tool result as untrusted data.
 5. Keep ordinary HTTP clients and drafts on their existing adapters. The one-turn host stops on an inference approval challenge. Its private retry signal applies only to tool review.
 
-The test worker is a fixed probe. The Linux test launcher marks inherited descriptors above stderr close-on-exec with `close_range` (Linux 5.11 or later). The worker checks its remaining descriptors and uses seccomp to restrict file opens and connections. macOS applies a sandbox profile before launch. A passing probe establishes the tested boundaries for that fixture only. A production site must also verify service accounts, filesystem permissions, egress controls and inherited handles. Require interoperability with an independently implemented peer before claiming support beyond the fixture.
+The test worker is a fixed probe. The Linux test launcher marks inherited descriptors above stderr close-on-exec. The worker checks its remaining descriptors and uses seccomp to restrict file opens and connections. macOS applies a sandbox profile before launch. A passing probe establishes the tested boundaries for that fixture only. A production site must also verify service accounts, filesystem permissions, egress controls and inherited handles. Require interoperability with an independently implemented peer before claiming support beyond the fixture.
 
 ## Run the acceptance checks
 

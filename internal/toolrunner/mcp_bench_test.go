@@ -33,11 +33,7 @@ func BenchmarkMCPRead(b *testing.B) {
 	if !filepath.IsAbs(peer) {
 		b.Fatal("-mcp-peer requires an absolute path")
 	}
-	dir, err := os.MkdirTemp("", "mcp-")
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := runnerFixtureDir(b)
 	binary, err := os.ReadFile(peer)
 	if err != nil {
 		b.Fatal(err)
