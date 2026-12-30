@@ -575,10 +575,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// A keyed client's sessions live in its own namespace, whatever ID the
-	// caller chose. Its default is scoped to the selected backend or chat
-	// replica group, independent of the client's address.
-	if authClient != "" && (sessionID != "" || p.config.Session.GenerateIfMissing) {
+	// A generated default can span conversations. Capture whether the request
+	// identified one before scoping the ID to the client and backend or group.
+	identified := sessionID != ""
+	if authClient != "" && (identified || p.config.Session.GenerateIfMissing) {
 		sessionID = session.NamedSessionID(authClient, sessionID, identityBackend)
 	}
 
@@ -746,7 +746,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// the per-request tracking cap is observed as an unnamed block
 			// (a copy with no path): its rule hits are still scored, once
 			// per content hash, but it gets no chain and no change tracking.
-			identified := sessionID != ""
 			recorded := false
 			for i, file := range files {
 				observed := file
