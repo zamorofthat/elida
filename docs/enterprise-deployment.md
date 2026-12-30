@@ -4,7 +4,7 @@
 
 For the opt-in control API, see [Enterprise controls and data residency](enterprise-controls.md). It covers operator roles, OIDC, human review, fleet policy polling and external policy decisions.
 
-This guide covers how large organizations deploy, manage, and scale ELIDA across their infrastructure. ELIDA follows the same operational model as telecom Session Border Controllers: a centralized policy enforcement point that sits between AI clients and model backends, providing visibility, control, and security for all AI traffic.
+Like a telecom Session Border Controller, ELIDA applies policy to traffic routed through it. Use the [managed worker egress checks](agent-controls.md#verify-managed-worker-egress) to verify that endpoint and network controls prevent direct access to providers and unapproved relays.
 
 -----
 
