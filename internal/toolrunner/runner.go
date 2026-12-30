@@ -107,7 +107,7 @@ func (r *Runner) request(ctx context.Context, path string, q, reply any, reviewI
 func (r *Runner) Reserve(ctx context.Context, path string, body []byte) (session.ToolTurnGrant, error) {
 	q := session.ToolTurnRequest{JobID: r.job, NodeID: r.node, Method: "POST", Path: path, BodySHA256: fmt.Sprintf("%x", sha256.Sum256(body))}
 	var grant session.ToolTurnGrant
-	if r.request(ctx, "/v1/tool-turns", q, &grant, "") != nil || grant.TurnID == "" || !time.Now().Before(grant.ExpiresAt) {
+	if !q.Valid() || r.request(ctx, "/v1/tool-turns", q, &grant, "") != nil || grant.TurnID == "" || !time.Now().Before(grant.ExpiresAt) {
 		return session.ToolTurnGrant{}, errUnavailable
 	}
 	return grant, nil
