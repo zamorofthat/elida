@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -12,13 +13,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"elida/internal/a2a"
+	"elida/internal/cli"
 	"elida/internal/session"
+	"elida/internal/storage"
 	"elida/internal/toolauth"
 	"elida/internal/toolrunner"
 )
@@ -341,11 +345,13 @@ func exerciseDelegation(t *testing.T, mode string) {
 	if err != nil || grants != wantGrants || success != wantReceipts {
 		t.Fatal("persisted grant or result disagrees", grants, success, err)
 	}
-	audit, err := f.history.A2AAudit(t.Context(), op.JobID)
-	if err != nil {
-		t.Fatal("read audit", err)
+	var out, diag bytes.Buffer
+	handled, code := cli.Main([]string{"a2a", "audit", filepath.Join(f.dir, "events.db"), op.JobID}, "test", &out, &diag)
+	var audit storage.A2AAudit
+	if !handled || code != 0 || diag.Len() != 0 || json.Unmarshal(out.Bytes(), &audit, json.RejectUnknownMembers(true)) != nil {
+		t.Fatal("A2A audit export failed", code)
 	}
-	var auditedPosts, auditedGrants, auditedDeliveries int32
+	var auditedPosts, auditedGrants, auditedDeliveries, auditedTransport, auditedTasks int32
 	for _, e := range audit.Events {
 		if e.OperationRef != "" && e.OperationRef != session.A2AOperationRef(op.OperationID) {
 			t.Fatal("unrelated operation")
@@ -355,13 +361,24 @@ func exerciseDelegation(t *testing.T, mode string) {
 			auditedGrants++
 		case "a2a_dispatch_intent":
 			auditedPosts++
+		case "a2a_transport":
+			auditedTransport++
+		case "a2a_task":
+			auditedTasks++
 		case "read_succeeded":
 			if !e.DeliveryWithheld {
 				auditedDeliveries++
 			}
 		}
 	}
-	if auditedPosts != posts.Load() || auditedGrants != wantGrants || auditedDeliveries != delivered.Load() {
+	var wantTasks int32
+	switch mode {
+	case "stream":
+		wantTasks = 2
+	case "task", "stream-kill":
+		wantTasks = 1
+	}
+	if auditedTransport != wantReports || auditedTasks != wantTasks || auditedPosts != posts.Load() || auditedGrants != wantGrants || auditedDeliveries != delivered.Load() {
 		t.Fatal("operator history and fixture counts disagree")
 	}
 	if mode == "parent-kill" {

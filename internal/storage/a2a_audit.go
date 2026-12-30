@@ -4,7 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -50,6 +54,31 @@ const maxAuditSequence = 4096
 // does not authorize a network caller to read it.
 func (s *SQLiteStore) A2AAudit(ctx context.Context, job string) (A2AAudit, error) {
 	return readA2AAudit(ctx, s.db, job)
+}
+
+// ReadA2AAuditFile opens an existing local database without running the
+// server's schema setup or recovery queue. Treat the path as a filename.
+func ReadA2AAuditFile(ctx context.Context, path, job string) (A2AAudit, error) {
+	name, err := filepath.Abs(path)
+	if err != nil {
+		return A2AAudit{}, ErrA2AHistoryUnavailable
+	}
+	info, err := os.Stat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return A2AAudit{}, ErrA2AHistoryUnavailable
+	}
+	name = filepath.ToSlash(name)
+	if runtime.GOOS == "windows" {
+		name = "/" + name
+	}
+	options := url.Values{"mode": {"ro"}, "_pragma": {"query_only(1)", "trusted_schema(0)"}}
+	uri := url.URL{Scheme: "file", Path: name, RawQuery: options.Encode()}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return A2AAudit{}, ErrA2AHistoryUnavailable
+	}
+	defer func() { _ = db.Close() }()
+	return readA2AAudit(ctx, db, job)
 }
 
 func readA2AAudit(ctx context.Context, db *sql.DB, job string) (A2AAudit, error) {

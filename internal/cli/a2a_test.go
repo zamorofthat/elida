@@ -21,6 +21,8 @@ func TestA2ACLI(t *testing.T) {
 		{[]string{"a2a", "discover", "--help"}, 0},
 		{[]string{"a2a"}, 2},
 		{[]string{"a2a", "check", "--help"}, 0},
+		{[]string{"a2a", "audit", "--help"}, 0},
+		{[]string{"a2a", "audit", "private.db"}, 2},
 		{[]string{"a2a", "check"}, 2},
 		{[]string{"a2a", "check", path}, 1},
 		{[]string{"a2a", "check", path + ".missing"}, 1},

@@ -136,6 +136,23 @@ A registered managed session carries an `a2a` object in its `session_ended` SDR 
 
 The SDR proof covers the link at that ending. The separate `agent_events` history can receive late observations after the worker stops. The proof does not attest to those observations. Consult individual endings when a session ID has been reused. Resuming a killed session clears its old link. Older records and sessions without a managed A2A registration omit it.
 
+#### Export one run for investigation
+
+On the history host, use the job ID from the registration response and the local SQLite history path. Keep the export in a directory accessible only to the investigators.
+
+```sh
+umask 077
+elida a2a audit /path/to/history.db "$JOB_ID" > run-audit.json
+```
+
+The command requires filesystem access to the database. It reads a single snapshot without starting ELIDA, running migrations or contacting the remote agent. It works after a restart while the history is retained. It never accepts tickets or restores permissions.
+
+1. Follow `events` in sequence order. Use each `link` to match the session ending. Group a read by `operation_ref`.
+2. Compare `read_authorized`, `a2a_dispatch_intent`, `a2a_transport` and the subsequent receipt or task observations. A missing result stays unknown. A `closed` branch alone says nothing about the remote outcome.
+3. Check `missing_sequences`. A nonzero value counts gaps through the highest visible sequence. Repeat the export after active writers finish. A zero count cannot prove that the last write arrived.
+
+A missing job, incompatible history or invalid record returns a nonzero exit code. Use only output from a successful command. The audit file contains stable references that can link activity across records. Apply your existing access and retention policy to exported copies.
+
 #### Dispatch one A2A catalog read
 
 A trusted Go host can construct `toolrunner.NewA2AReader` with the private runner socket, credentials, job, node and approved route. Its `Policy` callback must read a fresh snapshot of the operator file, honor cancellation, enforce the 16 KiB limit and return an error if review is withdrawn. `Roots` defaults to system TLS trust. Keep this host, the policy file and the remote network path out of worker control.
