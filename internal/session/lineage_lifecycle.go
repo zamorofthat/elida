@@ -146,6 +146,11 @@ type AgentEvent struct {
 	Kind, Reason             string
 	OperationID              string
 	RunnerRef                string
+	MCPServer                string
+	MCPRevision              uint64
+	A2AAgent                 string
+	A2APolicySHA256          string
+	DeliveryWithheld         bool
 }
 
 // SetEventSink installs the optional history writer before startup.

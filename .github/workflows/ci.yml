@@ -5,7 +5,7 @@ on:
     branches: [main, master, staging, "features/**"]
     tags: ["v*"]
   pull_request:
-    branches: [main, master, staging]
+    branches: [main, master, staging, dev]
   workflow_call:
 
 # Restrict permissions to read-only by default (supply chain security)
@@ -264,7 +264,7 @@ jobs:
         # the cause shows on the PR's checks page without opening the log.
         run: |
           set -o pipefail
-          if ! go test -v -race -coverpkg=./internal/... -coverprofile=coverage.out ./cmd/elida ./internal/... ./test/unit/... 2>&1 | tee unit-test.log; then
+          if ! go test -v -race -coverpkg=./internal/... -coverprofile=coverage.out ./cmd/elida ./cmd/elida-mcp-runner ./internal/... ./test/unit/... 2>&1 | tee unit-test.log; then
             grep -E -B8 -A2 '^\s*--- FAIL|^panic:|^WARNING: DATA RACE|^FAIL\s' unit-test.log | head -80 > unit-test-failures.txt || true
             msg=$(sed -e 's/%/%25/g' unit-test-failures.txt | awk '{printf "%s%%0A", $0}')
             echo "::error title=Unit test failures::${msg}"

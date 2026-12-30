@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,15 +50,21 @@ func (s *SQLiteStore) AppendAgentEvents(events []session.AgentEvent) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	stmt, err := tx.Prepare(`INSERT INTO agent_events
-		(job_id, sequence, node_id, root_id, parent_id, profile, kind, reason, revision, occurred_at, operation_id, runner_ref)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		(job_id, sequence, node_id, root_id, parent_id, profile, kind, reason, revision, occurred_at, operation_id, runner_ref,
+		 mcp_server, mcp_revision, delivery_withheld)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, ev := range events {
+		// Registration revisions span uint64, beyond SQLite's signed INTEGER.
+		var revision string
+		if ev.MCPRevision != 0 {
+			revision = strconv.FormatUint(ev.MCPRevision, 10)
+		}
 		result, writeErr := stmt.Exec(ev.JobID, ev.Sequence, ev.NodeID, ev.RootID, ev.ParentID,
-			ev.Profile, ev.Kind, ev.Reason, ev.Revision, ev.At.UTC(), ev.OperationID, ev.RunnerRef)
+			ev.Profile, ev.Kind, ev.Reason, ev.Revision, ev.At.UTC(), ev.OperationID, ev.RunnerRef, ev.MCPServer, revision, ev.DeliveryWithheld)
 		if writeErr != nil {
 			return writeErr
 		}
