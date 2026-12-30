@@ -12,7 +12,9 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"elida/internal/a2a"
@@ -92,7 +94,16 @@ func (a *a2aReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 		return unconfirmedA2A(op, err)
 	}
 	record := func(task remoteTask, number uint32) error { return r.reportA2ATask(ctx, op, task, number) }
-	reply, err := a.send(send, target, record)
+	confirmed := false
+	report := func(observation string) {
+		// The watch can be revoked after the POST. Keep only a bounded
+		// local evidence write alive, never a second remote request.
+		audit, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer stop()
+		evidence := session.A2ATransport{A2ADispatch: q, Observation: observation}
+		confirmed = r.request(audit, "/v1/tool-operations/a2a-transport", evidence, nil, "") == nil
+	}
+	reply, err := a.send(send, target, record, report)
 	if err != nil {
 		return unconfirmedA2A(op, err)
 	}
@@ -102,7 +113,7 @@ func (a *a2aReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 		}
 		return unconfirmedA2A(op, ErrA2ATaskObserved)
 	}
-	withheld := r.request(send, "/v1/tool-operations/a2a-deliver", q, nil, "") != nil || send.Err() != nil
+	withheld := !confirmed || r.request(send, "/v1/tool-operations/a2a-deliver", q, nil, "") != nil || send.Err() != nil
 	rec := toolauth.Receipt{OperationID: op.OperationID, Outcome: "succeeded", DeliveryWithheld: withheld}
 	if !rec.DeliveryWithheld {
 		a.deliver(reply.status)
@@ -112,7 +123,7 @@ func (a *a2aReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 
 // The reviewed skill has a single fixed input. The fresh protocol ID is
 // unrelated to the job, worker, call, approval and operation identifiers.
-func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget, record func(remoteTask, uint32) error) (catalogResult, error) {
+func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget, record func(remoteTask, uint32) error, report func(string)) (catalogResult, error) {
 	id := rand.Text()
 	body := fmt.Sprintf(`{"message":{"messageId":%q,"role":"ROLE_USER","parts":[{"mediaType":"application/json","data":{"id":"dependency-01"}}]},"configuration":{"acceptedOutputModes":["application/json"]}}`, id)
 	method, suffix, accept := "SendMessage", "/message:send", "application/json"
@@ -142,11 +153,23 @@ func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget, record f
 	}
 	// RoundTrip performs no redirects. Once attempted, even an HTTP error
 	// cannot establish whether the remote operation ran.
-	resp, err := tr.RoundTrip(req)
+	var written atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		if info.Err == nil {
+			written.Store(true)
+		}
+	}}
+	resp, err := tr.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
 	if err != nil {
+		observation := session.A2AWriteUnknown
+		if written.Load() {
+			observation = session.A2ARequestWritten
+		}
+		report(observation)
 		return catalogResult{}, ErrA2AUnknown
 	}
 	defer func() { _ = resp.Body.Close() }()
+	report(session.A2AHTTPResponse)
 	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if resp.StatusCode != 200 || err != nil || media != accept || len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 {
 		return catalogResult{}, ErrA2AUnknown

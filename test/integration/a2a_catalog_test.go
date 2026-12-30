@@ -24,7 +24,7 @@ import (
 )
 
 func TestA2AManagedDelegation(t *testing.T) {
-	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "dispatch-write-failure", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure", "kill-at-card", "kill-at-reply", "kill-stalled", "stream", "stream-kill"} {
+	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "dispatch-write-failure", "transport-write-failure", "lost-response", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure", "kill-at-card", "kill-at-reply", "kill-stalled", "stream", "stream-kill"} {
 		t.Run(mode, func(t *testing.T) { exerciseDelegation(t, mode) })
 	}
 }
@@ -103,6 +103,10 @@ func exerciseDelegation(t *testing.T, mode string) {
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"task":{"id":"private-task","contextId":"private-conversation","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"private","parts":[{"text":"private output"}]}]}}}`, rpc.ID)
 			return
 		}
+		if mode == "lost-response" {
+			// The server read and counted the request, but the client receives no headers.
+			panic(http.ErrAbortHandler)
+		}
 		if mode == "remote-unknown" {
 			w.WriteHeader(502)
 			return
@@ -148,6 +152,11 @@ func exerciseDelegation(t *testing.T, mode string) {
 	op := toolauth.NewA2ARead(proposal.JobID, proposal.NodeID, proposal.TurnID, proposal.CallID, route)
 	if mode == "audit-failure" {
 		if _, err = f.history.DB().Exec(`CREATE TRIGGER block_grant BEFORE INSERT ON agent_events WHEN NEW.kind='read_authorized' BEGIN SELECT RAISE(ABORT,'offline'); END`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mode == "transport-write-failure" {
+		if _, err = f.history.DB().Exec(`CREATE TRIGGER block_transport BEFORE INSERT ON agent_events WHEN NEW.kind='a2a_transport' BEGIN SELECT RAISE(ABORT,'offline'); END`); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -254,7 +263,12 @@ func exerciseDelegation(t *testing.T, mode string) {
 		if !errors.Is(err, toolrunner.ErrA2ANotSent) {
 			t.Fatal("message sent after discovery refusal", err)
 		}
-	case "remote-unknown", "kill-stalled":
+	case "transport-write-failure":
+		wantCards, wantPosts = 1, 1
+		if err != nil || rec.Outcome != "succeeded" || !rec.DeliveryWithheld {
+			t.Fatal("released despite missing transport evidence", err)
+		}
+	case "lost-response", "remote-unknown", "kill-stalled":
 		wantCards, wantPosts = 1, 1
 		if !errors.Is(err, toolrunner.ErrA2AUnknown) {
 			t.Fatal("uncertain response", err)
@@ -295,11 +309,33 @@ func exerciseDelegation(t *testing.T, mode string) {
 	if err != nil || intents != wantPosts {
 		t.Fatal("dispatch intent count", intents, wantPosts, err)
 	}
+	var responses, writes int32
+	err = f.history.DB().QueryRow(`SELECT count(*) FILTER(WHERE reason='http_response'), count(*) FILTER(WHERE reason='request_written')
+        FROM agent_events WHERE job_id=? AND operation_id=? AND kind='a2a_transport'`, op.JobID, op.OperationID).Scan(&responses, &writes)
+	wantReports := wantPosts
+	if mode == "transport-write-failure" {
+		wantReports = 0
+	}
+	if err != nil || responses+writes != wantReports {
+		t.Fatal("transport observation count", responses, writes, wantReports, err)
+	}
+	switch mode {
+	case "lost-response":
+		if writes != 1 {
+			t.Fatal("inferred remote acknowledgement")
+		}
+	case "kill-at-reply", "kill-stalled":
+		// Revocation can win before headers arrive.
+	default:
+		if writes != 0 {
+			t.Fatal("missing HTTP response evidence")
+		}
+	}
 	var grants, success int32
 	err = f.history.DB().QueryRow(`SELECT count(*) FILTER(WHERE kind='read_authorized'), count(*) FILTER(WHERE kind='read_succeeded')
         FROM agent_events WHERE job_id=? AND operation_id=? AND node_id=? AND parent_id=? AND a2a_agent=? AND a2a_policy_sha256=?`, op.JobID, op.OperationID, op.NodeID, f.nodes["root"], route.AgentID, route.PolicySHA256).Scan(&grants, &success)
 	wantReceipts := wantSuccess
-	if mode == "kill-at-reply" && rec.DeliveryWithheld {
+	if (mode == "kill-at-reply" || mode == "transport-write-failure") && rec.DeliveryWithheld {
 		wantReceipts = 1
 	}
 	if err != nil || grants != wantGrants || success != wantReceipts {

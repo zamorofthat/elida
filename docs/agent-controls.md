@@ -119,11 +119,12 @@ The initiating OIDC operator or an administrator from the same issuer can inspec
 
 - `authorization` records the local decision. A grant alone leaves the receipt unknown.
 - `dispatch` starts as `unclaimed`. A `claimed` watch cannot be reused, even if its audit write fails. A `released` watch passed the post-write authority checks. The host can still lose that reply before it sends anything.
+- `transport` describes what the runner observed during its POST. A completed local request write with no headers is `request_written`. A reply, including an HTTP error, is `http_response`. Neither establishes that the remote skill succeeded. An ambiguous write is `unknown`, an absent report is `missing`, and a pending or failed audit write is `unconfirmed`. The `a2a_transport` event records only the observation label.
 - `receipt` and `delivery_withheld` describe a direct read. A remote task can report completion without supplying a direct result.
 - `task` shows the last acknowledged observation. For result evidence, `missing` means no receipt or task observation, `recorded` means a confirmed write and `unconfirmed` means a write is pending or failed. The previous confirmed task remains visible while a newer write is unconfirmed.
 - `branch_closed` describes local authority. The anonymous catalog profile reports `cancel_request` as `unsupported` because it cannot authenticate task ownership for cancellation. Only a reported task state of `TASK_STATE_CANCELED` indicates that the peer reported cancellation.
 
-SQLite records `a2a_dispatch_intent` before ELIDA releases a watch to the runner. The intent alone cannot establish that the remote agent received a message. A failed write prevents the send. A revocation or timeout during the write can leave an intent with no send.
+SQLite records `a2a_dispatch_intent` before ELIDA releases a watch to the runner. The runner must record a response before passing a direct result to the worker. If that write fails, the runner withholds the result and can still submit the receipt or task evidence. Upgrade the experimental runner and ELIDA together. The intent alone cannot establish that the remote agent received a message. A failed write prevents the send. A revocation or timeout during the write can leave an intent with no send.
 
 Each managed event records the reviewed agent and policy digest and the job's reservation count at that sequence in `a2a_budget_used` and `a2a_budget_limit`. A zero limit denotes unavailable budget evidence on older rows or an unrelated job.
 

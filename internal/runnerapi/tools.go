@@ -76,6 +76,17 @@ func tools(w http.ResponseWriter, r *http.Request, service toolauth.Service, run
 			}
 			return
 		}
+	case r.Method == "POST" && r.URL.Path == "/v1/tool-operations/a2a-transport":
+		var report session.A2ATransport
+		if len(r.Header.Values(approval.Header)) != 0 || !decode(&report) || !toolauth.ValidOperationID(report.OperationID) {
+			http.Error(w, "invalid transport observation", 400)
+			return
+		}
+		err = runs.ObserveA2ATransport(p, report)
+		if err == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 	case r.Method == "POST" && r.URL.Path == "/v1/tool-operations/a2a-task":
 		var update session.A2ATaskUpdate
 		if len(r.Header.Values(approval.Header)) != 0 || !decode(&update) || !toolauth.ValidOperationID(update.OperationID) {

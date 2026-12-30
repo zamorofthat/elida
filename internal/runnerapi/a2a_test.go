@@ -24,7 +24,8 @@ func TestA2AWatchSocket(t *testing.T) {
 		handle(w, r, f.service, "local-runner")
 	}))
 	defer control.Close()
-	body, err := json.Marshal(session.A2ADispatch{OperationID: f.op.OperationID, NodeID: f.op.NodeID, Route: route})
+	dispatch := session.A2ADispatch{OperationID: f.op.OperationID, NodeID: f.op.NodeID, Route: route}
+	body, err := json.Marshal(dispatch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,6 +57,15 @@ func TestA2AWatchSocket(t *testing.T) {
 		t.Fatal("unbound revocation stream")
 	}
 	check("a2a-watch", body, 409)
+	check("a2a-deliver", body, 403)
+	report, marshalErr := json.Marshal(session.A2ATransport{A2ADispatch: dispatch, Observation: session.A2AHTTPResponse})
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	check("a2a-transport", []byte("{}"), 400)
+	check("a2a-transport", body, 403)
+	check("a2a-transport", report, 204)
+	check("a2a-transport", report, 204)
 	check("a2a-deliver", body, 204)
 	check("a2a-deliver", body, 403)
 }

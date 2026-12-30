@@ -9,6 +9,13 @@ import (
 	"elida/internal/policy"
 )
 
+func confirmA2AResponse(t *testing.T, r *AgentRuns, q A2ADispatch) {
+	t.Helper()
+	if err := r.ObserveA2ATransport(localRunner, A2ATransport{A2ADispatch: q, Observation: A2AHTTPResponse}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestA2AWatch(t *testing.T) {
 	m, r, _, local, now := setupRead(t)
 	root, u := authorizedTask(t, m)
@@ -39,6 +46,7 @@ func TestA2AWatch(t *testing.T) {
 	if _, _, err = r.WatchA2A(watch, localRunner, q); !errors.Is(err, ErrToolConflict) {
 		t.Fatal("duplicate dispatch", err)
 	}
+	confirmA2AResponse(t, r, q)
 	if !m.Kill(NamedSessionID("dev", root.JobID+".stock", "")) {
 		t.Fatal("kill")
 	}
@@ -118,6 +126,7 @@ func TestA2ADispatchEvidence(t *testing.T) {
 			}
 			if mode == "normal" {
 				checkDispatch("released")
+				confirmA2AResponse(t, r, q)
 				if err != nil || done == nil || until.IsZero() || r.AllowA2ADelivery(ctx, localRunner, q) != nil {
 					t.Fatal("confirmed dispatch", err)
 				}
@@ -175,6 +184,7 @@ func TestA2AWatchSubtree(t *testing.T) {
 		t.Fatal("unrelated branch stopped")
 	default:
 	}
+	confirmA2AResponse(t, r, op)
 	if err := r.AllowA2ADelivery(t.Context(), localRunner, op); err != nil {
 		t.Fatal("sibling lost delivery", err)
 	}
@@ -199,6 +209,7 @@ func TestA2AWatchScope(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			confirmA2AResponse(t, r, q)
 			switch mode {
 			case "once":
 				if err = r.AllowA2ADelivery(t.Context(), localRunner, q); err != nil {

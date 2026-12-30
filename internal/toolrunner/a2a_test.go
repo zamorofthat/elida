@@ -87,7 +87,7 @@ func TestA2ATaskEnvelope(t *testing.T) {
 
 func TestA2ACatalogAdapter(t *testing.T) {
 	for _, binding := range []string{"HTTP+JSON", "JSONRPC"} {
-		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "task-accepted", "task-unconfirmed", "watch-rejected", "wrong-watch", "delivery-rejected", "stream", "stream-disconnect", "stream-off", "stream-unsupported", "mixed", "task-null", "extra", "oversize", "redirect", "error", "lost-receipt"} {
+		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "task-accepted", "task-unconfirmed", "watch-rejected", "wrong-watch", "delivery-rejected", "transport-rejected", "stream", "stream-disconnect", "stream-off", "stream-unsupported", "mixed", "task-null", "extra", "oversize", "redirect", "error", "lost-receipt"} {
 			t.Run(binding+"/"+mode, func(t *testing.T) {
 				runA2ACatalog(t, binding, mode)
 			})
@@ -100,7 +100,7 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 	var cards, posts, forbidden, decisions, receipts, deliveries atomic.Int32
 	stream := strings.HasPrefix(mode, "stream") && mode != "stream-off"
 	supported := strings.HasPrefix(mode, "stream") && mode != "stream-unsupported"
-	var observations atomic.Int32
+	var observations, reports atomic.Int32
 	var revoked atomic.Bool
 	bad := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { forbidden.Add(1) }))
 	defer bad.Close()
@@ -190,7 +190,21 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 			if http.NewResponseController(w).Flush() == nil {
 				<-r.Context().Done()
 			}
+		case "/v1/tool-operations/a2a-transport":
+			var q session.A2ATransport
+			if r.Method != "POST" || json.UnmarshalRead(r.Body, &q, json.RejectUnknownMembers(true)) != nil || !toolauth.ValidOperationID(q.OperationID) || q.NodeID == "" || q.Route != route || q.Observation != "http_response" {
+				t.Error("transport report")
+			}
+			reports.Add(1)
+			if mode == "transport-rejected" {
+				w.WriteHeader(503)
+				return
+			}
+			w.WriteHeader(204)
 		case "/v1/tool-operations/a2a-deliver":
+			if mode == "transport-rejected" {
+				t.Error("delivery check after failed transport audit")
+			}
 			if mode == "delivery-rejected" {
 				w.WriteHeader(403)
 				return
@@ -267,6 +281,9 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 		}
 		rec, err = pending.Retry(t.Context())
 	}
+	if reports.Load() != posts.Load() {
+		t.Fatal("unexpected transport report count", reports.Load(), posts.Load())
+	}
 	if (errors.Is(err, ErrA2AAuthorizationUnknown) || errors.Is(err, ErrA2AUnknown) || errors.Is(err, ErrA2ANotSent)) && (rec.OperationID != op.OperationID || rec.Outcome != "unknown") {
 		t.Fatal("lost operation reference on uncertain receipt", err)
 	}
@@ -297,7 +314,7 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 		t.Fatal("unreviewed destination reached")
 	}
 	switch mode {
-	case "delivery-rejected":
+	case "delivery-rejected", "transport-rejected":
 		if err != nil || !rec.DeliveryWithheld || posts.Load() != 1 || deliveries.Load() != 0 || receipts.Load() != 1 {
 			t.Fatal("lost delivery check", err)
 		}

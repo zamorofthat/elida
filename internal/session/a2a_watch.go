@@ -21,6 +21,9 @@ type a2aGrant struct {
 	disconnected       <-chan struct{}
 	deliveryClaimed    bool
 	receiptUnconfirmed bool
+	transport          string
+	transportPending   *AgentEvent
+	transportWriting   bool
 }
 
 func (g *a2aGrant) dispatchBlocked() bool {
@@ -84,7 +87,7 @@ func (r *AgentRuns) WatchA2A(ctx context.Context, p RunnerPrincipal, q A2ADispat
 func (r *AgentRuns) AllowA2ADelivery(ctx context.Context, p RunnerPrincipal, q A2ADispatch) error {
 	return r.visitA2AGrant(ctx, p, q, func(_ *agentJob, op *toolOperation) error {
 		g := op.a2a
-		if g.disconnected == nil || g.deliveryClaimed {
+		if g.disconnected == nil || g.transport != A2AHTTPResponse || g.deliveryClaimed {
 			return ErrToolDenied
 		}
 		select {
