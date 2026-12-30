@@ -62,7 +62,10 @@ func toolScope(tool string) capabilities {
 	return 0
 }
 
-const budgetDenied = "a2a_budget_exhausted"
+const (
+	A2ABudgetDenied = "a2a_budget_exhausted"
+	A2APolicyDenied = "a2a_policy_denied"
+)
 
 // Called under the registry lock after visitTool checks identity and capacity.
 func (r *AgentRuns) bindOperation(j *agentJob, n *agentNode, t *ToolTurn, id string) *toolOperation {
@@ -77,6 +80,14 @@ func (r *AgentRuns) bindOperation(j *agentJob, n *agentNode, t *ToolTurn, id str
 	r.operationCount++
 	t.operationID = id
 	return op
+}
+
+// The turn is already retired. Bind its refusal once, without a read
+// intent, a reservation or any permission to submit a receipt.
+func (r *AgentRuns) recordA2ARefusal(j *agentJob, n *agentNode, t *ToolTurn, id, reason string) {
+	op := r.bindOperation(j, n, t, id)
+	op.state = "denied"
+	r.events = append(r.events, r.operationEvent(j, op, id, "read_denied", reason))
 }
 
 // visitTool pins the exact proposal and its entire delegation chain. The
@@ -119,9 +130,7 @@ func (r *AgentRuns) visitTool(ctx context.Context, p RunnerPrincipal, q ToolBind
 		if j.a2aExhausted() {
 			// An older proposal can outlive the last available slot.
 			t.retire()
-			op := r.bindOperation(j, n, t, q.OperationID)
-			op.state = "denied"
-			r.events = append(r.events, r.operationEvent(j, op, q.OperationID, "read_denied", budgetDenied))
+			r.recordA2ARefusal(j, n, t, q.OperationID, A2ABudgetDenied)
 			return ErrToolDenied
 		}
 		return visit(j, n, t)
@@ -135,6 +144,9 @@ func (r *AgentRuns) beginTool(ctx context.Context, p RunnerPrincipal, q ToolBind
 	var intent AgentEvent
 	err := r.visitTool(ctx, p, q, tool, gate.Required, func(j *agentJob, n *agentNode, t *ToolTurn) error {
 		if err := t.checkReview(gate); err != nil {
+			if gate.Denied && !j.initiator.A2ACatalog.IsZero() {
+				r.recordA2ARefusal(j, n, t, q.OperationID, A2APolicyDenied)
+			}
 			return err
 		}
 		op := r.bindOperation(j, n, t, q.OperationID)
@@ -232,7 +244,7 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 			// Check the last slot under the registry lock before consuming
 			// approval, then charge it before the grant write starts.
 			if j.a2aExhausted() {
-				denialReason = budgetDenied
+				denialReason = A2ABudgetDenied
 				return ErrToolDenied
 			}
 			if t.reviewID != "" && !gate.Approved(true) {

@@ -182,7 +182,7 @@ func sameAuditOperation(e, previous session.AgentEvent) bool {
 	case "read_intent":
 		return false
 	case "read_authorized", "read_denied":
-		return previous.Kind == "read_intent"
+		return previous.Kind == "read_intent" && e.Reason != session.A2APolicyDenied
 	case "a2a_dispatch_intent":
 		return previous.Kind == "read_authorized" || previous.Kind == "read_intent"
 	case "a2a_transport":
@@ -218,7 +218,7 @@ func validAuditLabel(e session.AgentEvent) bool {
 	case "read_intent", "read_authorized", "read_succeeded", "read_failed", "a2a_dispatch_intent":
 		return e.Reason == "catalog.read"
 	case "read_denied":
-		return e.Reason == "catalog.read" || e.Reason == "a2a_budget_exhausted"
+		return e.Reason == "catalog.read" || e.Reason == session.A2ABudgetDenied || e.Reason == session.A2APolicyDenied
 	case "a2a_transport":
 		return e.Reason == session.A2AHTTPResponse || e.Reason == session.A2ARequestWritten || e.Reason == session.A2AWriteUnknown
 	case "a2a_task":

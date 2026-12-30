@@ -351,12 +351,16 @@ func exerciseDelegation(t *testing.T, mode string) {
 	if !handled || code != 0 || diag.Len() != 0 || json.Unmarshal(out.Bytes(), &audit, json.RejectUnknownMembers(true)) != nil {
 		t.Fatal("A2A audit export failed", code)
 	}
-	var auditedPosts, auditedGrants, auditedDeliveries, auditedTransport, auditedTasks int32
+	var auditedPosts, auditedGrants, auditedDeliveries, auditedTransport, auditedTasks, policyDenials int32
 	for _, e := range audit.Events {
 		if e.OperationRef != "" && e.OperationRef != session.A2AOperationRef(op.OperationID) {
 			t.Fatal("unrelated operation")
 		}
 		switch e.Kind {
+		case "read_denied":
+			if e.Reason == "a2a_policy_denied" {
+				policyDenials++
+			}
 		case "read_authorized":
 			auditedGrants++
 		case "a2a_dispatch_intent":
@@ -370,6 +374,14 @@ func exerciseDelegation(t *testing.T, mode string) {
 				auditedDeliveries++
 			}
 		}
+	}
+	if mode == "policy-denial" {
+		state, lookupErr := runner.Lookup(t.Context(), op.OperationID)
+		if lookupErr != nil || state.Outcome != "denied" || policyDenials != 1 {
+			t.Fatal("missing policy refusal in live lookup or audit", policyDenials, lookupErr)
+		}
+	} else if policyDenials != 0 {
+		t.Fatal("inferred policy refusal")
 	}
 	var wantTasks int32
 	switch mode {

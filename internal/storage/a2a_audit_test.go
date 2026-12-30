@@ -136,7 +136,7 @@ func TestA2AAuditClosureAndReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	for _, mode := range []string{"foreign-operation", "private-reason", "unknown-kind", "after-result"} {
+	for _, mode := range []string{"foreign-operation", "private-reason", "unknown-kind", "after-result", "policy-after-intent"} {
 		rows := auditRun()
 		switch mode {
 		case "foreign-operation":
@@ -145,6 +145,11 @@ func TestA2AAuditClosureAndReceipt(t *testing.T) {
 			rows[6].Reason = "private"
 		case "unknown-kind":
 			rows[2].Kind = "private"
+		case "policy-after-intent":
+			rows = rows[:4]
+			rows[3].Kind = "read_denied"
+			rows[3].Reason = "a2a_policy_denied"
+			rows[3].A2ABudget.Used = 0
 		case "after-result":
 			rows[5].Kind = "read_succeeded"
 			rows[5].Reason = "catalog.read"

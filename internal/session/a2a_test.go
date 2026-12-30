@@ -54,6 +54,79 @@ func a2aReader(t *testing.T, m *Manager, expiry time.Time) (NodeView, ToolTurnRe
 	return n, req
 }
 
+func TestA2APolicyDenial(t *testing.T) {
+	m, r, _, local, now := setupRead(t)
+	root, req := a2aReader(t, m, now.Add(time.Minute))
+	managed, reg := managedReader(t, m)
+	q := proposeCatalogRead(t, m, root, "stock", req)
+	plain := proposeRead(t, m, local, "root")
+	mcp := proposeReadOnRoute(t, m, managed, "catalog", reg.NewBinding())
+	var events []AgentEvent
+	r.SetEventSink(func(batch []AgentEvent) error {
+		events = append(events, batch...)
+		return nil
+	})
+	deny := func(context.Context, ToolFacts) (ToolGate, error) { return ToolGate{Denied: true}, nil }
+	wrong := q
+	wrong.CallID = "different"
+	for _, proposal := range []ToolBinding{wrong, plain, mcp} {
+		if _, err := r.ReserveTool(t.Context(), localRunner, proposal, "catalog.read", deny); !errors.Is(err, ErrToolDenied) {
+			t.Fatal("unexpected decision", err)
+		}
+		if _, ok := r.ToolState(localRunner, proposal.OperationID); ok {
+			t.Fatal("bound an invalid or non-A2A denial")
+		}
+	}
+	if _, err := r.ReserveTool(t.Context(), localRunner, q, "catalog.read", func(context.Context, ToolFacts) (ToolGate, error) {
+		return ToolGate{}, ErrToolUnavailable
+	}); !errors.Is(err, ErrToolUnavailable) || len(events) != 0 {
+		t.Fatal("reported a refusal without a policy decision", err)
+	}
+	if _, err := r.ReserveTool(t.Context(), localRunner, q, "catalog.read", deny); !errors.Is(err, ErrToolDenied) {
+		t.Fatal("policy refusal", err)
+	}
+	if _, err := r.reserveRead(t.Context(), localRunner, q); !errors.Is(err, ErrToolConflict) {
+		t.Fatal("replayed a denied proposal", err)
+	}
+	checkA2ABudget(t, r, root, 0)
+	if len(events) != 1 || events[0].OperationID != q.OperationID || events[0].NodeID != q.NodeID ||
+		events[0].A2APolicySHA256 != q.A2A.PolicySHA256 || events[0].Kind != "read_denied" || events[0].Reason != "a2a_policy_denied" {
+		t.Fatal("missing or duplicate policy refusal")
+	}
+}
+
+func TestA2APolicyDenialDuringReview(t *testing.T) {
+	m, r, _, _, now := setupRead(t)
+	root, req := a2aReader(t, m, now.Add(time.Minute))
+	q := proposeCatalogRead(t, m, root, "stock", req)
+	var canceled bool
+	gate := ToolGate{Required: true, Open: func() (string, error) { return "review", nil },
+		Approved: func(bool) bool { t.Fatal("used revoked approval"); return false },
+		Cancel:   func(id string) { canceled = id == "review" },
+	}
+	evaluate := func(context.Context, ToolFacts) (ToolGate, error) { return gate, nil }
+	var pending *ReviewRequired
+	if _, err := r.ReserveTool(t.Context(), localRunner, q, "catalog.read", evaluate); !errors.As(err, &pending) {
+		t.Fatal("expected review", err)
+	}
+	var attempted bool
+	r.SetEventSink(func(batch []AgentEvent) error {
+		attempted = len(batch) == 1 && batch[0].Kind == "read_denied" && batch[0].OperationID == q.OperationID
+		return errors.New("offline")
+	})
+	gate = ToolGate{Denied: true}
+	if _, err := r.ReserveTool(t.Context(), localRunner, q, "catalog.read", evaluate); !errors.Is(err, ErrToolDenied) || !canceled || !attempted {
+		t.Fatal("missing cancellation or refusal write", err)
+	}
+	if err := r.RecordRead(localRunner, q.OperationID, ToolResult{Outcome: "succeeded"}); !errors.Is(err, ErrToolConflict) {
+		t.Fatal("accepted a receipt without a grant", err)
+	}
+	if state, ok := r.ToolState(localRunner, q.OperationID); !ok || state.Outcome != "denied" {
+		t.Fatal("review left pending after explicit refusal")
+	}
+	checkA2ABudget(t, r, root, 0)
+}
+
 func TestA2ABoundRead(t *testing.T) {
 	m, r, _, local, now := setupRead(t)
 	root, req := a2aReader(t, m, now.Add(30*time.Second))
