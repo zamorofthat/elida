@@ -109,11 +109,54 @@ mcp_catalog:
 
 The trusted runner supplies absolute paths to read-only files owned by root or the runner. It checks private copies of the executable (up to 128 MiB) and catalog (up to 1 MiB) against the registration. The child receives the catalog on read-only file descriptor 3 and an empty environment. Keep the files and runner outside worker access. The operator must independently trust and isolate the executable.
 
-Discovery accepts only `catalog-local` version `1.0.0` advertising one `catalog_read` tool for `dependency-01`. The output schema permits only a required `status` of `available` or `unavailable`. The runner sends `server/discover` and `tools/list` once each, with a five-second deadline and a 64 KiB frame limit. Unexpected messages, catalog changes and process loss invalidate the binding. A restart gets a new generation.
+Discovery accepts only `catalog-local` version `1.0.0` advertising one `catalog_read` tool for `dependency-01`. The output schema permits only a required `status` of `available` or `unavailable`. The runner sends `server/discover` and `tools/list` at startup and repeats both checks on the same connection before each authorization attempt, including a review retry. Each pair has a five-second deadline and a 64 KiB limit per frame. Unexpected messages, catalog changes and process loss invalidate the binding. A restart gets a new generation.
 
 The trusted runner includes the live binding in the private turn reservation and the matching authorization request. ELIDA checks the operator’s registration against the server ID, revision and contract digest. The delivered turn and any human approval also cover the process generation. After a restart, discard the old proposal and reserve a fresh model turn. An ordinary local adapter cannot spend an MCP grant.
 
-Approvers see the server alias and registration revision under `tool_context`. The v1 external policy input still describes the logical `catalog.read` operation. It cannot distinguish MCP servers. ELIDA relies on the trusted runner to check that the child is still live. This stage authorizes a proposal only. The runner has no `tools/call` sender yet.
+Approvers see the server alias and registration revision under `tool_context`. The v1 external policy input still describes the logical `catalog.read` operation. It cannot distinguish MCP servers. ELIDA relies on the trusted runner to check that the child is still live. The trusted host must keep the child, runner socket, credentials and approval handle private.
+
+#### Dispatch one catalog read
+
+On Linux and macOS, a trusted Go host can open a managed reader with `toolrunner.NewMCPReader`. It owns its own connection and discovers the pinned catalog. Keep the host context alive and defer `Close()`. The operator must isolate the server and catalog from the worker. Ordinary sessions and the discovery-only API never send `tools/call`.
+
+1. Reserve the exact inference body with `Runner.Reserve`. Only use a complete, validated proposal from the winning reply. ELIDA must independently confirm that same turn and call.
+2. Use `Runner.MCPBinding()` and `toolauth.NewMCPRead` to bind the proposal to the live process. Call `Runner.Dispatch`. If it returns a `PendingReview`, retain that handle privately. Only an independent approval can allow `Retry` to send the same operation.
+3. A fresh allow permits one attempt before the grant expires. The read has a separate five-second result budget. The host's `Deliver` callback receives only `available` or `unavailable`. Treat the status as untrusted tool data. Never use it as instructions.
+
+A canceled read can still finish. A confirmed success with unsafe supplementary content or a canceled caller produces a successful receipt with delivery withheld. A confirmed tool error produces a failed receipt. The runner returns `ErrMCPToolFailed` once that receipt is acknowledged. Malformed replies cannot establish either outcome. A missing or invalid reply returns `ErrMCPUnknown`. Investigate the operation ID and never replay the call. If only reporting failed, use `Lookup` and retry `Record` with the original receipt while the job is live.
+
+#### Run the one-turn host
+
+On Linux or macOS, build the optional host with `go build -o ./bin/elida-mcp-runner ./cmd/elida-mcp-runner`. The normal ELIDA service never starts it. The operator must register the reader first using the named client, the standard `X-Session-ID` header and the exact catalog offer above. Keep the reader, the server and the catalog inaccessible to the worker. This pilot does not provide an OS sandbox.
+
+Launch one process per subsequent turn with no arguments. Give the trusted operator exclusive access to its stdin and stdout pipes. Keep credentials out of command lines, environment variables, worker messages and logs. Both pipes carry newline-delimited frames. The host rejects terminal and regular-file input or output.
+
+1. Send one JSON object of at most 16 KiB on the first line. Use the names below. The operator supplies every value.
+2. Send the exact inference request as a single JSON object on the second line, up to 1 MiB. The newline only delimits the frame. The host reserves those bytes before sending them to ELIDA on IPv4 loopback.
+3. If stdout returns `{"outcome":"approval_required"}`, keep the pipes open. After an independent reviewer approves through ELIDA, send the literal line `retry` once. This triggers a new authorization check for the same operation. Closing stdin abandons the challenge. The host exits after one terminal result or ten minutes, subject to the earlier ELIDA deadlines.
+
+| First-line fields | Source |
+|---|---|
+| `runner_socket`, `runner_token` | Absolute path and credential for the private runner API |
+| `job_id`, `node_id`, `session_id` | Registered reader and original explicit session ID without the client prefix |
+| `proxy_port`, `proxy_key` | Integer port on 127.0.0.1 and the matching named client key |
+| `path` | `/v1/chat/completions` or `/v1/messages` |
+| `executable`, `resource` | Absolute paths to the pinned server and read-only catalog |
+| `revision`, `binary_sha256`, `resource_sha256` | Positive integer revision and lowercase hashes from the operator's catalog registration |
+
+Keep stdout private. The terminal object distinguishes these outcomes.
+
+| Outcome | What the operator knows |
+|---|---|
+| `denied` | No accepted proposal or grant. No invocation. |
+| `authorization_unknown` | ELIDA may have stored a grant before the authorization reply was lost or invalid. The host sent no tool call. |
+| `not_sent` | The host received a grant, but the deadline, caller or peer prevented the first write. |
+| `unknown` | A tool call may have reached the peer. No valid result was confirmed. |
+| `failed` or `succeeded` | The peer confirmed the execution outcome. |
+
+For all three unresolved outcomes the host returns the original `operation_id`. Look it up on the private runner API while the job is live. A grant can already have restricted later model destinations. Never infer execution from a grant alone or issue a new operation to recover a missing reply.
+
+Use `operation_id`, when present, to correlate with `agent_events`. Forward only a present `status` to the worker, as untrusted tool data. A successful read can have `delivery_withheld: true` and no status. If `receipt_pending` is true, the host could not confirm storage after bounded recovery. Reconcile the same receipt through the private API. Never repeat the inference or invoke the tool to recover evidence. The process exits zero only for a confirmed success with its receipt stored.
 
 ## Review a tool operation
 

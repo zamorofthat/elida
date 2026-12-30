@@ -28,7 +28,7 @@ func TestMCPCatalogFixture(t *testing.T) {
 	const childArg = "-test.run=^TestMCPCatalogFixture$"
 	if mode := os.Getenv("ELIDA_MCP_CHILD"); mode != "" && len(os.Args) == 2 && os.Args[1] == childArg {
 		entries := os.NewFile(3, "catalog-entries")
-		if err := serveCatalog(os.Stdin, os.Stdout, entries, mode == "drop"); err != nil {
+		if err := serveCatalog(os.Stdin, os.Stdout, entries, mode); err != nil {
 			t.Fatal(err)
 		}
 		os.Exit(0)
@@ -130,10 +130,11 @@ func TestCatalogReplyComparison(t *testing.T) {
 
 // serveCatalog is a test-only stdio peer for the pinned 2026-07-28 pilot.
 // It returns synthetic data and makes no external calls.
-func serveCatalog(in io.Reader, out, entries io.Writer, drop bool) error {
+func serveCatalog(in io.Reader, out, entries io.Writer, mode string) error {
 	const version = "2026-07-28"
 	scanner := bufio.NewScanner(in)
 	encoder := jsontext.NewEncoder(out)
+	listings := 0
 	for scanner.Scan() {
 		var req struct {
 			JSONRPC string         `json:"jsonrpc"`
@@ -170,6 +171,10 @@ func serveCatalog(in io.Reader, out, entries io.Writer, drop bool) error {
 				"inputSchema":  jsontext.Value(`{"type":"object","properties":{"id":{"type":"string","enum":["dependency-01"]}},"additionalProperties":false,"required":["id"]}`),
 				"outputSchema": jsontext.Value(`{"type":"object","properties":{"status":{"type":"string","enum":["available","unavailable"]}},"additionalProperties":false,"required":["status"]}`),
 			}}
+			listings++
+			if mode == "drift" && listings > 1 || mode == "review_drift" && listings > 2 {
+				result["tools"] = []any{}
+			}
 		case "tools/call":
 			switch {
 			case req.Params.Name != "catalog_read":
@@ -182,8 +187,21 @@ func serveCatalog(in io.Reader, out, entries io.Writer, drop bool) error {
 				if err := readCatalog(entries, req.ID, result); err != nil {
 					return err
 				}
-				if drop {
+				switch mode {
+				case "drop":
 					return nil
+				case "malformed", "malformed_error":
+					result["content"] = []int{17}
+					if mode == "malformed_error" {
+						delete(result, "structuredContent")
+						result["isError"] = true
+					}
+				case "unsafe":
+					result["content"] = []map[string]string{{"type": "text", "text": "UNTRUSTED private instruction"}}
+				case "tool_error":
+					delete(result, "structuredContent")
+					result["isError"] = true
+					result["content"] = []map[string]string{{"type": "text", "text": "private server diagnostic"}}
 				}
 			}
 		default:
@@ -191,6 +209,9 @@ func serveCatalog(in io.Reader, out, entries io.Writer, drop bool) error {
 		}
 		if err := json.MarshalEncode(encoder, reply); err != nil {
 			return err
+		}
+		if mode == "exit" && req.Method == "tools/call" {
+			return nil
 		}
 	}
 	return scanner.Err()
