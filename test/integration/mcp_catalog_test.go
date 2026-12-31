@@ -128,6 +128,8 @@ func TestCatalogReplyComparison(t *testing.T) {
 	}
 }
 
+const catalogPrivateMarker = "UNTRUSTED private instruction"
+
 // serveCatalog is a test-only stdio peer for the pinned 2026-07-28 pilot.
 // It returns synthetic data and makes no external calls.
 func serveCatalog(in io.Reader, out, entries io.Writer, mode string) error {
@@ -166,12 +168,16 @@ func serveCatalog(in io.Reader, out, entries io.Writer, mode string) error {
 			result["capabilities"] = map[string]any{"tools": struct{}{}}
 			result["_meta"] = map[string]any{"io.modelcontextprotocol/serverInfo": map[string]string{"name": "catalog-local", "version": "1.0.0"}}
 		case "tools/list":
-			result["tools"] = []map[string]any{{
+			tool := map[string]any{
 				"name":         "catalog_read",
 				"inputSchema":  jsontext.Value(`{"type":"object","properties":{"id":{"type":"string","enum":["dependency-01"]}},"additionalProperties":false,"required":["id"]}`),
 				"outputSchema": jsontext.Value(`{"type":"object","properties":{"status":{"type":"string","enum":["available","unavailable"]}},"additionalProperties":false,"required":["status"]}`),
-			}}
+			}
 			listings++
+			if mode == "schema_change" && listings > 2 {
+				tool["inputSchema"] = jsontext.Value(`{"type":"object","properties":{"id":{"type":"string","enum":["dependency-01","dependency-02"]}},"additionalProperties":false,"required":["id"]}`)
+			}
+			result["tools"] = []map[string]any{tool}
 			if mode == "drift" && listings > 1 || mode == "review_drift" && listings > 2 {
 				result["tools"] = []any{}
 			}
@@ -190,6 +196,10 @@ func serveCatalog(in io.Reader, out, entries io.Writer, mode string) error {
 				switch mode {
 				case "drop":
 					return nil
+				case "timeout":
+					// Keep the response until the caller cancels or closes stdin.
+					scanner.Scan()
+					return nil
 				case "malformed", "malformed_error":
 					result["content"] = []int{17}
 					if mode == "malformed_error" {
@@ -197,7 +207,7 @@ func serveCatalog(in io.Reader, out, entries io.Writer, mode string) error {
 						result["isError"] = true
 					}
 				case "unsafe":
-					result["content"] = []map[string]string{{"type": "text", "text": "UNTRUSTED private instruction"}}
+					result["content"] = []map[string]string{{"type": "text", "text": catalogPrivateMarker}}
 				case "tool_error":
 					delete(result, "structuredContent")
 					result["isError"] = true
