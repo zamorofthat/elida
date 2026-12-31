@@ -6,7 +6,7 @@ Use a central ELIDA process to manage model access at customer sites. Each site 
 
 ## Deploy a manager and a site
 
-1. Start with the [manager example](../configs/enterprise-manager.yaml) and the [customer proxy example](../configs/enterprise-proxy.yaml) on separate hosts. Replace every example origin and configure a dedicated OIDC client for each control API. Create a private, writable parent directory for the manager's state file. Keep its unused proxy listener private.
+1. Start with the [manager example](https://github.com/zamorofthat/elida/blob/staging/configs/enterprise-manager.yaml) and the [customer proxy example](https://github.com/zamorofthat/elida/blob/staging/configs/enterprise-proxy.yaml) on separate hosts. Replace every example origin and configure a dedicated OIDC client for each control API. Create a private, writable parent directory for the manager's state file. Keep its unused proxy listener private.
 2. Give the manager and the east proxy the same unique `EAST_FLEET_TOKEN` through their secret stores. Use a fresh random 32-byte value encoded as hex per agent. The proxy also needs a separate `DEV_PROXY_KEY` for the caller and `EAST_POLICY_TOKEN` for the decision service. The `token_env` fields hold variable **names**. Remove unused optional blocks. Check for inherited `ELIDA_*` environment overrides.
 3. Keep both control listeners on loopback behind authenticated private infrastructure. **Terminate HTTPS separately for the control API.** ELIDA's `tls.enabled` applies to the inference listener. Restrict the manager's customer-facing ingress to `POST /control/fleet/sync`. Expose admin routes only to operators. Protect the inference hop with TLS and restrict direct model access.
 4. Validate each file on its intended host, then run ELIDA with that file. Validation checks configuration and secret resolution. Startup also performs OIDC discovery and opens the manager state file.
@@ -113,7 +113,7 @@ Authenticated `GET /v1/models` lists concrete model IDs after applying the routi
 
 ## Validate with Dex and Open Policy Agent
 
-[The opt-in integration test](../cmd/elida/enterprise_interop_test.go) starts ELIDA, [Dex](https://dexidp.io/docs/getting-started/) and [OPA](https://www.openpolicyagent.org/docs/rest-api) on temporary loopback ports. Only the recording model endpoint is simulated. Use trusted native executables for Dex v2.46.1 and OPA v1.23.3. From the checkout that launched your HAR slot, replace the paths and slot number below.
+[The opt-in integration test](https://github.com/zamorofthat/elida/blob/staging/cmd/elida/enterprise_interop_test.go) starts ELIDA, [Dex](https://dexidp.io/docs/getting-started/) and [OPA](https://www.openpolicyagent.org/docs/rest-api) on temporary loopback ports. Only the recording model endpoint is simulated. Use trusted native executables for Dex v2.46.1 and OPA v1.23.3. From the checkout that launched your HAR slot, replace the paths and slot number below.
 
 ```sh
 ELIDA_TEST_DEX=/absolute/path/to/dex \
