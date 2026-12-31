@@ -29,6 +29,8 @@ import (
 	"elida/internal/toolauth"
 	"elida/internal/toolrunner"
 	"elida/internal/translate"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 const maxFrame = 1 << 20
@@ -39,6 +41,7 @@ type bootstrap struct {
 	Job            string         `json:"job_id"`
 	Node           session.NodeID `json:"node_id"`
 	Session        string         `json:"session_id"`
+	SessionHeader  sessionHeader  `json:"session_header,omitempty"`
 	ProxyKey       string         `json:"proxy_key"`
 	ProxyPort      int            `json:"proxy_port"`
 	ProxyTLS       proxyTLS       `json:"proxy_tls,omitzero"`
@@ -48,6 +51,26 @@ type bootstrap struct {
 	Revision       uint64         `json:"revision"`
 	BinarySHA256   string         `json:"binary_sha256"`
 	ResourceSHA256 string         `json:"resource_sha256"`
+}
+
+type sessionHeader string
+
+// Only omission selects the default. Reject collisions before the host
+// opens the catalog or reserves a turn on the private socket.
+func (h *sessionHeader) UnmarshalJSON(data []byte) error {
+	var name string
+	if json.Unmarshal(data, &name) != nil || !httpguts.ValidHeaderFieldName(name) {
+		return errors.New("invalid session header")
+	}
+	switch strings.ToLower(name) {
+	case "authorization", "proxy-authorization", "cookie", "api-key", "x-api-key", "x-elida-api-key",
+		"x-elida-agent-turn", "x-elida-approval-id", "x-backend", "x-forwarded-for", "x-real-ip", "forwarded",
+		"host", "accept", "accept-encoding", "user-agent", "connection", "keep-alive", "proxy-connection",
+		"content-type", "content-length", "content-encoding", "transfer-encoding", "upgrade", "expect", "te", "trailer":
+		return errors.New("reserved session header")
+	}
+	*h = sessionHeader(name)
+	return nil
 }
 
 type proxyTLS struct {
@@ -148,7 +171,11 @@ func proposal(ctx context.Context, b bootstrap, turn string, body []byte) string
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Elida-API-Key", b.ProxyKey)
-	req.Header.Set("X-Session-ID", b.Session)
+	header := b.SessionHeader
+	if header == "" {
+		header = "X-Session-ID"
+	}
+	req.Header.Set(string(header), b.Session)
 	req.Header.Set("X-Elida-Agent-Turn", turn)
 	client := http.Client{
 		Transport:     &http.Transport{DisableKeepAlives: true, DisableCompression: true, TLSClientConfig: b.ProxyTLS.config},

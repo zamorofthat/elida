@@ -32,6 +32,29 @@ func TestHostInvalidProxyTLS(t *testing.T) {
 	}
 }
 
+func TestHostSessionHeader(t *testing.T) {
+	for _, name := range []string{
+		"X-Session-ID", "x-work-session", "Session-Id", "X-Elida-Session-ID",
+	} {
+		var b bootstrap
+		raw, err := json.Marshal(map[string]string{"session_header": name})
+		if err != nil || json.Unmarshal(raw, &b, json.RejectUnknownMembers(true)) != nil {
+			t.Errorf("rejected %q", name)
+		}
+	}
+	for _, raw := range []string{
+		`null`, `""`, `true`, `"session id"`, `"X-Job:"`, `"X-Job\r\nOther"`, `"User-Agent"`,
+		`"Host"`, `"connection"`, `"Content-Type"`, `"Transfer-Encoding"`, `"Cookie"`,
+		`"aUthorization"`, `"proxy-authorization"`, `"X-API-Key"`, `"x-elida-api-key"`,
+		`"x-elida-agent-TURN"`, `"X-Elida-Approval-ID"`, `"X-Backend"`, `"X-Forwarded-For"`,
+	} {
+		var b bootstrap
+		if json.Unmarshal([]byte(`{"session_header":`+raw+`}`), &b, json.RejectUnknownMembers(true)) == nil {
+			t.Errorf("accepted invalid session header %s", raw)
+		}
+	}
+}
+
 func TestHostModelResponse(t *testing.T) {
 	const anthropic = `{"type":"message","role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"catalog_read","input":{"id":"dependency-01"}}],"stop_reason":"tool_use"}`
 	const stream = "data: " + `{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"catalog_read","arguments":"{\"id\":\"dependency-01\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"

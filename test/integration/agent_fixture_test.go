@@ -167,6 +167,9 @@ func newAgentFixtureInDir(t *testing.T, id string, catalog *mcpcatalog.Registrat
 	cfg.WebSocket.Enabled = false
 	cfg.Session.Store = "memory"
 	cfg.Session.Header = "X-Session-ID"
+	if id == "custom_header" || id == "header_mismatch" {
+		cfg.Session.Header = "X-Work-Session"
+	}
 	cfg.Session.Agreement = config.AgreementConfig{Mode: "enforce", FallbackModels: map[string]map[string]string{"dev": {"fallback": "backup"}}}
 	cfg.AgentControls = config.AgentControlsConfig{Mode: "enforce", Socket: filepath.Join(dir, "runner.sock"), Runners: []config.AgentRunner{{Name: "local", Client: "dev", TokenEnv: "ELIDA_SBC_TEST_TOKEN", Operators: []string{"operator"}, Profiles: []string{"supervisor"}}}, ToolPolicy: pdp.Config{Enabled: true, Endpoint: decision.URL}}
 	cfg.Backends = map[string]config.BackendConfig{
@@ -260,7 +263,7 @@ func (f *agentFixture) model(t *testing.T, backup bool) http.Handler {
 		} else {
 			f.primary.Add(1)
 		}
-		for _, k := range []string{"X-Elida-Agent-Turn", "X-Elida-API-Key", "X-Elida-Approval-ID", "X-Session-ID"} {
+		for _, k := range []string{"X-Elida-Agent-Turn", "X-Elida-API-Key", "X-Elida-Approval-ID", "X-Session-ID", "X-Work-Session"} {
 			if r.Header.Get(k) != "" {
 				t.Error("private header reached provider", k)
 			}
@@ -346,7 +349,7 @@ func (f *agentFixture) request(t *testing.T, role, client, body, turn string) *h
 	t.Helper()
 	req := httptest.NewRequest("POST", f.path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Session-ID", f.ticket.JobID+"."+role)
+	req.Header.Set(f.cfg.Session.Header, f.ticket.JobID+"."+role)
 	for _, key := range f.cfg.Proxy.Auth.Keys {
 		if key.Name == client {
 			req.Header.Set("X-Elida-API-Key", key.Key)

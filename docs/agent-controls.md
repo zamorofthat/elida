@@ -127,7 +127,7 @@ A canceled read can still finish. A confirmed success with unsafe supplementary 
 
 #### Run the one-turn host
 
-Build on Linux or macOS with `go build -o ./bin/elida-mcp-runner ./cmd/elida-mcp-runner`. Register the reader with the named client, `X-Session-ID` and catalog offer above. Provide your own sandbox. Keep the server, catalog, pipes and credentials private from workers.
+Build on Linux or macOS with `go build -o ./bin/elida-mcp-runner ./cmd/elida-mcp-runner`. Register the reader with the named client, configured session header and catalog offer above. Provide your own sandbox. Keep the server, catalog, pipes and credentials private from workers.
 
 Launch without arguments for each subsequent turn. Send two newline-terminated JSON objects over private stdin.
 
@@ -138,12 +138,15 @@ Launch without arguments for each subsequent turn. Send two newline-terminated J
 {
   "runner_socket": "/run/elida/runner.sock", "runner_token": "<private runner token>",
   "job_id": "<job>", "node_id": "<reader>", "session_id": "<original ID without client prefix>",
+  "session_header": "X-Session-ID",
   "proxy_port": 8421, "proxy_key": "<named client key>", "proxy_tls": {},
   "path": "/v1/chat/completions",
   "executable": "/opt/catalog/server", "resource": "/opt/catalog/data",
   "revision": 1, "binary_sha256": "<lowercase digest>", "resource_sha256": "<lowercase digest>"
 }
 ```
+
+Set `session_header` to the proxy’s `session.header` when using a custom name such as `X-Work-Session`. Omit it to use `X-Session-ID`. The host sends the registered ID in that header alone. Use a dedicated header. Empty names, invalid HTTP field names and collisions with authentication, routing, approval or transport fields stop the host before discovery.
 
 `proxy_tls` verifies 127.0.0.1 against system roots. Set `server_name` inside it to verify another certificate name or `ca_pem` to replace system roots. The connection stays on loopback. Omit `proxy_tls` only for HTTP. TLS errors stop the turn.
 

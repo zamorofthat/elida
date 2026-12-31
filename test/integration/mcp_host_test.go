@@ -38,6 +38,9 @@ func TestMCPHost(t *testing.T) {
 		access catalogPolicy
 	}{
 		{"read", catalogAllow},
+		{"custom_header", catalogAllow},
+		{"header_mismatch", catalogAllow},
+		{"reserved_header", catalogAllow},
 		{"https", catalogAllow},
 		{"https_wrong_name", catalogAllow},
 		{"https_untrusted", catalogAllow},
@@ -91,6 +94,12 @@ func TestMCPHost(t *testing.T) {
 					t.Error("inference reached an unverified listener")
 					return
 				}
+				if mode == "reserved_header" {
+					t.Error("invalid bootstrap reached proxy")
+				}
+				if mode == "custom_header" && (r.Header.Get("X-Work-Session") != f.ticket.JobID+".reader" || r.Header.Get("X-Session-ID") != "") {
+					t.Error("missing custom session header or duplicate default")
+				}
 				if r.Header.Get("Authorization") != "" {
 					t.Error("runner token at proxy")
 				}
@@ -131,6 +140,10 @@ func TestMCPHost(t *testing.T) {
 				"binary_sha256": pin, "resource_sha256": reg.ResourceSHA256,
 			}
 			switch mode {
+			case "custom_header":
+				bootstrap["session_header"] = "x-work-session"
+			case "reserved_header":
+				bootstrap["session_header"] = "x-elida-api-key"
 			case "https", "https_wrong_name":
 				cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw})
 				name := "example.com"
@@ -219,7 +232,7 @@ func TestMCPHost(t *testing.T) {
 			}
 			want, calls := "denied", 0
 			switch mode {
-			case "read", "https", "exit", "review", "unsafe", "losing_leg":
+			case "read", "custom_header", "https", "exit", "review", "unsafe", "losing_leg":
 				want, calls = "succeeded", 1
 			case "lost_allow", "mismatched_deny":
 				want = "authorization_unknown"
