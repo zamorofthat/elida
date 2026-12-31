@@ -489,6 +489,7 @@ func (a *app) initSessionEndCallback() {
 			endTime = time.Now()
 		}
 		record := storage.SessionRecord{
+			A2A:          snap.A2ALink(),
 			ID:           snap.ID,
 			State:        snap.State.String(),
 			StartTime:    snap.StartTime,
@@ -818,6 +819,7 @@ func (a *app) telemetryRecord(record *storage.SessionRecord, snap *session.Sessi
 // session instance (enrichRecordFromPolicy).
 func telemetryRecordFrom(record *storage.SessionRecord, snap *session.Session, endTime time.Time, integrity *storage.SDRIntegrity) telemetry.SessionRecord {
 	telemRecord := telemetry.SessionRecord{
+		A2A:          record.A2A,
 		SessionID:    snap.ID,
 		State:        snap.State.String(),
 		Backend:      snap.Backend,
@@ -1484,14 +1486,7 @@ func (a *app) initListeners() error {
 	service := toolauth.Service{Runs: a.agentRuns, Queue: a.approvals, Policy: toolPolicy, ReviewAll: a.cfg.Approvals.Requires(approval.ToolAction)}
 	if a.sqliteStore != nil {
 		service.Drafts = a.sqliteStore
-		service.Clients = make(map[string]string)
-		for _, runner := range a.cfg.AgentControls.Runners {
-			// Reusing a local writer's identity for discovery must not grant
-			// access to its outstanding draft receipts after a restart.
-			if runner.MCPCatalog == nil {
-				service.Clients[runner.Name] = runner.Client
-			}
-		}
+		service.Clients = a.cfg.AgentControls.LocalDraftClients()
 	}
 	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, service, tokens)
 	return err

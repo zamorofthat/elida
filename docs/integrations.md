@@ -215,6 +215,56 @@ session:
 - ELIDA does not parse A2A messages. Policy rules scan the request and response text as they do for any backend.
 - `contextId` is sent by the client. See the security note under [Body-Derived Session Identity](configuration.md#body-derived-session-identity-sessionderive_from).
 
+### Inspect a public Agent Card (experimental)
+
+Choose an interface URL from a trusted operator inventory. For example, to inspect an agent that serves JSON-RPC at `/a2a`, run
+
+```sh
+elida a2a discover JSONRPC https://agent.example/a2a
+```
+
+The command requests `https://agent.example/.well-known/agent-card.json` once, directly over HTTPS. It requires exactly one matching [A2A 1.0 interface](https://a2a-protocol.org/latest/specification/) for the supplied URL and binding (`JSONRPC` or `HTTP+JSON`). Use the exact URL, including any trailing slash. The URL must have a plain path without dot segments, percent escapes, credentials, query or fragment. Use this command only with destinations you administer or have approved.
+
+The JSON result lists the binding, protocol version, skill IDs, and advertised support for streaming, push notifications and extended cards. The `card_sha256` digest covers every byte of the response body. A formatting change alone can change it. Treat the inventory as untrusted. Review changes independently before trusting an agent. The command does not verify card signatures, register agents, send tasks or grant permissions.
+
+Discovery uses a five-second timeout, accepts up to 256 KiB of uncompressed `application/json`, and ignores proxy environment variables. It sends no credentials and follows no redirects or links in the card. This pilot excludes tenant-specific interfaces and required extensions. Skill IDs must be unique, start with an ASCII letter or digit and use at most 128 ASCII letters, digits, dots, colons, underscores or hyphens. Other interfaces on the card are never contacted. These constraints apply only to the discovery command.
+
+### Check a reviewed Agent Card (experimental)
+
+Run `elida a2a check POLICY.json` with a **trusted, operator-managed file**. The file selects the HTTPS destination. Keep it outside agent-writable directories. Never use a file from a remote agent or a model as policy.
+
+Independently confirm the endpoint and the exact card revision with the agent owner. Review the entire advertised skill set and capability flags. The following example is disabled. Replace the example values with the reviewed inventory, choose a short expiry and explicitly enable the check.
+
+```json
+{
+  "agent_id": "catalog-agent",
+  "endpoint": "https://agent.example/a2a",
+  "enabled": false,
+  "expires_at": "2030-01-01T00:00:00Z",
+  "inventory": {
+    "protocol_version": "1.0",
+    "binding": "JSONRPC",
+    "card_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "skill_ids": ["catalog.read"],
+    "streaming": false,
+    "push_notifications": false,
+    "extended_agent_card": false
+  }
+}
+```
+
+The file limit is 16 KiB. The local agent ID follows the skill ID format. Use an RFC 3339 expiry. Omitted capability flags default to false. Disabled or expired policies prevent lookup. Each check retrieves a fresh card, compares its digest, interface, skills and flags, and checks expiry again. A match prints the local agent ID, digest and expiry. A failed check returns a nonzero exit code and no inventory.
+
+A match applies to that snapshot only. It grants no task access and makes no claim about the publisher's signing key. Set `enabled` to false to withdraw the review for future checks. Review changes independently before replacing a pin.
+
+#### Pin a read-only catalog interface
+
+For an operator-reviewed catalog service, add `"profile": "catalog.read/v1"` to the top level of the policy. This optional ELIDA profile requires exactly one advertised skill, `catalog.read`. Its effective input and output modes must each be exactly `["application/json"]`. Skill-specific modes override the defaults. The pilot supports no agent or skill authentication requirements. Use only an independently controlled service with network access restricted to the trusted host.
+
+Run `elida a2a check POLICY.json` again. A match now also returns `catalog_route` with the local agent ID, UTC expiry and `policy_sha256`. The digest covers the exact policy file, including the destination, binding, card pin, scope, expiry and whitespace. Keep the reviewed file and route together. Recheck after any change.
+
+A route identifies the operator's selection. It cannot prove a remote service honors the read-only contract. This check sends no task and gives no runner permission to act. Omit the profile to perform an ordinary card comparison.
+
 ---
 
 ## Claude Code / Cursor / AI IDEs
