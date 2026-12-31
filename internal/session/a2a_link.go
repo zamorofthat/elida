@@ -3,7 +3,8 @@ package session
 import "regexp"
 
 // A2ALink joins one session ending to its node in managed history.
-// These references cannot identify an operation to the runner API.
+// Use digests in SDRs and spans to avoid exposing raw job and node IDs.
+// Never authorize a runner operation from these correlation fields.
 type A2ALink struct {
 	RunRef       string `json:"run_ref"`
 	NodeRef      string `json:"node_ref"`
