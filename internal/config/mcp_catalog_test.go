@@ -9,6 +9,18 @@ import (
 	"elida/internal/identity"
 )
 
+func catalogConfig() *Config {
+	c := defaults()
+	c.Control.Enabled, c.Control.Auth.Enabled = true, true
+	c.Control.Auth.OIDC = identity.Config{Enabled: true, Issuer: "https://id.example", ClientID: "elida", SubjectRoles: map[string]string{"ops": "operator"}}
+	c.Proxy.Auth = ProxyAuthConfig{Enabled: true, Keys: []ProxyAuthKey{{Name: "dev", Key: "proxy-token"}, {Name: "other", Key: "other-proxy"}}}
+	c.Session.Agreement.Mode = "enforce"
+	c.Policy.Mode = "enforce"
+	c.Policy.Enabled, c.Storage.Enabled, c.WebSocket.Enabled = true, true, false
+	c.AgentControls = AgentControlsConfig{Mode: "enforce", Socket: "/private/runner.sock"}
+	return c
+}
+
 func TestMCPCatalogRegistration(t *testing.T) {
 	t.Setenv("TEST_CATALOG_TOKEN", "catalog-token")
 	t.Setenv("TEST_OTHER_TOKEN", "other-token")
@@ -25,14 +37,7 @@ mcp_catalog:
   binary_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   resource_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 `
-	c := defaults()
-	c.Control.Enabled, c.Control.Auth.Enabled = true, true
-	c.Control.Auth.OIDC = identity.Config{Enabled: true, Issuer: "https://id.example", ClientID: "elida", SubjectRoles: map[string]string{"ops": "operator"}}
-	c.Proxy.Auth = ProxyAuthConfig{Enabled: true, Keys: []ProxyAuthKey{{Name: "dev", Key: "proxy-token"}, {Name: "other", Key: "other-proxy"}}}
-	c.Session.Agreement.Mode = "enforce"
-	c.Policy.Mode = "enforce"
-	c.Policy.Enabled, c.Storage.Enabled, c.WebSocket.Enabled = true, true, false
-	c.AgentControls = AgentControlsConfig{Mode: "enforce", Socket: "/private/runner.sock"}
+	c := catalogConfig()
 	check := func(raw, mode string, second bool) error {
 		var r AgentRunner
 		if err := yaml.Unmarshal([]byte(raw), &r); err != nil {
