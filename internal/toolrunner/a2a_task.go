@@ -43,17 +43,38 @@ func parseTask(raw jsontext.Value) (*remoteTask, error) {
 	return task, nil
 }
 
+// PendingA2AObservation lets the trusted host retry only the local evidence
+// write. Keep the original identifiers in the closure, out of error output.
+type PendingA2AObservation struct {
+	report func(context.Context) error
+}
+
+func (*PendingA2AObservation) Error() string { return ErrA2ATaskUnconfirmed.Error() }
+func (*PendingA2AObservation) Unwrap() error { return ErrA2ATaskUnconfirmed }
+
+// Retry confirms the same observation on the original runner socket. It
+// neither contacts the agent nor changes the catalog delivery outcome.
+func (p *PendingA2AObservation) Retry(ctx context.Context) error {
+	if p == nil || p.report == nil {
+		return ErrA2ATaskUnconfirmed
+	}
+	report, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if report.Err() != nil || p.report(report) != nil {
+		return p
+	}
+	return nil
+}
+
 // A Task is evidence of delegation even if the caller has disconnected.
 // Report it on the private socket without retrying the remote operation.
 func (r *Runner) reportA2ATask(ctx context.Context, op toolauth.Operation, task remoteTask, number uint32) error {
-	report, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	defer cancel()
 	update := session.A2ATaskUpdate{
 		OperationID: op.OperationID, NodeID: op.NodeID, Route: op.A2A,
 		TaskID: task.id, ContextID: task.contextID, State: task.state, Number: number,
 	}
-	if r.request(report, "/v1/tool-operations/a2a-task", update, nil, "") != nil {
-		return ErrA2ATaskUnconfirmed
-	}
-	return nil
+	pending := &PendingA2AObservation{report: func(report context.Context) error {
+		return r.request(report, "/v1/tool-operations/a2a-task", update, nil, "")
+	}}
+	return pending.Retry(context.WithoutCancel(ctx))
 }

@@ -173,6 +173,8 @@ When an agent returns a task, the host reports its ID, optional context ID and s
 
 `ErrA2ATaskObserved` means ELIDA acknowledged the observation. `ErrA2ATaskUnconfirmed` means the host could not confirm that write. In both cases, `Runner.Lookup` reports the catalog delivery as unknown, even when the remote agent reported completion. Keep the operation ID and do not repeat the send or create a direct receipt for a task.
 
+On a failed observation, use `errors.As` to recover a `*toolrunner.PendingA2AObservation` from the dispatch error. Keep it in the trusted host process. After storage or the socket recovers, call `pending.Retry(ctx)` to submit the identical observation on the private socket. Each attempt is bounded to two seconds. A nil error confirms the local write only. Discard the handle after confirmation. It cannot restore a job after restart or resume a stream.
+
 `ErrA2AAuthorizationUnknown` means the grant reply was inconclusive. `ErrA2ANotSent` means the grant was confirmed but the host did not attempt the message. `ErrA2AUnknown` means the host attempted the message and cannot confirm its outcome. Use the operation ID with `Runner.Lookup` and never repeat a remote read to reconstruct evidence. If only saving the receipt failed, retry `Runner.Record` with the original confirmed receipt. A local kill after the grant cannot confirm remote cancellation.
 
 ### Bind catalog reads to a registered MCP server

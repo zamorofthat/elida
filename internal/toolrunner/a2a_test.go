@@ -85,9 +85,17 @@ func TestA2ATaskEnvelope(t *testing.T) {
 	}
 }
 
+func TestEmptyObservationCannotReport(t *testing.T) {
+	for _, pending := range []*PendingA2AObservation{nil, {}} {
+		if !errors.Is(pending.Retry(t.Context()), ErrA2ATaskUnconfirmed) {
+			t.Fatal("accepted empty observation")
+		}
+	}
+}
+
 func TestA2ACatalogAdapter(t *testing.T) {
 	for _, binding := range []string{"HTTP+JSON", "JSONRPC"} {
-		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "task-accepted", "task-unconfirmed", "watch-rejected", "wrong-watch", "delivery-rejected", "transport-rejected", "stream", "stream-disconnect", "stream-off", "stream-unsupported", "mixed", "task-null", "extra", "oversize", "redirect", "error", "lost-receipt"} {
+		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "task-accepted", "task-unconfirmed", "watch-rejected", "wrong-watch", "delivery-rejected", "transport-rejected", "stream", "stream-disconnect", "stream-unconfirmed", "stream-off", "stream-unsupported", "mixed", "task-null", "extra", "oversize", "redirect", "error", "lost-receipt"} {
 			t.Run(binding+"/"+mode, func(t *testing.T) {
 				runA2ACatalog(t, binding, mode)
 			})
@@ -101,6 +109,14 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 	stream := strings.HasPrefix(mode, "stream") && mode != "stream-off"
 	supported := strings.HasPrefix(mode, "stream") && mode != "stream-unsupported"
 	var observations, reports atomic.Int32
+	var dropped atomic.Pointer[session.A2ATaskUpdate]
+	var dropAt int32
+	switch mode {
+	case "task-unconfirmed":
+		dropAt = 1
+	case "stream-unconfirmed":
+		dropAt = 2
+	}
 	var revoked atomic.Bool
 	bad := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { forbidden.Add(1) }))
 	defer bad.Close()
@@ -211,7 +227,11 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 			}
 			w.WriteHeader(204)
 		case "/v1/tool-operations/a2a-task":
-			number := observations.Add(1)
+			attempt := observations.Add(1)
+			number := attempt
+			if dropAt != 0 && attempt > dropAt {
+				number = dropAt
+			}
 			wantState := a2a.TaskState("TASK_STATE_WORKING")
 			if number == 2 {
 				wantState = "TASK_STATE_COMPLETED"
@@ -220,9 +240,12 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 			if r.Method != "POST" || json.UnmarshalRead(r.Body, &q, json.RejectUnknownMembers(true)) != nil || !toolauth.ValidOperationID(q.OperationID) || q.NodeID == "" || q.Route != route || q.TaskID != "private-task" || q.ContextID != "private-context" || q.State != wantState || int64(q.Number) != int64(number) {
 				t.Error("lost task identity")
 			}
-			if mode == "task-unconfirmed" {
-				w.WriteHeader(503)
-				return
+			if attempt == dropAt {
+				dropped.Store(&q)
+				panic(http.ErrAbortHandler)
+			}
+			if first := dropped.Load(); first != nil && *first != q {
+				t.Error("retried a different observation")
 			}
 			w.WriteHeader(204)
 		case "/v1/tool-operations/receipt":
@@ -287,23 +310,36 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 	if (errors.Is(err, ErrA2AAuthorizationUnknown) || errors.Is(err, ErrA2AUnknown) || errors.Is(err, ErrA2ANotSent)) && (rec.OperationID != op.OperationID || rec.Outcome != "unknown") {
 		t.Fatal("lost operation reference on uncertain receipt", err)
 	}
-	if mode == "stream" || mode == "stream-disconnect" {
-		want, count := ErrA2ATaskObserved, int32(2)
-		if mode == "stream-disconnect" {
-			want, count = ErrA2AUnknown, 1
+	if mode == "task-accepted" || mode == "stream" || mode == "stream-disconnect" || dropAt != 0 {
+		expected, count := ErrA2ATaskObserved, int32(1)
+		switch {
+		case dropAt != 0:
+			expected, count = ErrA2ATaskUnconfirmed, dropAt
+		case mode == "stream":
+			count = 2
+		case mode == "stream-disconnect":
+			expected = ErrA2AUnknown
 		}
-		if !errors.Is(err, want) || observations.Load() != count || posts.Load() != 1 || deliveries.Load() != 0 || receipts.Load() != 0 || forbidden.Load() != 0 || rec.OperationID != op.OperationID || rec.Outcome != "unknown" {
-			t.Fatal("stream handling", err, observations.Load())
-		}
-		return
-	}
-	if mode == "task-accepted" || mode == "task-unconfirmed" {
-		expected := ErrA2ATaskObserved
-		if mode == "task-unconfirmed" {
-			expected = ErrA2ATaskUnconfirmed
-		}
-		if !errors.Is(err, expected) || observations.Load() != 1 || posts.Load() != 1 || receipts.Load() != 0 || deliveries.Load() != 0 || forbidden.Load() != 0 || rec.OperationID != op.OperationID || rec.Outcome != "unknown" {
+		if !errors.Is(err, expected) || observations.Load() != count || posts.Load() != 1 || receipts.Load() != 0 || deliveries.Load() != 0 || forbidden.Load() != 0 || rec.OperationID != op.OperationID || rec.Outcome != "unknown" {
 			t.Fatal("incorrect remote task observation", err)
+		}
+		if dropAt != 0 {
+			var pending *PendingA2AObservation
+			if !errors.As(err, &pending) {
+				t.Fatal("lost private task retry after a dropped reply")
+			}
+			text := fmt.Sprintf("%v %+v %#v", err, err, err)
+			if strings.Contains(text, "private-") || strings.Contains(text, "secret") || strings.Contains(text, op.OperationID) {
+				t.Fatal("error exposed the private observation")
+			}
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			if !errors.Is(pending.Retry(canceled), ErrA2ATaskUnconfirmed) || observations.Load() != count {
+				t.Fatal("canceled retry reached the socket")
+			}
+			if pending.Retry(t.Context()) != nil || observations.Load() != count+1 || posts.Load() != 1 || decisions.Load() != 1 || receipts.Load() != 0 || deliveries.Load() != 0 {
+				t.Fatal("retry must only repeat the local observation")
+			}
 		}
 		return
 	}
@@ -358,7 +394,7 @@ func replyCatalog(t *testing.T, w http.ResponseWriter, r *http.Request, binding,
 	t.Helper()
 	path := "/catalog"
 	method, suffix, accept := "SendMessage", "/message:send", "application/json"
-	streaming := mode == "stream" || mode == "stream-disconnect"
+	streaming := mode == "stream" || mode == "stream-disconnect" || mode == "stream-unconfirmed"
 	if streaming {
 		method, suffix, accept = "SendStreamingMessage", "/message:stream", "text/event-stream"
 	}

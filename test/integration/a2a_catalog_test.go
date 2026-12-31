@@ -29,7 +29,7 @@ import (
 )
 
 func TestA2AManagedDelegation(t *testing.T) {
-	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "dispatch-write-failure", "transport-write-failure", "lost-response", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure", "kill-at-card", "kill-at-reply", "kill-stalled", "stream", "stream-kill", "stream-timeout"} {
+	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "dispatch-write-failure", "transport-write-failure", "lost-response", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure", "task-recovery", "kill-at-card", "kill-at-reply", "kill-stalled", "stream", "stream-kill", "stream-timeout"} {
 		t.Run(mode, func(t *testing.T) { exerciseDelegation(t, mode) })
 	}
 }
@@ -37,6 +37,7 @@ func TestA2AManagedDelegation(t *testing.T) {
 func exerciseDelegation(t *testing.T, mode string) {
 	t.Helper()
 	var cards, posts, delivered atomic.Int32
+	failTask := mode == "task-write-failure" || mode == "task-recovery"
 	kill := make(chan func(), 1)
 	stream := strings.HasPrefix(mode, "stream")
 	method := "SendMessage"
@@ -103,7 +104,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 		if mode == "kill-at-reply" {
 			(<-kill)()
 		}
-		if mode == "task" || mode == "task-write-failure" {
+		if mode == "task" || failTask {
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"task":{"id":"private-task","contextId":"private-conversation","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"private","parts":[{"text":"private output"}]}]}}}`, rpc.ID)
 			return
 		}
@@ -166,7 +167,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 			t.Fatal(err)
 		}
 	}
-	if mode == "task-write-failure" {
+	if failTask {
 		if _, err = f.history.DB().Exec(`CREATE TRIGGER block_task BEFORE INSERT ON agent_events WHEN NEW.kind='a2a_task' BEGIN SELECT RAISE(ABORT,'offline'); END`); err != nil {
 			t.Fatal(err)
 		}
@@ -215,19 +216,36 @@ func exerciseDelegation(t *testing.T, mode string) {
 		if err != nil || rec.Outcome != "succeeded" {
 			t.Fatal("confirmed receipt", err)
 		}
-	case "task", "task-write-failure":
+	case "task", "task-write-failure", "task-recovery":
 		wantCards, wantPosts = 1, 1
 		observed, lookupErr := f.runs.A2ATaskStatus(session.RunnerPrincipal{Runner: "local"}, op.OperationID)
 		if rec.OperationID != op.OperationID || rec.Outcome != "unknown" {
 			t.Fatal("task reported as direct delivery")
 		}
-		if mode == "task-write-failure" {
+		if failTask {
 			if !errors.Is(err, toolrunner.ErrA2ATaskUnconfirmed) || !errors.Is(lookupErr, session.ErrToolUnavailable) {
 				t.Fatal("missing history acknowledged", err, lookupErr)
 			}
-			break
+			if mode == "task-write-failure" {
+				break
+			}
+			var pending *toolrunner.PendingA2AObservation
+			if !errors.As(err, &pending) || !errors.Is(pending.Retry(t.Context()), toolrunner.ErrA2ATaskUnconfirmed) {
+				t.Fatal("retry falsely confirmed a failed write")
+			}
+			if _, dropErr := f.history.DB().Exec("DROP TRIGGER block_task"); dropErr != nil {
+				t.Fatal(dropErr)
+			}
+			for i := range 2 {
+				if retryErr := pending.Retry(t.Context()); retryErr != nil {
+					t.Fatal("task recovery failed", i, retryErr)
+				}
+			}
+			observed, lookupErr = f.runs.A2ATaskStatus(session.RunnerPrincipal{Runner: "local"}, op.OperationID)
+		} else if !errors.Is(err, toolrunner.ErrA2ATaskObserved) {
+			t.Fatal("task acknowledgement", err)
 		}
-		if !errors.Is(err, toolrunner.ErrA2ATaskObserved) || lookupErr != nil || observed.Number != 1 || observed.State != "TASK_STATE_COMPLETED" || len(observed.TaskRef) != 64 || len(observed.ContextRef) != 64 {
+		if lookupErr != nil || observed.Number != 1 || observed.State != "TASK_STATE_COMPLETED" || len(observed.TaskRef) != 64 || len(observed.ContextRef) != 64 {
 			t.Fatal("missing task", err, lookupErr)
 		}
 		var n int
@@ -383,7 +401,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 	switch mode {
 	case "stream":
 		wantTasks = 2
-	case "task", "stream-kill", "stream-timeout":
+	case "task", "task-recovery", "stream-kill", "stream-timeout":
 		wantTasks = 1
 	}
 	if auditedTransport != wantReports || auditedTasks != wantTasks || auditedPosts != posts.Load() || auditedGrants != wantGrants || auditedDeliveries != delivered.Load() {
