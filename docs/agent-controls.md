@@ -155,6 +155,28 @@ The command requires filesystem access to the database. It reads a single snapsh
 
 A missing job, incompatible history or invalid record returns a nonzero exit code. Use only output from a successful command. The audit file contains stable references that can link activity across records. Apply your existing access and retention policy to exported copies.
 
+#### Run a managed A2A read from the command line
+
+Use the [one-turn host](#run-the-one-turn-host) on Linux or macOS. The executable keeps its existing name, `elida-mcp-runner`. For a registered A2A reader, omit the five MCP settings `executable`, `resource`, `revision`, `binary_sha256` and `resource_sha256`. Add this member to the first private input object. Copy the route from the operator's `elida a2a check` output.
+
+```json
+{
+  "a2a_catalog": {
+    "route": {
+      "agent_id": "<reviewed alias>",
+      "policy_sha256": "<64 lowercase hex characters>",
+      "expires_at": "<canonical UTC timestamp>"
+    },
+    "policy_file": "/etc/elida/stock-policy.json",
+    "stream": false
+  }
+}
+```
+
+Keep the policy in an operator-controlled directory. The host requires a regular file of at most 16 KiB with an absolute path, no final symlink and no group or other write permissions. It checks the pinned bytes before reserving the turn and rereads them before discovery and again before sending. System roots apply by default. For a private agent CA, set `ca_pem` inside `a2a_catalog` to replace those roots for the agent connection only. The separate `proxy_tls` setting applies to the local inference listener.
+
+A task response produces no worker result and exits nonzero. The host retries a failed local observation once. `task_observed` confirms the local record only. With `task_unconfirmed`, preserve the operation ID and investigate the evidence gap. Neither outcome permits resending the agent request.
+
 #### Dispatch one A2A catalog read
 
 A trusted Go host can construct `toolrunner.NewA2AReader` with the private runner socket, credentials, job, node and approved route. Its `Policy` callback must read a fresh snapshot of the operator file, honor cancellation, enforce the 16 KiB limit and return an error if review is withdrawn. `Roots` defaults to system TLS trust. Keep this host, the policy file and the remote network path out of worker control.

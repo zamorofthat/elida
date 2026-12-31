@@ -100,7 +100,7 @@ func TestCheckRejectsInvalidPolicyBeforeDiscovery(t *testing.T) {
 		"empty skills":        {`["catalog.read"]`, "[]"},
 		"duplicate skill":     {`"catalog.read"`, `"catalog.read","catalog.read"`},
 		"unsafe skill":        {"catalog.read", "private skill"},
-		"oversized":           {policy, policy + strings.Repeat(" ", maxPolicyBytes)},
+		"oversized":           {policy, policy + strings.Repeat(" ", MaxPolicyBytes)},
 		"trailing value":      {policy, policy + "{}"},
 	} {
 		t.Run(name, func(t *testing.T) {

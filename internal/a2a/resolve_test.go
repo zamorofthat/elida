@@ -36,7 +36,7 @@ func TestCatalogResolve(t *testing.T) {
 		t.Fatal(matchErr)
 	}
 	route := match.CatalogRoute
-	for _, bad := range []string{"", raw + " ", strings.Repeat("a", maxPolicyBytes+1)} {
+	for _, bad := range []string{"", raw + " ", strings.Repeat("a", MaxPolicyBytes+1)} {
 		if _, err := route.Resolve(t.Context(), []byte(bad), roots); err == nil {
 			t.Fatal("accepted changed policy")
 		}

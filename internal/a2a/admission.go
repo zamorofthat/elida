@@ -12,7 +12,8 @@ import (
 	"time"
 )
 
-const maxPolicyBytes = 16 << 10
+// MaxPolicyBytes bounds the trusted policy snapshot at admission and dispatch.
+const MaxPolicyBytes = 16 << 10
 
 var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -40,9 +41,9 @@ func Check(ctx context.Context, r io.Reader) (Match, error) {
 }
 
 func check(ctx context.Context, r io.Reader, fetch func(context.Context, string, string) (Inventory, error)) (Match, error) {
-	body, err := io.ReadAll(io.LimitReader(r, maxPolicyBytes+1))
+	body, err := io.ReadAll(io.LimitReader(r, MaxPolicyBytes+1))
 	var p policy
-	if err != nil || len(body) > maxPolicyBytes || json.Unmarshal(body, &p, json.RejectUnknownMembers(true)) != nil || !p.valid() {
+	if err != nil || len(body) > MaxPolicyBytes || json.Unmarshal(body, &p, json.RejectUnknownMembers(true)) != nil || !p.valid() {
 		return Match{}, errors.New("invalid Agent Card policy")
 	}
 	if ctx.Err() != nil || !p.Enabled || !time.Now().Before(p.ExpiresAt) {

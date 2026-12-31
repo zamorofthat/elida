@@ -20,7 +20,7 @@ type CatalogTarget struct {
 }
 
 func (route CatalogRoute) MatchesPolicy(body []byte) bool {
-	return len(body) > 0 && len(body) <= maxPolicyBytes && route.PolicySHA256 == fmt.Sprintf("%x", sha256.Sum256(body))
+	return len(body) > 0 && len(body) <= MaxPolicyBytes && route.PolicySHA256 == fmt.Sprintf("%x", sha256.Sum256(body))
 }
 
 // Resolve checks the local pin before any discovery request. No field from

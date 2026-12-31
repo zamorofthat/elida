@@ -46,6 +46,7 @@ type bootstrap struct {
 	ProxyPort      int            `json:"proxy_port"`
 	ProxyTLS       proxyTLS       `json:"proxy_tls,omitzero"`
 	Path           string         `json:"path"`
+	Agent          agentCatalog   `json:"a2a_catalog,omitzero"`
 	Executable     string         `json:"executable"`
 	Resource       string         `json:"resource"`
 	Revision       uint64         `json:"revision"`
@@ -250,20 +251,12 @@ func run(ctx context.Context, in *bufio.Reader, out io.Writer) result {
 	if body == nil || ctx.Err() != nil {
 		return denied
 	}
-	cfg := b.reader()
 	var status string
-	cfg.Deliver = func(value string) { status = value }
-	// The request context cancels in-flight work. Keep the peer alive
-	// through the bounded late-reply window before closing it.
-	reader, err := toolrunner.NewMCPReader(context.WithoutCancel(ctx), cfg)
+	reader, err := b.openReader(ctx, func(value string) { status = value })
 	if err != nil {
 		return denied
 	}
 	defer reader.Close()
-	binding, err := reader.MCPBinding()
-	if err != nil {
-		return denied
-	}
 	turn, err := reader.Reserve(ctx, b.Path, body)
 	if err != nil {
 		return denied
@@ -272,7 +265,16 @@ func run(ctx context.Context, in *bufio.Reader, out io.Writer) result {
 	if call == "" || ctx.Err() != nil {
 		return denied
 	}
-	op := toolauth.NewMCPRead(b.Job, b.Node, turn.TurnID, call, binding)
+	var op toolauth.Operation
+	if b.Agent.Route.IsZero() {
+		binding, bindingErr := reader.MCPBinding()
+		if bindingErr != nil {
+			return denied
+		}
+		op = toolauth.NewMCPRead(b.Job, b.Node, turn.TurnID, call, binding)
+	} else {
+		op = toolauth.NewA2ARead(b.Job, b.Node, turn.TurnID, call, b.Agent.Route)
+	}
 	rec, err := reader.Dispatch(ctx, op)
 	var review *toolrunner.PendingReview
 	if errors.As(err, &review) {
@@ -288,11 +290,13 @@ func run(ctx context.Context, in *bufio.Reader, out io.Writer) result {
 		rec, err = review.Retry(ctx)
 	}
 	switch {
-	case errors.Is(err, toolrunner.ErrMCPAuthorizationUnknown):
+	case errors.Is(err, toolrunner.ErrA2ATaskUnconfirmed), errors.Is(err, toolrunner.ErrA2ATaskObserved):
+		return result{Outcome: taskOutcome(ctx, err), Operation: op.OperationID}
+	case errors.Is(err, toolrunner.ErrMCPAuthorizationUnknown), errors.Is(err, toolrunner.ErrA2AAuthorizationUnknown):
 		return result{Outcome: "authorization_unknown", Operation: op.OperationID}
-	case errors.Is(err, toolrunner.ErrMCPNotSent):
+	case errors.Is(err, toolrunner.ErrMCPNotSent), errors.Is(err, toolrunner.ErrA2ANotSent):
 		return result{Outcome: "not_sent", Operation: op.OperationID}
-	case errors.Is(err, toolrunner.ErrMCPUnknown):
+	case errors.Is(err, toolrunner.ErrMCPUnknown), errors.Is(err, toolrunner.ErrA2AUnknown):
 		return result{Outcome: "unknown", Operation: op.OperationID}
 	}
 	if !rec.ValidRead() {

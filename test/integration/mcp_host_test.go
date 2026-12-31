@@ -26,12 +26,18 @@ import (
 	"elida/internal/toolauth"
 )
 
-func TestMCPHost(t *testing.T) {
+func buildCatalogHost(t *testing.T) string {
+	t.Helper()
 	host := filepath.Join(t.TempDir(), "elida-mcp-runner")
 	build := exec.CommandContext(t.Context(), "go", "build", "-o", host, "../../cmd/elida-mcp-runner")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build host: %v: %s", err, out)
 	}
+	return host
+}
+
+func TestMCPHost(t *testing.T) {
+	host := buildCatalogHost(t)
 	exe, pin := catalogPeer(t)
 	for _, tc := range []struct {
 		mode   string
