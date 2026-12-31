@@ -1,0 +1,192 @@
+//go:build darwin || linux
+
+package integration
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"elida/internal/a2a"
+	"elida/internal/session"
+	"elida/internal/toolauth"
+	"elida/internal/toolrunner"
+)
+
+func TestA2AManagedDelegation(t *testing.T) {
+	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "remote-unknown", "card-change", "lost-grant"} {
+		t.Run(mode, func(t *testing.T) { exerciseDelegation(t, mode) })
+	}
+}
+
+func exerciseDelegation(t *testing.T, mode string) {
+	t.Helper()
+	var cards, posts, delivered atomic.Int32
+	card := func(endpoint string) string {
+		return fmt.Sprintf(`{"name":"Stock","version":"1","description":"private fixture","capabilities":{},
+            "supportedInterfaces":[{"protocolBinding":"JSONRPC","protocolVersion":"1.0","url":%q}],
+            "defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],
+            "skills":[{"id":"catalog.read","name":"Read","description":"availability","tags":["inventory"]}]}`, endpoint)
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Elida-API-Key") != "" || r.Header.Get("X-Session-ID") != "" {
+			t.Error("private headers at remote agent")
+		}
+		if r.Method == "GET" && r.RequestURI == "/.well-known/agent-card.json" {
+			cards.Add(1)
+			raw := card("https://" + r.Host + "/agent")
+			if mode == "card-change" {
+				raw += " "
+			}
+			_, _ = io.WriteString(w, raw)
+			return
+		}
+		posts.Add(1)
+		var rpc struct {
+			ID     string `json:"id"`
+			Method string `json:"method"`
+		}
+		if r.Method != "POST" || r.RequestURI != "/agent" || json.UnmarshalRead(r.Body, &rpc) != nil || rpc.Method != "SendMessage" || rpc.ID == "" {
+			t.Error("unexpected remote message")
+			return
+		}
+		if mode == "remote-unknown" {
+			w.WriteHeader(502)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"message":{"messageId":"reply","role":"ROLE_AGENT","parts":[{"mediaType":"application/json","data":{"status":"available"}}]}}}`, rpc.ID)
+	}))
+	defer srv.Close()
+	endpoint := srv.URL + "/agent"
+	expiry := time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)
+	raw := fmt.Sprintf(`{"profile":"catalog.read/v1","agent_id":"stock","enabled":true,"expires_at":%q,"endpoint":%q,"inventory":{"binding":"JSONRPC","protocol_version":"1.0","card_sha256":"%x","skill_ids":["catalog.read"]}}`, expiry, endpoint, sha256.Sum256([]byte(card(endpoint))))
+	route := a2a.CatalogRoute{AgentID: "stock", PolicySHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(raw))), ExpiresAt: expiry}
+	access := catalogAllow
+	switch mode {
+	case "policy-denial":
+		access = catalogDeny
+	case "approved", "parent-kill":
+		access = catalogReview
+	}
+	f := newAgentFixtureWithRoutes(t, "a2a", nil, &route, access)
+	f.bind(t, "root", "")
+	f.bind(t, "reader", "root")
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	socket := f.cfg.AgentControls.Socket
+	if mode == "lost-grant" {
+		socket = faultSocket(t, f, "lost_grant")
+	}
+	runner, err := toolrunner.NewA2AReader(toolrunner.A2AReaderConfig{
+		Socket: socket, Token: f.token, Job: f.ticket.JobID, Node: f.nodes["reader"], Route: route, Roots: roots,
+		Policy: func(context.Context) ([]byte, error) { return []byte(raw), nil },
+		Deliver: func(status string) {
+			if status != "available" {
+				t.Error("invalid output")
+			}
+			delivered.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.runner["reader"] = runner
+	proposal := f.propose(t, "reader", "read")
+	op := toolauth.NewA2ARead(proposal.JobID, proposal.NodeID, proposal.TurnID, proposal.CallID, route)
+	if mode == "audit-failure" {
+		if _, err = f.history.DB().Exec(`CREATE TRIGGER block_grant BEFORE INSERT ON agent_events WHEN NEW.kind='read_authorized' BEGIN SELECT RAISE(ABORT,'offline'); END`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec, err := runner.Dispatch(t.Context(), op)
+	if access == catalogReview {
+		var pending *toolrunner.PendingReview
+		reviews := f.queue.List()
+		if !errors.As(err, &pending) || len(reviews) != 1 || reviews[0].ToolContext.A2APolicySHA256 != route.PolicySHA256 || cards.Load() != 0 || posts.Load() != 0 {
+			t.Fatal("approval gate", err)
+		}
+		if !f.queue.ReviewAs(reviews[0].ID, "issuer", "oidc:reviewer", true) {
+			t.Fatal("approval")
+		}
+		if mode == "parent-kill" && !f.manager.Kill(f.current(t, "root").ID) {
+			t.Fatal("kill")
+		}
+		rec, err = pending.Retry(t.Context())
+	}
+	var wantCards, wantPosts, wantSuccess int32
+	switch mode {
+	case "allow", "approved":
+		wantCards, wantPosts, wantSuccess = 1, 1, 1
+		if err != nil || rec.Outcome != "succeeded" {
+			t.Fatal("confirmed receipt", err)
+		}
+	case "card-change":
+		wantCards = 1
+		if !errors.Is(err, toolrunner.ErrA2ANotSent) {
+			t.Fatal("card drift", err)
+		}
+	case "remote-unknown":
+		wantCards, wantPosts = 1, 1
+		if !errors.Is(err, toolrunner.ErrA2AUnknown) {
+			t.Fatal("uncertain response", err)
+		}
+	case "lost-grant":
+		if !errors.Is(err, toolrunner.ErrA2AAuthorizationUnknown) || rec.OperationID != op.OperationID || rec.Outcome != "unknown" {
+			t.Fatal("missing grant evidence", err)
+		}
+	case "audit-failure":
+		if !errors.Is(err, session.ErrToolUnavailable) {
+			t.Fatal("missing audit", err)
+		}
+	default:
+		if !errors.Is(err, session.ErrToolDenied) {
+			t.Fatal("missing denial", err)
+		}
+	}
+	wantGrants := wantCards
+	if mode == "lost-grant" {
+		wantGrants = 1
+	}
+	if wantGrants == 1 {
+		if _, retryErr := runner.Dispatch(t.Context(), op); retryErr == nil {
+			t.Fatal("spent grant reused")
+		}
+		state, lookupErr := runner.Lookup(t.Context(), op.OperationID)
+		if lookupErr != nil || state.OperationID != op.OperationID || state.Outcome != rec.Outcome {
+			t.Fatal("lookup disagrees with dispatch", lookupErr)
+		}
+	}
+	if cards.Load() != wantCards || posts.Load() != wantPosts || delivered.Load() != wantSuccess || f.reads.Load() != 0 {
+		t.Fatalf("cards %d posts %d delivered %d", cards.Load(), posts.Load(), delivered.Load())
+	}
+	var grants, success int32
+	err = f.history.DB().QueryRow(`SELECT count(*) FILTER(WHERE kind='read_authorized'), count(*) FILTER(WHERE kind='read_succeeded')
+        FROM agent_events WHERE job_id=? AND operation_id=? AND node_id=? AND parent_id=? AND a2a_agent=? AND a2a_policy_sha256=?`, op.JobID, op.OperationID, op.NodeID, f.nodes["root"], route.AgentID, route.PolicySHA256).Scan(&grants, &success)
+	if err != nil || grants != wantGrants || success != wantSuccess {
+		t.Fatal("persisted grant or result disagrees", grants, success, err)
+	}
+	if mode == "parent-kill" {
+		return
+	}
+	before := f.primary.Load()
+	f.reply.Store("plain")
+	w := f.request(t, "sibling", "dev", f.body("sibling", ""), "")
+	if grants == 1 {
+		if w.Code != 403 || !strings.Contains(w.Body.String(), "sensitive_destination_denied") || f.primary.Load() != before || f.fallback.Load() != 0 {
+			t.Fatal("model received protected traffic", w.Code)
+		}
+	} else if w.Code != 200 || f.primary.Load() != before+1 {
+		t.Fatal("unexposed job blocked", w.Code)
+	}
+}

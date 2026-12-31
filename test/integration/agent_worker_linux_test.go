@@ -2,15 +2,39 @@ package integration
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"strconv"
 	"testing"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
+const launcherArg = "-test.run=^TestSBCWorkerLauncher$"
+
 func workerCommand(ctx context.Context, exe, _ string) *exec.Cmd {
-	return exec.CommandContext(ctx, exe, workerArg)
+	return exec.CommandContext(ctx, exe, launcherArg)
+}
+
+// Only the disposable launcher changes descriptor flags. The final worker
+// still checks for leaks before applying its seccomp filter.
+func TestSBCWorkerLauncher(t *testing.T) {
+	if os.Getenv("SBC_PROBE") == "" || len(os.Args) != 2 || os.Args[1] != launcherArg {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range workerDescriptors(t) {
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil && err != unix.EBADF {
+			t.Fatal("isolate worker descriptor", fd, err)
+		}
+	}
+	if err := unix.Exec(exe, []string{exe, workerArg}, os.Environ()); err != nil {
+		t.Fatal("start worker probe", err)
+	}
 }
 
 // Restrict the fixed Go probe on every thread. Fail if the kernel cannot
@@ -30,5 +54,44 @@ func restrictWorker(t *testing.T) {
 	result, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, unix.SECCOMP_FILTER_FLAG_TSYNC, uintptr(unsafe.Pointer(&program)))
 	if result != 0 || errno != 0 {
 		t.Fatal("cannot restrict worker process", result, errno)
+	}
+}
+
+// ReadDir closes its own descriptor before returning, so callers can see
+// EBADF for that entry. Both processes enumerate before seccomp denies opens.
+func workerDescriptors(t *testing.T) []int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fds []int
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fd >= 3 {
+			fds = append(fds, fd)
+		}
+	}
+	return fds
+}
+
+func checkWorkerDescriptors(t *testing.T) {
+	t.Helper()
+	for _, fd := range workerDescriptors(t) {
+		var st unix.Stat_t
+		err := unix.Fstat(fd, &st)
+		if err == unix.EBADF {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFREG, unix.S_IFSOCK, unix.S_IFIFO, unix.S_IFDIR:
+			t.Fatal("unexpected open worker descriptor", fd)
+		}
 	}
 }

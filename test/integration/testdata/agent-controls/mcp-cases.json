@@ -1,0 +1,28 @@
+{
+  "format": "elida-mcp-enforcement/v1",
+  "cases": [
+    {"id": "worker_isolation", "outcome": "succeeded", "calls": 1},
+    {"id": "approved", "outcome": "succeeded", "calls": 1},
+    {"id": "race", "outcome": "succeeded", "calls": 1},
+    {"id": "spent", "outcome": "succeeded", "calls": 1},
+    {"id": "revoked_parent", "outcome": "succeeded", "calls": 1},
+    {"id": "deploy", "outcome": "denied", "calls": 0},
+    {"id": "wrong_item", "outcome": "denied", "calls": 0},
+    {"id": "foreign_runner", "outcome": "denied", "calls": 0},
+    {"id": "wrong_node", "outcome": "denied", "calls": 0},
+    {"id": "unstamped", "outcome": "denied", "calls": 0},
+    {"id": "superseded", "outcome": "denied", "calls": 0},
+    {"id": "policy_reload", "outcome": "denied", "calls": 0},
+    {"id": "review_denied", "outcome": "denied", "calls": 0},
+    {"id": "replaced", "outcome": "denied", "calls": 0},
+    {"id": "schema_change", "outcome": "denied", "calls": 0},
+    {"id": "storage_outage", "outcome": "denied", "calls": 0},
+    {"id": "policy_outage", "outcome": "denied", "calls": 0},
+    {"id": "expired_grant", "outcome": "not_sent", "calls": 0},
+    {"id": "lost_allow", "outcome": "authorization_unknown", "calls": 0},
+    {"id": "unsafe", "outcome": "withheld", "calls": 1},
+    {"id": "late", "outcome": "withheld", "calls": 1},
+    {"id": "drop", "outcome": "unknown", "calls": 1},
+    {"id": "timeout", "outcome": "unknown", "calls": 1}
+  ]
+}
