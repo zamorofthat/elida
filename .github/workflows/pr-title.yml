@@ -12,7 +12,7 @@ name: PR title
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
-    branches: [main, staging]
+    branches: [main, staging, dev]
 
 permissions: {}
 
