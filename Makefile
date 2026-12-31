@@ -85,6 +85,15 @@ run-demo: build
 test:
 	go test -v ./test/unit/...
 
+.PHONY: bench-mcp-read
+bench-mcp-read:
+	@set -eu; \
+	dir=$$(mktemp -d); \
+	trap 'rm -f "$$dir/peer"; rmdir "$$dir"' EXIT; \
+	go test -c -o "$$dir/peer" ./test/integration; \
+	chmod 0500 "$$dir/peer"; \
+	go test -run '^$$' -bench '^BenchmarkMCPRead$$' -benchtime=100x ./internal/toolrunner -args -mcp-peer="$$dir/peer"
+
 # Run integration tests (requires Redis)
 test-integration: redis-up
 	go test -v ./test/integration/...

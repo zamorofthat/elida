@@ -1,0 +1,2 @@
+{"jsonrpc":"2.0","id":"wrong-record-1","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"elida-m0","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}},"name":"catalog_read","arguments":{"id":"dependency-02"}}}
+{"jsonrpc":"2.0","id":"wrong-record-1","result":{"resultType":"complete","content":[{"type":"text","text":"Invalid catalog arguments"}],"isError":true}}

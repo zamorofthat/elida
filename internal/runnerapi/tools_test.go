@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"elida/internal/approval"
 	"elida/internal/policy"
 	"elida/internal/session"
 	"elida/internal/toolauth"
@@ -27,6 +28,19 @@ func TestPrivateToolRoutes(t *testing.T) {
 			t.Errorf("got %d, want %d", w.Code, want)
 		}
 	}
+	checkTask := func(body string, withApproval bool, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/v1/tool-operations/a2a-task", strings.NewReader(body))
+		if withApproval {
+			req.Header.Set(approval.Header, "unused")
+		}
+		handle(w, req, toolauth.Service{Runs: runs}, "local")
+		if w.Code != want || strings.Contains(w.Body.String(), "private") {
+			t.Errorf("unexpected task response %d, want %d", w.Code, want)
+		}
+	}
+	checkTask("{}", false, 404)
 	check("{}", 404)
 	if runs.EnableToolAuthorization(5*time.Minute) == nil {
 		t.Error("enabled without policy or audit storage")
@@ -36,9 +50,16 @@ func TestPrivateToolRoutes(t *testing.T) {
 	if err = runs.EnableToolAuthorization(5 * time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(toolauth.Request{Operation: toolauth.NewRead("ar_"+rand.Text(), session.NodeID(rand.Text()), rand.Text(), "call"), Nonce: rand.Text()})
+	op := toolauth.NewRead("ar_"+rand.Text(), session.NodeID(rand.Text()), rand.Text(), "call")
+	data, err := json.Marshal(toolauth.Request{Operation: op, Nonce: rand.Text()})
 	if err != nil {
 		t.Fatal(err)
+	}
+	observation := `{"operation_id":"` + op.OperationID + `","task_id":"private","number":1,"state":"TASK_STATE_WORKING"}`
+	checkTask(observation, false, 403)
+	checkTask(observation, true, 400)
+	for _, body := range []string{"{}", observation + "{}", observation + strings.Repeat(" ", toolauth.MaxBody), `{"task_id":"first",` + observation[1:], `{"pinned":true,` + observation[1:]} {
+		checkTask(body, false, 400)
 	}
 	q := string(data)
 	check(q, 403)

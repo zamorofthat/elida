@@ -75,6 +75,7 @@ nav:
   - Security:
     - Policy Engine: security-policies.md
     - Policy Rules Reference: policy-rules-reference.md
+    - Managed MCP reads: mcp-execution.md
     - Security Controls: security-controls.md
     - Telco-Style Controls: telco-controls.md
     - Security: security.md
