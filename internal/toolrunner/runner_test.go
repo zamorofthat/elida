@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"elida/internal/approval"
+	"elida/internal/mcpcatalog"
 	"elida/internal/session"
 	"elida/internal/toolauth"
 )
@@ -150,6 +151,54 @@ type unexpectedRequest struct{ t *testing.T }
 func (u unexpectedRequest) RoundTrip(*http.Request) (*http.Response, error) {
 	u.t.Fatal("unexpected network request")
 	return nil, nil
+}
+
+func TestMCPRefusesLocalAdapter(t *testing.T) {
+	op := toolauth.NewRead("ar_"+rand.Text(), session.NodeID(rand.Text()), rand.Text(), "call")
+	op.MCP = mcpcatalog.Binding{RegistrationID: mcpcatalog.ServerID, Revision: 1, Generation: rand.Text(), ContractDigest: strings.Repeat("a", 64)}
+	r := New("unused", "secret", op.JobID, op.NodeID, func(context.Context, string) error { t.Fatal("unexpected local read"); return nil })
+	if !op.Valid() {
+		t.Fatal("expected a valid MCP read")
+	}
+	if _, err := r.Dispatch(t.Context(), op); !errors.Is(err, session.ErrToolDenied) {
+		t.Fatal("local runner accepted MCP", err)
+	}
+}
+
+type catalogProbe struct {
+	catalogReader
+	attempts int
+}
+
+func (p *catalogProbe) begin(context.Context, mcpcatalog.Binding) (func(), error) {
+	p.attempts++
+	return nil, session.ErrToolDenied
+}
+
+func TestMCPRejectsLocalOperationsBeforeDiscovery(t *testing.T) {
+	job, node := "ar_"+rand.Text(), session.NodeID(rand.Text())
+	r := New("unused", "secret", job, node, nil)
+	r.client.Transport = unexpectedRequest{t}
+	peer := &catalogProbe{}
+	r.mcp = peer
+	for _, op := range []toolauth.Operation{
+		toolauth.NewDraft(job, node, rand.Text(), "draft"),
+		toolauth.NewRead(job, node, rand.Text(), "read"),
+	} {
+		if !op.Valid() {
+			t.Fatal("expected a valid local operation")
+		}
+		if _, err := r.Dispatch(t.Context(), op); !errors.Is(err, session.ErrToolDenied) {
+			t.Errorf("%s: expected local refusal, got %v", op.Tool, err)
+		}
+		review := PendingReview{runner: r, operation: op, id: rand.Text()}
+		if _, err := review.Retry(t.Context()); !errors.Is(err, session.ErrToolDenied) {
+			t.Errorf("%s: expected retry refusal, got %v", op.Tool, err)
+		}
+	}
+	if peer.attempts != 0 {
+		t.Fatalf("local operations reached MCP discovery %d times", peer.attempts)
+	}
 }
 
 func TestNilRunnerCannotDispatch(t *testing.T) {

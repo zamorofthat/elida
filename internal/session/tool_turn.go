@@ -7,6 +7,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"elida/internal/mcpcatalog"
 )
 
 var (
@@ -16,15 +18,16 @@ var (
 )
 
 type ToolTurnRequest struct {
-	JobID      string `json:"job_id"`
-	NodeID     NodeID `json:"node_id"`
-	Method     string `json:"method"`
-	Path       string `json:"path"`
-	BodySHA256 string `json:"body_sha256"`
+	JobID      string             `json:"job_id"`
+	NodeID     NodeID             `json:"node_id"`
+	Method     string             `json:"method"`
+	Path       string             `json:"path"`
+	BodySHA256 string             `json:"body_sha256"`
+	MCP        mcpcatalog.Binding `json:"mcp,omitzero"`
 }
 
 func (q ToolTurnRequest) Valid() bool {
-	if len(q.BodySHA256) != 64 {
+	if len(q.BodySHA256) != 64 || !q.MCP.IsZero() && !q.MCP.Valid() {
 		return false
 	}
 	_, err := hex.DecodeString(q.BodySHA256)
@@ -122,7 +125,7 @@ func (r *AgentRuns) ReserveToolTurn(ctx context.Context, p RunnerPrincipal, q To
 	r.mu.Lock()
 	defer r.unlock()
 	j := r.runnerJobLocked(p.Runner, q.JobID)
-	if j == nil || !q.Valid() {
+	if j == nil || !q.Valid() || !j.initiator.MCPCatalog.Accepts(q.MCP) {
 		return ToolTurnGrant{}, ErrToolDenied
 	}
 	n, _ := j.find(q.NodeID, "")

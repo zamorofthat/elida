@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"elida/internal/config"
 	"elida/internal/identity"
 	"elida/internal/mcpcatalog"
+	"elida/internal/policy"
 	"elida/internal/session"
 )
 
@@ -137,6 +139,67 @@ func TestAgentRunVisibility(t *testing.T) {
 		t.Fatal("issuer mismatch", w.Code)
 	}
 }
+
+func TestMCPRegisteredRunner(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := session.NewManager(store, time.Minute)
+	runs, err := m.EnableAgentRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs.TrackPolicy(policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce"}))
+	runs.SetEventSink(func([]session.AgentEvent) error { return nil })
+	if err = runs.EnableToolAuthorization(time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	reg := mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 2, ProtocolVersion: mcpcatalog.ProtocolVersion, SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: strings.Repeat("a", 64), ResourceSHA256: strings.Repeat("b", 64)}
+	managed := config.AgentRunner{Name: "managed", Client: "catalog", Operators: []string{"person-operator"}, Profiles: []string{"reader"}, MCPCatalog: &reg}
+	h := New(store, m, WithAuth("admin-key"), WithOIDC(jobLogin{}), WithAgentRuns(runs, "https://issuer.example", []config.AgentRunner{managed}))
+	defer h.StopStreams()
+	for body, want := range map[string]int{
+		`{"runner":"managed","profile":"writer"}`:                  403,
+		`{"runner":"managed","profile":"reader","mcp":{}}`:         400,
+		`{"runner":"managed","profile":"reader","client":"other"}`: 400,
+	} {
+		w := opRequest(h, "operator", "POST", "agent-runs", body, "")
+		if w.Code != want {
+			t.Errorf("registration got %d, want %d", w.Code, want)
+		}
+	}
+	w := opRequest(h, "operator", "POST", "agent-runs", `{"runner":"managed","profile":"reader"}`, "")
+	var ticket session.AgentTicket
+	if w.Code != 201 || strings.Contains(w.Body.String(), reg.BinarySHA256) || json.Unmarshal(w.Body.Bytes(), &ticket) != nil {
+		t.Fatal("expected a private ticket without registration pins")
+	}
+	raw := ticket.JobID + ".root"
+	s, err := m.AcquireWithClient(session.NamedSessionID(managed.Client, raw, ""), "model", "", managed.Client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terms := session.Terms{Model: "model", Tools: map[string]string{mcpcatalog.Tool: reg.SchemaSHA256}}
+	s.TouchAndRecord(1, terms.Model)
+	m.CheckTerms(s, terms, terms, true)
+	s.BeginAgentChat()(true)
+	runner := session.RunnerPrincipal{Runner: managed.Name}
+	node, err := m.RegisterNode(t.Context(), runner, session.RegisterRequest{JobID: ticket.JobID, Ticket: ticket.Ticket, SessionID: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := session.ToolTurnRequest{JobID: ticket.JobID, NodeID: node.NodeID, Method: "POST", Path: "/v1/messages", BodySHA256: strings.Repeat("0", 64)}
+	if _, err = runs.ReserveToolTurn(t.Context(), runner, turn); err == nil {
+		t.Fatal("control job silently selected local adapter")
+	}
+	turn.MCP = reg.NewBinding()
+	stale := turn
+	stale.MCP.Revision--
+	if _, err = runs.ReserveToolTurn(t.Context(), runner, stale); !errors.Is(err, session.ErrToolDenied) {
+		t.Fatalf("stale registration revision: got %v, want ErrToolDenied", err)
+	}
+	if _, err = runs.ReserveToolTurn(t.Context(), runner, turn); err != nil {
+		t.Fatal("lost configured registration", err)
+	}
+}
+
 func TestMCPCatalogCannotStartLocalJob(t *testing.T) {
 	store := session.NewMemoryStore()
 	m := session.NewManager(store, time.Minute)
