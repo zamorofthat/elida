@@ -11,8 +11,9 @@ type DraftHistory interface {
 	RecordDraft(context.Context, string, Receipt, uint64) error
 }
 
+// A successful read can be withheld from the worker. A failed read has no result to withhold.
 func (r Receipt) ValidRead() bool {
-	return ValidOperationID(r.OperationID) && r.RecordRef == "" && (r.Outcome == "succeeded" || r.Outcome == "failed" && !r.DeliveryWithheld)
+	return ValidOperationID(r.OperationID) && r.RecordRef == "" && (r.Outcome == "succeeded" || (r.Outcome == "failed" && !r.DeliveryWithheld))
 }
 
 func (r Receipt) ValidDraft() bool {

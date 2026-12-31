@@ -46,6 +46,17 @@ func tools(w http.ResponseWriter, r *http.Request, service toolauth.Service, run
 			d.Binding = q.Binding()
 			reply = d
 		}
+	case r.Method == "POST" && r.URL.Path == "/v1/tool-operations/mcp-deliver":
+		var q session.MCPDelivery
+		if len(r.Header.Values(approval.Header)) != 0 || !decode(&q) || !toolauth.ValidOperationID(q.OperationID) {
+			http.Error(w, "invalid MCP operation", 400)
+			return
+		}
+		err = runs.AllowMCPDelivery(r.Context(), p, q)
+		if err == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 	case r.Method == "POST" && (r.URL.Path == "/v1/tool-operations/a2a-watch" || r.URL.Path == "/v1/tool-operations/a2a-deliver"):
 		var q session.A2ADispatch
 		if len(r.Header.Values(approval.Header)) != 0 || !decode(&q) || !toolauth.ValidOperationID(q.OperationID) {

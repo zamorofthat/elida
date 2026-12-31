@@ -21,14 +21,15 @@ type ToolBinding struct {
 }
 
 type toolOperation struct {
-	revision uint64
-	tool     string
-	node     *agentNode
-	state    string
-	writing  *receiptWrite
-	task     *taskObservationState
-	a2a      *a2aGrant
-	withheld bool
+	revision    uint64
+	tool        string
+	node        *agentNode
+	state       string
+	writing     *receiptWrite
+	task        *taskObservationState
+	a2a         *a2aGrant
+	mcpDelivery *mcpcatalog.Binding
+	withheld    bool
 }
 
 func (r *AgentRuns) toolEvent(j *agentJob, op *toolOperation, id, kind string) AgentEvent {
@@ -281,6 +282,9 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 	op.state = "authorized"
 	if !j.initiator.A2ACatalog.IsZero() {
 		op.a2a = &a2aGrant{until: deadline}
+	} else if !q.MCP.IsZero() {
+		binding := q.MCP
+		op.mcpDelivery = &binding
 	}
 	// The runner can read as soon as it receives this grant. A missing or
 	// failed receipt cannot prove that no worker saw the resource.
@@ -288,6 +292,33 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 		j.catalogReadAuthorized = true
 	}
 	return deadline, nil
+}
+
+// MCPDelivery binds the result to the process that received the read grant.
+type MCPDelivery struct {
+	OperationID string             `json:"operation_id"`
+	NodeID      NodeID             `json:"node_id"`
+	MCP         mcpcatalog.Binding `json:"mcp"`
+}
+
+// AllowMCPDelivery serializes one handoff with local revocation. The send
+// deadline applies to starting the read. A later reply still needs a live
+// branch and the same policy revision before it can reach the worker.
+func (r *AgentRuns) AllowMCPDelivery(ctx context.Context, p RunnerPrincipal, q MCPDelivery) error {
+	r.mu.Lock()
+	defer r.unlock()
+	j, op := r.toolOperation(p, q.OperationID)
+	if op == nil || op.mcpDelivery == nil || *op.mcpDelivery != q.MCP ||
+		op.node.nodeID != q.NodeID || op.state != "authorized" || op.writing != nil {
+		return ErrToolDenied
+	}
+	return r.commitIfLive(ctx, j, op.node, "catalog.read", func(revision uint64, _ time.Time) error {
+		if revision != op.revision {
+			return ErrToolDenied
+		}
+		op.mcpDelivery = nil
+		return nil
+	})
 }
 
 // CatalogExposure returns the job-wide read marker and whether this live
@@ -415,6 +446,8 @@ func (r *AgentRuns) RecordRead(p RunnerPrincipal, id string, result ToolResult) 
 	}
 	pending := &receiptWrite{result: result, done: make(chan struct{})}
 	op.writing = pending
+	// Even an unconfirmed receipt ends the opportunity to release a reply.
+	op.mcpDelivery = nil
 	e := r.toolEvent(j, op, id, outcome)
 	e.DeliveryWithheld = result.DeliveryWithheld
 	r.unlock()

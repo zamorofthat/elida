@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,8 +40,11 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		var observer io.Writer = entries
-		if mode == "late" {
+		switch mode {
+		case "late":
 			observer = waitForCancellation{entries}
+		case "hold_reply":
+			observer = io.MultiWriter(entries, replyGate(path+".gate"))
 		}
 		if serveCatalog(os.Stdin, os.Stdout, observer, mode) != nil {
 			os.Exit(1)
@@ -48,6 +52,24 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+type replyGate string
+
+func (g replyGate) Write(b []byte) (int, error) {
+	peer, err := net.DialTimeout("unix", string(g), time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = peer.Close() }()
+	if err = peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return 0, err
+	}
+	var release [1]byte
+	if _, err = io.ReadFull(peer, release[:]); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 // Hold the M0 response until the runner cancels the observed invocation.

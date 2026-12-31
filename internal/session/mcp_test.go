@@ -75,6 +75,47 @@ func TestMCPBoundTurn(t *testing.T) {
 	}
 }
 
+func TestMCPDeliveryBoundToGrant(t *testing.T) {
+	m, r, engine, _, _ := setupRead(t)
+	root, reg := managedReader(t, m)
+	q := proposeReadOnRoute(t, m, root, "catalog", reg.NewBinding())
+	if _, err := r.reserveRead(t.Context(), localRunner, q); err != nil {
+		t.Fatal(err)
+	}
+	request := MCPDelivery{OperationID: q.OperationID, NodeID: root.NodeID, MCP: q.MCP}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if r.AllowMCPDelivery(canceled, localRunner, request) == nil || r.AllowMCPDelivery(t.Context(), RunnerPrincipal{Runner: "other"}, request) == nil {
+		t.Fatal("accepted canceled or foreign runner")
+	}
+	for _, change := range []func(*MCPDelivery){
+		func(d *MCPDelivery) { d.OperationID = "" },
+		func(d *MCPDelivery) { d.NodeID = "" },
+		func(d *MCPDelivery) { d.MCP = reg.NewBinding() },
+	} {
+		other := request
+		change(&other)
+		if !errors.Is(r.AllowMCPDelivery(t.Context(), localRunner, other), ErrToolDenied) {
+			t.Fatal("accepted a different read")
+		}
+	}
+	if err := r.AllowMCPDelivery(t.Context(), localRunner, request); err != nil {
+		t.Fatal("lost original grant", err)
+	}
+	if r.AllowMCPDelivery(t.Context(), localRunner, request) == nil {
+		t.Fatal("allowed repeated delivery")
+	}
+	next := proposeReadOnRoute(t, m, root, "catalog", reg.NewBinding())
+	if _, err := r.reserveRead(t.Context(), localRunner, next); err != nil {
+		t.Fatal(err)
+	}
+	request.OperationID, request.MCP = next.OperationID, next.MCP
+	engine.ReloadConfig(policy.Config{Enabled: true, Mode: "enforce"})
+	if r.AllowMCPDelivery(t.Context(), localRunner, request) == nil {
+		t.Fatal("released a reply across a policy reload")
+	}
+}
+
 func TestMCPRevokedDuringPolicy(t *testing.T) {
 	m, r, _, _, _ := setupRead(t)
 	root, reg := managedReader(t, m)

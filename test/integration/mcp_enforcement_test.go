@@ -10,6 +10,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -341,6 +342,46 @@ func (s *mcpSite) checkEvidence(t *testing.T, tc mcpCase, op toolauth.Operation)
 		s.checkPrivateOutput(t, op)
 	}
 	t.Logf("case=%s outcome=%s entries=%d grants=%d receipts=%d", tc.ID, tc.Outcome, tc.Calls, grants, terminal)
+}
+
+// The peer has entered tools/call, but has not yet returned a reply.
+// Revoking the parent must withhold delivery without losing the receipt.
+func TestMCPRevokedBeforeDelivery(t *testing.T) {
+	exe, pin := catalogPeer(t)
+	s := openMCPSite(t, exe, pin, "hold_reply")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: s.entries + ".gate", Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	op := s.proposal(t, "reader", "read")
+	parent := s.current(t, "researcher").ID
+	done := make(chan error, 1)
+	go func() {
+		rec, dispatchErr := s.reader.Dispatch(t.Context(), op)
+		if dispatchErr == nil && (rec.OperationID != op.OperationID || rec.Outcome != "succeeded" || !rec.DeliveryWithheld) {
+			dispatchErr = errors.New("late result released to revoked branch")
+		}
+		done <- dispatchErr
+	}()
+	if err = listener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = peer.Close() }()
+	if s.count(t) != 1 || !s.manager.Kill(parent) {
+		t.Fatal("expected a live read before revocation")
+	}
+	if _, err = peer.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err, "deliveries", s.delivered.Load())
+	}
+	s.checkEvidence(t, mcpCase{"hold_reply", "withheld", 1}, op)
 }
 
 // Pause exactly one remote policy decision while revoking the delegated
