@@ -47,6 +47,7 @@ func TestHostSessionHeader(t *testing.T) {
 		`"Host"`, `"connection"`, `"Content-Type"`, `"Transfer-Encoding"`, `"Cookie"`,
 		`"aUthorization"`, `"proxy-authorization"`, `"X-API-Key"`, `"x-elida-api-key"`,
 		`"x-elida-agent-TURN"`, `"X-Elida-Approval-ID"`, `"X-Backend"`, `"X-Forwarded-For"`,
+		`"Anthropic-Version"`, `"aNtHrOpIc-BeTa"`,
 	} {
 		var b bootstrap
 		if json.Unmarshal([]byte(`{"session_header":`+raw+`}`), &b, json.RejectUnknownMembers(true)) == nil {
@@ -77,14 +78,15 @@ func TestHostModelResponse(t *testing.T) {
 		{"redirect", "application/json", validCall, 307, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := "/v1/chat/completions"
+			path, version := "/v1/chat/completions", ""
 			if tc.name == "messages" {
-				path = "/v1/messages"
+				path, version = "/v1/messages", "2023-06-01"
 			}
 			body := []byte(` {"model": "test-1"} `)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				got, err := io.ReadAll(r.Body)
 				if err != nil || r.Method != "POST" || r.URL.RequestURI() != path || !bytes.Equal(got, body) ||
+					r.Header.Get("Anthropic-Version") != version ||
 					r.Header.Get("X-Session-ID") != "session" || r.Header.Get("X-Elida-Agent-Turn") != "turn" ||
 					r.Header.Get("X-Elida-API-Key") != "client-key" || r.Header.Get("Authorization") != "" {
 					t.Error("unexpected request or credentials")

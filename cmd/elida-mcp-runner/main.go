@@ -64,6 +64,7 @@ func (h *sessionHeader) UnmarshalJSON(data []byte) error {
 	}
 	switch strings.ToLower(name) {
 	case "authorization", "proxy-authorization", "cookie", "api-key", "x-api-key", "x-elida-api-key",
+		"anthropic-version", "anthropic-beta",
 		"x-elida-agent-turn", "x-elida-approval-id", "x-backend", "x-forwarded-for", "x-real-ip", "forwarded",
 		"host", "accept", "accept-encoding", "user-agent", "connection", "keep-alive", "proxy-connection",
 		"content-type", "content-length", "content-encoding", "transfer-encoding", "upgrade", "expect", "te", "trailer":
@@ -170,6 +171,9 @@ func proposal(ctx context.Context, b bootstrap, turn string, body []byte) string
 		return ""
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if b.Path == "/v1/messages" {
+		req.Header.Set("Anthropic-Version", "2023-06-01")
+	}
 	req.Header.Set("X-Elida-API-Key", b.ProxyKey)
 	header := b.SessionHeader
 	if header == "" {

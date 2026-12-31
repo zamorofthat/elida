@@ -146,7 +146,7 @@ Launch without arguments for each subsequent turn. Send two newline-terminated J
 }
 ```
 
-Set `session_header` to the proxy’s `session.header` when using a custom name such as `X-Work-Session`. Omit it to use `X-Session-ID`. The host sends the registered ID in that header alone. Use a dedicated header. Empty names, invalid HTTP field names and collisions with authentication, routing, approval or transport fields stop the host before discovery.
+Set `session_header` to the proxy’s `session.header` when using a custom name such as `X-Work-Session`. Omit it to use `X-Session-ID`. The host sends the registered ID in that header alone. Use a dedicated header. Empty names, invalid HTTP field names and collisions with authentication, routing, approval or transport fields stop the host before discovery. The host reserves `anthropic-version` and `anthropic-beta` and sends `anthropic-version: 2023-06-01` only for `/v1/messages`.
 
 `proxy_tls` verifies 127.0.0.1 against system roots. Set `server_name` inside it to verify another certificate name or `ca_pem` to replace system roots. The connection stays on loopback. Omit `proxy_tls` only for HTTP. TLS errors stop the turn.
 
