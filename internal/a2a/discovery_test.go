@@ -3,6 +3,8 @@ package a2a
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +26,22 @@ const card = `{
   "defaultInputModes":["text/plain"],"defaultOutputModes":["text/plain"],
   "skills":[{"id":"catalog.read","name":"Read","description":"Look up a package","tags":["lookup"]}]
 }`
+
+func TestCatalogTransport(t *testing.T) {
+	for _, roots := range []*x509.CertPool{nil, x509.NewCertPool()} {
+		tr, other := NewTransport(roots), NewTransport(roots)
+		if tr == other || tr.TLSClientConfig == nil || tr.TLSClientConfig == other.TLSClientConfig {
+			t.Fatal("shared connection or TLS configuration")
+		}
+		cfg := tr.TLSClientConfig
+		if cfg.MinVersion < tls.VersionTLS12 || cfg.RootCAs != roots || cfg.InsecureSkipVerify || cfg.ServerName != "" {
+			t.Fatal("changed trust settings")
+		}
+		if tr.Proxy != nil || !tr.DisableCompression || !tr.DisableKeepAlives || tr.MaxResponseHeaderBytes != 32<<10 {
+			t.Fatal("unexpected A2A network settings")
+		}
+	}
+}
 
 func TestDiscover(t *testing.T) {
 	var requests, forbidden atomic.Int32

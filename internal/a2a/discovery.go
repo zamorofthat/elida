@@ -4,6 +4,8 @@ package a2a
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -36,14 +38,20 @@ type Inventory struct {
 	ExtendedAgentCard bool     `json:"extended_agent_card"`
 }
 
-// Discover fetches the well-known card on the operator-supplied endpoint's
-// origin. Use a fresh transport with no ambient proxies, cookies or credentials.
-func Discover(ctx context.Context, binding, endpoint string) (Inventory, error) {
-	return discover(ctx, &http.Transport{
+// NewTransport uses fresh connections for card lookups and messages.
+// Leave Proxy nil so environment settings cannot reroute them.
+func NewTransport(roots *x509.CertPool) *http.Transport {
+	return &http.Transport{
+		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
 		DisableCompression:     true,
 		DisableKeepAlives:      true,
 		MaxResponseHeaderBytes: 32 << 10,
-	}, binding, endpoint)
+	}
+}
+
+// Discover fetches the well-known card on the operator-supplied origin.
+func Discover(ctx context.Context, binding, endpoint string) (Inventory, error) {
+	return discover(ctx, NewTransport(nil), binding, endpoint)
 }
 
 func discover(ctx context.Context, transport http.RoundTripper, binding, endpoint string) (Inventory, error) {

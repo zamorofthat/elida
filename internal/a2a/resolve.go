@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"net/http"
 	"time"
 )
 
@@ -35,10 +33,7 @@ func (route CatalogRoute) Resolve(ctx context.Context, body []byte, roots *x509.
 	if json.Unmarshal(body, &p, json.RejectUnknownMembers(true)) != nil || p.Profile != catalogProfile || p.AgentID != route.AgentID || !p.ExpiresAt.Equal(until) {
 		return CatalogTarget{}, invalid
 	}
-	tr := &http.Transport{
-		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
-		DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 32 << 10,
-	}
+	tr := NewTransport(roots)
 	match, err := check(ctx, bytes.NewReader(body), func(ctx context.Context, binding, endpoint string) (Inventory, error) {
 		return discover(ctx, tr, binding, endpoint)
 	})

@@ -3,7 +3,6 @@ package toolrunner
 import (
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -44,11 +43,12 @@ type A2AReaderConfig struct {
 }
 
 type a2aReader struct {
-	route   a2a.CatalogRoute
-	policy  func(context.Context) ([]byte, error)
-	roots   *x509.CertPool
-	deliver func(string)
-	stream  bool
+	route     a2a.CatalogRoute
+	policy    func(context.Context) ([]byte, error)
+	roots     *x509.CertPool
+	transport *http.Transport
+	deliver   func(string)
+	stream    bool
 }
 
 func NewA2AReader(cfg A2AReaderConfig) (*Runner, error) {
@@ -60,7 +60,10 @@ func NewA2AReader(cfg A2AReaderConfig) (*Runner, error) {
 		cfg.Roots = cfg.Roots.Clone()
 	}
 	r := New(cfg.Socket, cfg.Token, cfg.Job, cfg.Node, nil)
-	r.agent = &a2aReader{route: cfg.Route, policy: cfg.Policy, roots: cfg.Roots, deliver: cfg.Deliver, stream: cfg.Stream}
+	r.agent = &a2aReader{
+		route: cfg.Route, policy: cfg.Policy, roots: cfg.Roots, deliver: cfg.Deliver,
+		stream: cfg.Stream, transport: a2a.NewTransport(cfg.Roots),
+	}
 	return r, nil
 }
 
@@ -143,14 +146,11 @@ func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget, record f
 	if err != nil || ctx.Err() != nil {
 		return catalogResult{}, ErrA2ANotSent
 	}
+	// NewRequest installs a replay function for strings.Reader. A grant covers only one send.
 	req.GetBody = nil
 	req.Header.Set("A2A-Version", "1.0")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", accept)
-	tr := &http.Transport{
-		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: a.roots},
-		DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 32 << 10,
-	}
 	// RoundTrip performs no redirects. Once attempted, even an HTTP error
 	// cannot establish whether the remote operation ran.
 	var written atomic.Bool
@@ -159,7 +159,7 @@ func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget, record f
 			written.Store(true)
 		}
 	}}
-	resp, err := tr.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
+	resp, err := a.transport.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
 	if err != nil {
 		observation := session.A2AWriteUnknown
 		if written.Load() {

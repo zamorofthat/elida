@@ -121,10 +121,16 @@ func (r *Runner) request(ctx context.Context, path string, q, reply any, reviewI
 	return nil
 }
 
-// Close stops the managed MCP peer. Local adapters remain caller-owned.
+// Close stops the managed MCP peer or releases the A2A reader’s idle connections.
 func (r *Runner) Close() {
-	if r != nil && r.mcp != nil {
+	if r == nil {
+		return
+	}
+	if r.mcp != nil {
 		r.mcp.Close()
+	}
+	if r.agent != nil {
+		r.agent.transport.CloseIdleConnections()
 	}
 }
 
