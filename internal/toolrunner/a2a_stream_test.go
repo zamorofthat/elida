@@ -19,6 +19,10 @@ func TestA2ATaskStream(t *testing.T) {
 	frame := func(body string) string { return "data: " + body + "\r\n\r\n" }
 	begin := frame(task)
 	active := begin + frame(working)
+	input := strings.Replace(task, "SUBMITTED", "INPUT_REQUIRED", 1)
+	auth := strings.Replace(task, "SUBMITTED", "AUTH_REQUIRED", 1)
+	maxPayload := message + strings.Repeat(" ", toolauth.MaxBody-len(message))
+	maxComment := ":" + strings.Repeat("x", maxStreamBytes-len(frame(message))-2) + "\n"
 	for _, tc := range []struct {
 		name, wire string
 		count      int
@@ -33,6 +37,10 @@ func TestA2ATaskStream(t *testing.T) {
 		{"unexpected-snapshot", begin + frame(strings.Replace(task, "SUBMITTED", "WORKING", 1)), 1, ErrA2AUnknown},
 		{"duplicate-snapshot", begin + begin + frame(done), 2, ErrA2ATaskObserved},
 		{"terminal-snapshot", begin + frame(strings.Replace(task, "SUBMITTED", "CANCELED", 1)), 2, ErrA2ATaskObserved},
+		{"input-snapshot", begin + frame(input) + frame(done), 2, ErrA2ATaskObserved},
+		{"auth-snapshot", begin + frame(auth), 2, ErrA2ATaskObserved},
+		{"lost-context-at-interruption", active + frame(auth), 2, ErrA2AUnknown},
+		{"foreign-interruption", begin + frame(strings.Replace(input, `"t"`, `"x"`, 1)), 1, ErrA2AUnknown},
 		{"interrupted", begin + frame(strings.Replace(working, "WORKING", "INPUT_REQUIRED", 1)), 2, ErrA2ATaskObserved},
 		{"disconnected", active, 2, ErrA2AUnknown},
 		{"incomplete", begin + "data: " + done + "\n", 1, ErrA2AUnknown},
@@ -47,6 +55,10 @@ func TestA2ATaskStream(t *testing.T) {
 		{"unknown-state", active + frame(strings.Replace(done, "COMPLETED", "NEW", 1)), 2, ErrA2AUnknown},
 		{"message-after-task", active + frame(message), 2, ErrA2AUnknown},
 		{"empty", ": heartbeat\n\n", 0, ErrA2AUnknown},
+		{"payload-at-limit", frame(maxPayload), 0, nil},
+		{"payload-over-limit", frame(maxPayload + " "), 0, ErrA2AUnknown},
+		{"comment-at-wire-limit", maxComment + frame(message), 0, nil},
+		{"comment-over-wire-limit", ":" + maxComment + frame(message), 0, ErrA2AUnknown},
 		{"oversize", frame(task + strings.Repeat(" ", toolauth.MaxBody)), 0, ErrA2AUnknown},
 		{"many-events", begin + strings.Repeat(frame(working), 64) + frame(done), 2, ErrA2AUnknown},
 		{"large-stream", strings.Repeat(":pad\n", 14000) + frame(message), 0, ErrA2AUnknown},

@@ -20,7 +20,8 @@ const (
 // Read only complete SSE events. EOF cannot terminate a partial frame.
 // Never reconnect or resubmit a message to recover a missing observation.
 func catalogStream(ctx context.Context, body io.Reader, binding, id string, record func(remoteTask, uint32) error) (catalogResult, error) {
-	reader := bufio.NewReaderSize(io.LimitReader(body, maxStreamBytes+1), toolauth.MaxBody+1)
+	// A wire line includes framing and may be a comment with no payload.
+	reader := bufio.NewReaderSize(io.LimitReader(body, maxStreamBytes+1), maxStreamBytes)
 	var total int
 	var data []byte
 	var first catalogResult
@@ -48,10 +49,11 @@ func catalogStream(ctx context.Context, body io.Reader, binding, id string, reco
 			default:
 				return catalogResult{}, ErrA2AUnknown
 			}
-			data = append(data, bytes.TrimPrefix(value, []byte(" "))...)
-			if len(data) > toolauth.MaxBody {
+			value = bytes.TrimPrefix(value, []byte(" "))
+			if len(data)+len(value) > toolauth.MaxBody {
 				return catalogResult{}, ErrA2AUnknown
 			}
+			data = append(data, value...)
 			data = append(data, '\n')
 			continue
 		}
@@ -89,11 +91,14 @@ func catalogStream(ctx context.Context, body io.Reader, binding, id string, reco
 		if err = record(*first.task, number); err != nil {
 			return catalogResult{}, err
 		}
-		s := first.task.state
-		if s.Terminal() || s == "TASK_STATE_INPUT_REQUIRED" || s == "TASK_STATE_AUTH_REQUIRED" {
+		if first.task.stopsStream() {
 			return catalogResult{}, ErrA2ATaskObserved
 		}
 	}
+}
+
+func (t remoteTask) stopsStream() bool {
+	return t.state.Terminal() || t.state == "TASK_STATE_INPUT_REQUIRED" || t.state == "TASK_STATE_AUTH_REQUIRED"
 }
 
 func (t remoteTask) accepts(id, contextID string) bool {
@@ -106,7 +111,7 @@ func (frame responseEnvelope) nextTask(last remoteTask) (remoteTask, error) {
 		if err != nil || task.id != last.id || last.contextID != "" && task.contextID != last.contextID {
 			return remoteTask{}, ErrA2AUnknown
 		}
-		if *task != last && !task.state.Terminal() {
+		if *task != last && !task.stopsStream() {
 			return remoteTask{}, ErrA2AUnknown
 		}
 		return *task, nil
