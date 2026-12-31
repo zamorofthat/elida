@@ -48,7 +48,8 @@ type A2AAuditEvent struct {
 
 // 128 lifecycle rows, at most two decisions for each of 1024 proposals,
 // and up to 16 dispatches with transport and 64 task observations each.
-const maxAuditSequence = 4096
+// Failed receipt writes can consume sequence numbers without adding rows.
+const maxAuditRows = 4096
 
 // A2AAudit is for a local history operator. Knowledge of a job identifier
 // does not authorize a network caller to read it.
@@ -102,7 +103,7 @@ func readA2AAudit(ctx context.Context, db *sql.DB, job string) (A2AAudit, error)
 		CASE WHEN length(CAST(a2a_task_ref AS BLOB)) <= 64 THEN a2a_task_ref END,
 		CASE WHEN length(CAST(a2a_context_ref AS BLOB)) <= 64 THEN a2a_context_ref END,
 		a2a_update, a2a_budget_limit, a2a_budget_used
-		FROM agent_events WHERE job_id=? ORDER BY sequence LIMIT ?`, job, maxAuditSequence+1)
+		FROM agent_events WHERE job_id=? ORDER BY sequence LIMIT ?`, job, maxAuditRows+1)
 	if err != nil {
 		return A2AAudit{}, ErrA2AHistoryUnavailable
 	}
@@ -112,6 +113,9 @@ func readA2AAudit(ctx context.Context, db *sql.DB, job string) (A2AAudit, error)
 	parents := make(map[session.NodeID]session.NodeID)
 	operations := make(map[string]session.AgentEvent)
 	for rows.Next() {
+		if len(audit.Events) >= maxAuditRows {
+			return A2AAudit{}, ErrA2AHistoryInvalid
+		}
 		e := session.AgentEvent{JobID: job}
 		if err = rows.Scan(&e.Sequence, &e.At, &e.NodeID, &e.RootID, &e.ParentID, &e.Kind, &e.Reason, &e.Revision, &e.OperationID,
 			&e.DeliveryWithheld, &e.A2AAgent, &e.A2APolicySHA256, &e.A2ATaskRef, &e.A2AContextRef, &e.A2AUpdate, &e.A2ABudget.Limit, &e.A2ABudget.Used); err != nil {
@@ -121,7 +125,7 @@ func readA2AAudit(ctx context.Context, db *sql.DB, job string) (A2AAudit, error)
 			return A2AAudit{}, ErrA2AHistoryUnavailable
 		}
 		link := e.A2ALink()
-		if e.Sequence <= prior.Sequence || e.Sequence > maxAuditSequence || link == nil || !validAuditBinding(e, prior) || !validAuditLabel(e) {
+		if e.Sequence <= prior.Sequence || link == nil || !validAuditBinding(e, prior) || !validAuditLabel(e) {
 			return A2AAudit{}, ErrA2AHistoryInvalid
 		}
 		if parent, seen := parents[e.NodeID]; seen && parent != e.ParentID {

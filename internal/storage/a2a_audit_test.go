@@ -200,6 +200,55 @@ func TestA2AAuditDecisionHistory(t *testing.T) {
 	}
 }
 
+func TestA2AAuditSparseReceipt(t *testing.T) {
+	db, err := NewSQLiteStore(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	rows := auditRun()[:6]
+	receipt := rows[3]
+	receipt.Kind, receipt.Sequence = "read_succeeded", 99999
+	if err = db.AppendAgentEvents(append(rows, receipt)); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.A2AAudit(t.Context(), receipt.JobID)
+	if err != nil || len(view.Events) != 7 || view.MissingSequences != 99992 {
+		t.Fatal("lost sparse history or incorrect gap count", err, view.MissingSequences)
+	}
+	if last := view.Events[6]; last.Kind != receipt.Kind || last.Sequence != receipt.Sequence {
+		t.Fatal("lost the confirmed receipt")
+	}
+}
+
+func TestA2AAuditRowLimit(t *testing.T) {
+	db, err := NewSQLiteStore(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	root := auditRun()[0]
+	rows := make([]session.AgentEvent, maxAuditRows+1)
+	for i := range rows {
+		rows[i] = root
+		rows[i].Sequence = uint64(i + 1)
+	}
+	if err = db.AppendAgentEvents(rows[:maxAuditRows]); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.A2AAudit(t.Context(), root.JobID)
+	if err != nil || len(view.Events) != maxAuditRows {
+		t.Fatal("truncated history at the limit", err)
+	}
+	if err = db.AppendAgentEvents(rows[maxAuditRows:]); err != nil {
+		t.Fatal(err)
+	}
+	view, err = db.A2AAudit(t.Context(), root.JobID)
+	if !errors.Is(err, ErrA2AHistoryInvalid) || len(view.Events) != 0 {
+		t.Fatal("exposed a partial oversized history", err)
+	}
+}
+
 func TestA2AAuditRejectsInvalidRows(t *testing.T) {
 	db, err := NewSQLiteStore(filepath.Join(t.TempDir(), "history.db"))
 	if err != nil {
@@ -238,7 +287,7 @@ func TestA2AAuditRejectsInvalidRows(t *testing.T) {
 		func(e *session.AgentEvent) { e.A2AContextRef = "private" },
 		func(e *session.AgentEvent) { e.A2AUpdate = 0 },
 		func(e *session.AgentEvent) { e.DeliveryWithheld = true },
-		func(e *session.AgentEvent) { e.Sequence = 99999 },
+		func(e *session.AgentEvent) { e.Sequence = 0 },
 	} {
 		rows := auditRun()
 		alter(&rows[7])

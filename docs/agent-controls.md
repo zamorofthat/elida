@@ -151,7 +151,7 @@ The command requires filesystem access to the database. It reads a single snapsh
 
 1. Follow `events` in sequence order. Use each `link` to match the session ending. Group a read by `operation_ref`.
 2. Compare `read_authorized`, `a2a_dispatch_intent`, `a2a_transport` and the subsequent receipt or task observations. A missing result stays unknown. A `closed` branch alone says nothing about the remote outcome.
-3. Check `missing_sequences`. A nonzero value counts gaps through the highest visible sequence. Repeat the export after active writers finish. A zero count cannot prove that the last write arrived.
+3. Check `missing_sequences`. A nonzero value counts gaps through the highest visible sequence. A failed receipt write can leave a gap even after a successful retry. The export accepts up to 4,096 stored rows per job, including rows with higher sequence numbers. A larger history fails without emitting a partial report. Repeat the export after active writers finish. A zero count cannot prove that the last write arrived.
 
 A missing job, incompatible history or invalid record returns a nonzero exit code. Use only output from a successful command. The audit file contains stable references that can link activity across records. Apply your existing access and retention policy to exported copies.
 
