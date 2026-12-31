@@ -4,22 +4,32 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	"elida/internal/a2a"
+	"elida/internal/mcpcatalog"
 )
 
 // ToolBinding identifies one proposal and its runner-assigned operation.
 type ToolBinding struct {
-	JobID       string `json:"job_id"`
-	NodeID      NodeID `json:"node_id"`
-	TurnID      string `json:"turn_id"`
-	CallID      string `json:"call_id"`
-	OperationID string `json:"operation_id"`
+	JobID       string             `json:"job_id"`
+	NodeID      NodeID             `json:"node_id"`
+	TurnID      string             `json:"turn_id"`
+	CallID      string             `json:"call_id"`
+	OperationID string             `json:"operation_id"`
+	MCP         mcpcatalog.Binding `json:"mcp,omitzero"`
+	A2A         a2a.CatalogRoute   `json:"a2a,omitzero"`
 }
 
 type toolOperation struct {
-	tool    string
-	node    *agentNode
-	state   string
-	writing *receiptWrite
+	revision    uint64
+	tool        string
+	node        *agentNode
+	state       string
+	writing     *receiptWrite
+	task        *taskObservationState
+	a2a         *a2aGrant
+	mcpDelivery *mcpcatalog.Binding
+	withheld    bool
 }
 
 func (r *AgentRuns) toolEvent(j *agentJob, op *toolOperation, id, kind string) AgentEvent {
@@ -27,8 +37,16 @@ func (r *AgentRuns) toolEvent(j *agentJob, op *toolOperation, id, kind string) A
 	if op.tool == "draft.create" {
 		prefix = "draft_"
 	}
-	e := r.newEvent(j, op.node, prefix+kind, op.tool)
+	return r.operationEvent(j, op, id, prefix+kind, op.tool)
+}
+
+func (r *AgentRuns) operationEvent(j *agentJob, op *toolOperation, id, kind, reason string) AgentEvent {
+	e := r.newEvent(j, op.node, kind, reason)
+	// Late receipts can arrive after the node has observed a policy reload.
+	e.Revision = op.revision
 	e.OperationID = id
+	e.MCPServer = j.initiator.MCPCatalog.ServerID
+	e.MCPRevision = j.initiator.MCPCatalog.Revision
 	if op.tool == "draft.create" {
 		e.RunnerRef = RunnerScope(j.initiator.Runner, j.initiator.Client)
 	}
@@ -45,6 +63,34 @@ func toolScope(tool string) capabilities {
 	return 0
 }
 
+const (
+	A2ABudgetDenied = "a2a_budget_exhausted"
+	A2APolicyDenied = "a2a_policy_denied"
+)
+
+// Called under the registry lock after visitTool checks identity and capacity.
+func (r *AgentRuns) bindOperation(j *agentJob, n *agentNode, t *ToolTurn, id string) *toolOperation {
+	if op := j.operations[id]; op != nil {
+		return op
+	}
+	if j.operations == nil {
+		j.operations = make(map[string]*toolOperation)
+	}
+	op := &toolOperation{node: n, tool: t.tool, revision: t.revision}
+	j.operations[id] = op
+	r.operationCount++
+	t.operationID = id
+	return op
+}
+
+// The turn is already retired. Bind its refusal once, without a read
+// intent, a reservation or any permission to submit a receipt.
+func (r *AgentRuns) recordA2ARefusal(j *agentJob, n *agentNode, t *ToolTurn, id, reason string) {
+	op := r.bindOperation(j, n, t, id)
+	op.state = "denied"
+	r.events = append(r.events, r.operationEvent(j, op, id, "read_denied", reason))
+}
+
 // visitTool pins the exact proposal and its entire delegation chain. The
 // callback is local only. Re-enter after remote policy and after the audit write.
 func (r *AgentRuns) visitTool(ctx context.Context, p RunnerPrincipal, q ToolBinding, tool string, preflight bool, visit func(*agentJob, *agentNode, *ToolTurn) error) error {
@@ -59,6 +105,9 @@ func (r *AgentRuns) visitTool(ctx context.Context, p RunnerPrincipal, q ToolBind
 		return ErrToolDenied
 	}
 	t := n.turn
+	if !t.req.matchesRoute(q) || tool != "catalog.read" && (!q.MCP.IsZero() || !q.A2A.IsZero()) {
+		return ErrToolDenied
+	}
 	// Plain reads record their intent before the existing final risk check.
 	// Policy consultations and review requests must pass that check up front.
 	policyTool := ""
@@ -72,8 +121,18 @@ func (r *AgentRuns) visitTool(ctx context.Context, p RunnerPrincipal, q ToolBind
 		if t.spent || t.operationID != "" && t.operationID != q.OperationID {
 			return ErrToolConflict
 		}
-		if existing := j.operations[q.OperationID]; existing != nil && (t.operationID != q.OperationID || existing.state != "review") {
-			return ErrToolConflict
+		if existing := j.operations[q.OperationID]; existing != nil {
+			if t.operationID != q.OperationID || existing.state != "review" {
+				return ErrToolConflict
+			}
+		} else if len(j.operations) >= 1024 || r.operationCount >= 16384 {
+			return ErrToolUnavailable
+		}
+		if j.a2aExhausted() {
+			// An older proposal can outlive the last available slot.
+			t.retire()
+			r.recordA2ARefusal(j, n, t, q.OperationID, A2ABudgetDenied)
+			return ErrToolDenied
 		}
 		return visit(j, n, t)
 	})
@@ -85,24 +144,13 @@ func (r *AgentRuns) beginTool(ctx context.Context, p RunnerPrincipal, q ToolBind
 	var turn *ToolTurn
 	var intent AgentEvent
 	err := r.visitTool(ctx, p, q, tool, gate.Required, func(j *agentJob, n *agentNode, t *ToolTurn) error {
-		op := j.operations[q.OperationID]
-		if op == nil {
-			if len(j.operations) >= 1024 || r.operationCount >= 16384 {
-				return ErrToolUnavailable
-			}
-			op = &toolOperation{node: n, tool: tool}
-		}
 		if err := t.checkReview(gate); err != nil {
+			if gate.Denied && !j.initiator.A2ACatalog.IsZero() {
+				r.recordA2ARefusal(j, n, t, q.OperationID, A2APolicyDenied)
+			}
 			return err
 		}
-		if j.operations == nil {
-			j.operations = make(map[string]*toolOperation)
-		}
-		if j.operations[q.OperationID] == nil {
-			j.operations[q.OperationID] = op
-			r.operationCount++
-			t.operationID = q.OperationID
-		}
+		op := r.bindOperation(j, n, t, q.OperationID)
 		if t.reviewID != "" && gate.ID == "" {
 			op.state = "review"
 			return &ReviewRequired{ID: t.reviewID}
@@ -124,7 +172,7 @@ func (r *AgentRuns) delivering(p RunnerPrincipal, q ToolBinding) <-chan struct{}
 	j := r.runnerJobLocked(p.Runner, q.JobID)
 	if j != nil {
 		n, _ := j.find(q.NodeID, "")
-		if n != nil && n.turn != nil && n.turn.grant.TurnID == q.TurnID {
+		if n != nil && n.turn != nil && n.turn.grant.TurnID == q.TurnID && n.turn.req.matchesRoute(q) {
 			return n.turn.ready
 		}
 	}
@@ -184,6 +232,7 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 		return time.Time{}, ErrToolDenied
 	}
 	op := j.operations[q.OperationID]
+	denialReason := op.tool
 	if err == nil {
 		err = r.commitIfLive(ctx, j, op.node, tool, func(rev uint64, now time.Time) error {
 			if op.node.turn != t || t.revision != rev || !now.Before(t.grant.ExpiresAt) || !now.Before(deadline) {
@@ -192,8 +241,18 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 			if t.grant.ExpiresAt.Before(deadline) {
 				deadline = t.grant.ExpiresAt
 			}
+			// Concurrent branches can both pass preflight and write intent.
+			// Check the last slot under the registry lock before consuming
+			// approval, then charge it before the grant write starts.
+			if j.a2aExhausted() {
+				denialReason = A2ABudgetDenied
+				return ErrToolDenied
+			}
 			if t.reviewID != "" && !gate.Approved(true) {
 				return ErrToolDenied
+			}
+			if !j.initiator.A2ACatalog.IsZero() {
+				j.a2aReservations++
 			}
 			t.cancelReview = nil
 			op.state = "committing"
@@ -203,7 +262,9 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 	if err != nil {
 		t.retire()
 		op.state = "denied"
-		r.events = append(r.events, r.toolEvent(j, op, q.OperationID, "denied"))
+		denied := r.toolEvent(j, op, q.OperationID, "denied")
+		denied.Reason = denialReason
+		r.events = append(r.events, denied)
 		r.unlock()
 		return time.Time{}, err
 	}
@@ -219,12 +280,45 @@ func (r *AgentRuns) ReserveTool(ctx context.Context, p RunnerPrincipal, q ToolBi
 		return time.Time{}, ErrToolUnavailable
 	}
 	op.state = "authorized"
+	if !j.initiator.A2ACatalog.IsZero() {
+		op.a2a = &a2aGrant{until: deadline}
+	} else if !q.MCP.IsZero() {
+		binding := q.MCP
+		op.mcpDelivery = &binding
+	}
 	// The runner can read as soon as it receives this grant. A missing or
 	// failed receipt cannot prove that no worker saw the resource.
 	if op.tool == "catalog.read" {
 		j.catalogReadAuthorized = true
 	}
 	return deadline, nil
+}
+
+// MCPDelivery binds the result to the process that received the read grant.
+type MCPDelivery struct {
+	OperationID string             `json:"operation_id"`
+	NodeID      NodeID             `json:"node_id"`
+	MCP         mcpcatalog.Binding `json:"mcp"`
+}
+
+// AllowMCPDelivery serializes one handoff with local revocation. The send
+// deadline applies to starting the read. A later reply still needs a live
+// branch and the same policy revision before it can reach the worker.
+func (r *AgentRuns) AllowMCPDelivery(ctx context.Context, p RunnerPrincipal, q MCPDelivery) error {
+	r.mu.Lock()
+	defer r.unlock()
+	j, op := r.toolOperation(p, q.OperationID)
+	if op == nil || op.mcpDelivery == nil || *op.mcpDelivery != q.MCP ||
+		op.node.nodeID != q.NodeID || op.state != "authorized" || op.writing != nil {
+		return ErrToolDenied
+	}
+	return r.commitIfLive(ctx, j, op.node, "catalog.read", func(revision uint64, _ time.Time) error {
+		if revision != op.revision {
+			return ErrToolDenied
+		}
+		op.mcpDelivery = nil
+		return nil
+	})
 }
 
 // CatalogExposure returns the job-wide read marker and whether this live
@@ -291,40 +385,50 @@ func (r *AgentRuns) DraftSequence(p RunnerPrincipal, id, scope string) (uint64, 
 	return j.sequence, nil
 }
 
+type ToolResult struct {
+	Outcome          string
+	DeliveryWithheld bool
+}
+
 // ToolState serves volatile reads and pending reviews. Once a draft
 // leaves review, only durable history can attest to its outcome.
-func (r *AgentRuns) ToolState(p RunnerPrincipal, id string) (string, bool) {
+func (r *AgentRuns) ToolState(p RunnerPrincipal, id string) (ToolResult, bool) {
 	r.mu.Lock()
 	defer r.unlock()
 	_, op := r.toolOperation(p, id)
 	if op == nil || op.tool == "draft.create" && op.state != "review" {
-		return "", false
+		return ToolResult{}, false
 	}
 	if op.state == "review" || op.state == "authorized" || op.state == "pending" || op.state == "committing" {
-		return "unknown", true
+		return ToolResult{Outcome: "unknown"}, true
 	}
-	return op.state, true
+	return ToolResult{Outcome: op.state, DeliveryWithheld: op.withheld}, true
 }
 
 type receiptWrite struct {
-	outcome string
-	done    chan struct{}
-	err     error
+	result ToolResult
+	done   chan struct{}
+	err    error
 }
 
 // RecordRead accepts a late receipt after a kill. Only the original runner
 // can complete an already authorized operation.
-func (r *AgentRuns) RecordRead(p RunnerPrincipal, id, outcome string) error {
-	if outcome != "succeeded" && outcome != "failed" {
+func (r *AgentRuns) RecordRead(p RunnerPrincipal, id string, result ToolResult) error {
+	outcome := result.Outcome
+	if outcome != "succeeded" && (outcome != "failed" || result.DeliveryWithheld) {
 		return ErrToolDenied
 	}
 	r.mu.Lock()
 	j, op := r.toolOperation(p, id)
-	if op == nil || op.tool != "catalog.read" {
+	if op == nil || op.tool != "catalog.read" || result.DeliveryWithheld && j.initiator.MCPCatalog.ServerID == "" && j.initiator.A2ACatalog.IsZero() {
 		r.unlock()
 		return ErrToolDenied
 	}
-	if op.state == outcome {
+	if op.task != nil || op.a2a.dispatchBlocked() {
+		r.unlock()
+		return ErrToolConflict
+	}
+	if op.state == outcome && op.withheld == result.DeliveryWithheld {
 		r.unlock()
 		return nil
 	}
@@ -334,25 +438,32 @@ func (r *AgentRuns) RecordRead(p RunnerPrincipal, id, outcome string) error {
 	}
 	if pending := op.writing; pending != nil {
 		r.unlock()
-		if pending.outcome != outcome {
+		if pending.result != result {
 			return ErrToolConflict
 		}
 		<-pending.done
 		return pending.err
 	}
-	pending := &receiptWrite{outcome: outcome, done: make(chan struct{})}
+	pending := &receiptWrite{result: result, done: make(chan struct{})}
 	op.writing = pending
+	// Even an unconfirmed receipt ends the opportunity to release a reply.
+	op.mcpDelivery = nil
 	e := r.toolEvent(j, op, id, outcome)
+	e.DeliveryWithheld = result.DeliveryWithheld
 	r.unlock()
 	err := r.sink([]AgentEvent{e})
 	r.mu.Lock()
 	defer r.unlock()
 	op.writing = nil
+	if op.a2a != nil {
+		op.a2a.receiptUnconfirmed = err != nil
+	}
 	defer close(pending.done)
 	if err != nil {
 		pending.err = ErrToolUnavailable
 		return pending.err
 	}
 	op.state = outcome
+	op.withheld = result.DeliveryWithheld
 	return nil
 }

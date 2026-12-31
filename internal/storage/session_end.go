@@ -88,10 +88,20 @@ func (w *historyWriter) pendingFor(id string) bool {
 	return false
 }
 
+func (r SessionRecord) validateLink() error {
+	if r.A2A != nil && !r.A2A.Valid() {
+		return errors.New("invalid A2A session link")
+	}
+	return nil
+}
+
 // SaveSessionEnd commits the ending and its events together. On failure,
 // take an immutable snapshot before the caller releases the live session.
 // The caller exports telemetry only once, outside the retry path.
 func (s *SQLiteStore) SaveSessionEnd(record SessionRecord, counts map[string]int, calls []ToolCall) (*SDRIntegrity, error) {
+	if err := record.validateLink(); err != nil {
+		return nil, err
+	}
 	w := s.history
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -257,7 +267,12 @@ func (end sessionEnding) events(ctx context.Context, tx *sql.Tx) error {
 	add := func(kind EventType, severity string, data any) error {
 		return recordEvent(ctx, tx, r.EndTime, kind, r.ID, severity, data)
 	}
+	// A durable entry may have been read back after restart.
+	if err := r.validateLink(); err != nil {
+		return err
+	}
 	if err := add(EventSessionEnded, "", SessionEndedData{
+		A2A:   r.A2A,
 		State: r.State, DurationMs: r.DurationMs, RequestCount: r.RequestCount,
 		BytesIn: r.BytesIn, BytesOut: r.BytesOut,
 	}); err != nil {

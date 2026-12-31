@@ -173,6 +173,21 @@
       "script": "stages/integration-tests.sh"
     },
     {
+      "id": "mcp-linux",
+      "kind": "test",
+      "description": "Optional isolated Linux MCP qualification using the local Go image",
+      "script": "stages/mcp-linux.sh",
+      "artifacts": [
+        {
+          "path": ".har/artifacts/mcp-linux",
+          "kind": "directory",
+          "description": "MCP race and coverage logs by slot"
+        }
+      ],
+      "requiresAgentId": true,
+      "timeoutMs": 3600000
+    },
+    {
       "id": "backend-validation",
       "kind": "test",
       "description": "Kerno deterministic backend/API scenario validation against the running slot",
