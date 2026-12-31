@@ -95,7 +95,7 @@ func TestEmptyObservationCannotReport(t *testing.T) {
 
 func TestA2ACatalogAdapter(t *testing.T) {
 	for _, binding := range []string{"HTTP+JSON", "JSONRPC"} {
-		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "task-accepted", "task-unconfirmed", "watch-rejected", "wrong-watch", "delivery-rejected", "transport-rejected", "stream", "stream-disconnect", "stream-unconfirmed", "stream-off", "stream-unsupported", "mixed", "task-null", "extra", "oversize", "redirect", "error", "lost-receipt"} {
+		for _, mode := range []string{"allow", "deny", "wrong-route", "lost-grant", "expired-grant", "identity-change", "policy-drift", "card-drift", "revoked-during-discovery", "revoked-during-watch", "review", "review-drift", "wrong-id", "wrong-status", "wrong-decision", "policy-unavailable", "task", "task-accepted", "task-unconfirmed", "watch-rejected", "wrong-watch", "delivery-rejected", "transport-rejected", "stream", "stream-disconnect", "stream-unconfirmed", "stream-off", "stream-unsupported", "mixed", "task-null", "extra", "oversize", "redirect", "error", "lost-receipt"} {
 			t.Run(binding+"/"+mode, func(t *testing.T) {
 				runA2ACatalog(t, binding, mode)
 			})
@@ -194,6 +194,9 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 			var q session.A2ADispatch
 			if json.UnmarshalRead(r.Body, &q, json.RejectUnknownMembers(true)) != nil || !toolauth.ValidOperationID(q.OperationID) || q.Route != route {
 				t.Error("watch binding")
+			}
+			if mode == "revoked-during-watch" {
+				revoked.Store(true)
 			}
 			if mode == "watch-rejected" {
 				w.WriteHeader(403)
@@ -368,7 +371,7 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 		if !errors.Is(err, ErrA2AAuthorizationUnknown) {
 			t.Fatal(err)
 		}
-	case "stream-unsupported", "watch-rejected", "wrong-watch", "policy-unavailable", "policy-drift", "identity-change", "expired-grant", "card-drift", "revoked-during-discovery", "review-drift":
+	case "stream-unsupported", "watch-rejected", "wrong-watch", "policy-unavailable", "policy-drift", "identity-change", "expired-grant", "card-drift", "revoked-during-discovery", "revoked-during-watch", "review-drift":
 		if !errors.Is(err, ErrA2ANotSent) {
 			t.Fatal("incorrectly classified grant", err)
 		}
@@ -381,7 +384,7 @@ func runA2ACatalog(t *testing.T, binding, mode string) {
 	if posts.Load() != 0 || deliveries.Load() != 0 || receipts.Load() != 0 {
 		t.Fatal("unauthorized task or receipt")
 	}
-	if mode == "stream-unsupported" || mode == "watch-rejected" || mode == "wrong-watch" || mode == "card-drift" || mode == "revoked-during-discovery" {
+	if mode == "stream-unsupported" || mode == "watch-rejected" || mode == "wrong-watch" || mode == "card-drift" || mode == "revoked-during-discovery" || mode == "revoked-during-watch" {
 		if cards.Load() != 1 {
 			t.Fatal("did not reach discovery")
 		}

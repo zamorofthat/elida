@@ -72,6 +72,15 @@ func unconfirmedA2A(op toolauth.Operation, err error) (toolauth.Receipt, error) 
 	return toolauth.Receipt{OperationID: op.OperationID, Outcome: "unknown"}, err
 }
 
+func (a *a2aReader) policyCurrent(ctx context.Context) bool {
+	until, ok := ctx.Deadline()
+	if !ok || ctx.Err() != nil {
+		return false
+	}
+	raw, err := a.policy(ctx)
+	return err == nil && a.route.MatchesPolicy(raw) && ctx.Err() == nil && time.Now().Before(until)
+}
+
 func (a *a2aReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operation, deadline time.Time) (toolauth.Receipt, error) {
 	until, _ := a.route.Deadline()
 	if until.Before(deadline) {
@@ -88,8 +97,7 @@ func (a *a2aReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 		return unconfirmedA2A(op, ErrA2ANotSent)
 	}
 	// A policy can be revoked while the card request is outstanding.
-	raw, err = a.policy(send)
-	if err != nil || !a.route.MatchesPolicy(raw) || send.Err() != nil || !time.Now().Before(deadline) {
+	if !a.policyCurrent(send) {
 		return unconfirmedA2A(op, ErrA2ANotSent)
 	}
 	q := session.A2ADispatch{OperationID: op.OperationID, NodeID: op.NodeID, Route: op.A2A}
@@ -159,6 +167,10 @@ func (a *a2aReader) send(ctx context.Context, target a2a.CatalogTarget, record f
 			written.Store(true)
 		}
 	}}
+	// The operator can withdraw the policy while the watch persists its intent.
+	if !a.policyCurrent(ctx) {
+		return catalogResult{}, ErrA2ANotSent
+	}
 	resp, err := a.transport.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
 	if err != nil {
 		observation := session.A2AWriteUnknown

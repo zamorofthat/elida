@@ -29,7 +29,7 @@ import (
 )
 
 func TestA2AManagedDelegation(t *testing.T) {
-	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "dispatch-write-failure", "transport-write-failure", "lost-response", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure", "task-recovery", "kill-at-card", "kill-at-reply", "kill-stalled", "stream", "stream-kill", "stream-timeout"} {
+	for _, mode := range []string{"allow", "policy-denial", "approved", "parent-kill", "audit-failure", "dispatch-write-failure", "policy-at-intent", "transport-write-failure", "lost-response", "remote-unknown", "card-change", "lost-grant", "task", "task-write-failure", "task-recovery", "kill-at-card", "kill-at-reply", "kill-stalled", "stream", "stream-kill", "stream-timeout"} {
 		t.Run(mode, func(t *testing.T) { exerciseDelegation(t, mode) })
 	}
 }
@@ -138,7 +138,19 @@ func exerciseDelegation(t *testing.T, mode string) {
 	}
 	runner, err := toolrunner.NewA2AReader(toolrunner.A2AReaderConfig{
 		Stream: stream, Socket: socket, Token: f.token, Job: f.ticket.JobID, Node: f.nodes["reader"], Route: route, Roots: roots,
-		Policy: func(context.Context) ([]byte, error) { return []byte(raw), nil },
+		Policy: func(ctx context.Context) ([]byte, error) {
+			if mode == "policy-at-intent" {
+				// Withdraw the policy as soon as the watch claim is durable.
+				var claimed bool
+				if err := f.history.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_events WHERE job_id=? AND kind='a2a_dispatch_intent')`, f.ticket.JobID).Scan(&claimed); err != nil {
+					t.Fatal(err)
+				}
+				if claimed {
+					return nil, errors.New("policy withdrawn")
+				}
+			}
+			return []byte(raw), nil
+		},
 		Deliver: func(status string) {
 			if status != "available" {
 				t.Error("invalid output")
@@ -277,7 +289,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 		if rec.OperationID != op.OperationID || !unknown && !withheld {
 			t.Fatal("delivered or inferred remote cancellation", err)
 		}
-	case "card-change", "kill-at-card", "dispatch-write-failure":
+	case "card-change", "kill-at-card", "dispatch-write-failure", "policy-at-intent":
 		wantCards = 1
 		if !errors.Is(err, toolrunner.ErrA2ANotSent) {
 			t.Fatal("message sent after discovery refusal", err)
@@ -325,8 +337,12 @@ func exerciseDelegation(t *testing.T, mode string) {
 	err = f.history.DB().QueryRow(`SELECT count(*) FROM agent_events WHERE job_id=? AND operation_id=? AND node_id=? AND parent_id=?
           AND kind='a2a_dispatch_intent' AND a2a_agent=? AND a2a_policy_sha256=? AND a2a_budget_limit=16 AND a2a_budget_used=1`,
 		op.JobID, op.OperationID, op.NodeID, f.nodes["root"], route.AgentID, route.PolicySHA256).Scan(&intents)
-	if err != nil || intents != wantPosts {
-		t.Fatal("dispatch intent count", intents, wantPosts, err)
+	wantIntents := wantPosts
+	if mode == "policy-at-intent" {
+		wantIntents = 1
+	}
+	if err != nil || intents != wantIntents {
+		t.Fatal("dispatch intent count", intents, wantIntents, err)
 	}
 	var responses, writes int32
 	err = f.history.DB().QueryRow(`SELECT count(*) FILTER(WHERE reason='http_response'), count(*) FILTER(WHERE reason='request_written')
@@ -361,7 +377,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 		t.Fatal("persisted grant or result disagrees", grants, success, err)
 	}
 	audit := f.exportA2A(t)
-	var auditedPosts, auditedGrants, auditedDeliveries, auditedTransport, auditedTasks, policyDenials int32
+	var auditedIntents, auditedGrants, auditedDeliveries, auditedTransport, auditedTasks, policyDenials int32
 	for _, e := range audit.Events {
 		if e.OperationRef != "" && e.OperationRef != session.A2AOperationRef(op.OperationID) {
 			t.Fatal("unrelated operation")
@@ -378,7 +394,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 		case "read_authorized":
 			auditedGrants++
 		case "a2a_dispatch_intent":
-			auditedPosts++
+			auditedIntents++
 		case "a2a_transport":
 			auditedTransport++
 		case "a2a_task":
@@ -404,7 +420,7 @@ func exerciseDelegation(t *testing.T, mode string) {
 	case "task", "task-recovery", "stream-kill", "stream-timeout":
 		wantTasks = 1
 	}
-	if auditedTransport != wantReports || auditedTasks != wantTasks || auditedPosts != posts.Load() || auditedGrants != wantGrants || auditedDeliveries != delivered.Load() {
+	if auditedTransport != wantReports || auditedTasks != wantTasks || auditedIntents != wantIntents || auditedGrants != wantGrants || auditedDeliveries != delivered.Load() {
 		t.Fatal("operator history and fixture counts disagree")
 	}
 	if mode == "parent-kill" {
