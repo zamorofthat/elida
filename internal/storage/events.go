@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"elida/internal/policy"
+	"elida/internal/session"
 )
 
 // EventType defines the type of event
@@ -50,14 +51,15 @@ type SessionStartedData struct {
 
 // SessionEndedData contains data for session_ended events
 type SessionEndedData struct {
-	State        string `json:"state"`
-	DurationMs   int64  `json:"duration_ms"`
-	RequestCount int    `json:"request_count"`
-	BytesIn      int64  `json:"bytes_in"`
-	BytesOut     int64  `json:"bytes_out"`
-	TokensIn     int64  `json:"tokens_in,omitempty"`
-	TokensOut    int64  `json:"tokens_out,omitempty"`
-	ToolCalls    int    `json:"tool_calls,omitempty"`
+	A2A          *session.A2ALink `json:"a2a,omitempty"`
+	State        string           `json:"state"`
+	DurationMs   int64            `json:"duration_ms"`
+	RequestCount int              `json:"request_count"`
+	BytesIn      int64            `json:"bytes_in"`
+	BytesOut     int64            `json:"bytes_out"`
+	TokensIn     int64            `json:"tokens_in,omitempty"`
+	TokensOut    int64            `json:"tokens_out,omitempty"`
+	ToolCalls    int              `json:"tool_calls,omitempty"`
 }
 
 // ViolationDetectedData contains data for violation_detected events

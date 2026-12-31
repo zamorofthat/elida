@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"elida/internal/a2a"
+	"elida/internal/mcpcatalog"
 	"elida/internal/session"
 )
 
@@ -53,6 +55,25 @@ func NewRead(job string, node session.NodeID, turn, call string) Operation {
 	}
 }
 
+// NewMCPRead never falls back to an unbound local read.
+func NewMCPRead(job string, node session.NodeID, turn, call string, binding mcpcatalog.Binding) Operation {
+	if !binding.Valid() {
+		return Operation{}
+	}
+	op := NewRead(job, node, turn, call)
+	op.MCP = binding
+	return op
+}
+
+func NewA2ARead(job string, node session.NodeID, turn, call string, route a2a.CatalogRoute) Operation {
+	if !route.Valid() {
+		return Operation{}
+	}
+	op := NewRead(job, node, turn, call)
+	op.A2A = route
+	return op
+}
+
 func NewDraft(job string, node session.NodeID, turn, call string) Operation {
 	return Operation{
 		ToolBinding: session.ToolBinding{JobID: job, NodeID: node, TurnID: turn, CallID: call, OperationID: job + "." + rand.Text()},
@@ -63,7 +84,10 @@ func NewDraft(job string, node session.NodeID, turn, call string) Operation {
 func (o Operation) Valid() bool {
 	read := o.Tool == "catalog.read" && o.Target == "catalog" && o.Arguments == (Arguments{ID: "dependency-01"})
 	draft := o.Tool == "draft.create" && o.Target == "local-drafts" && o.Arguments == (Arguments{Template: "dependency-review-v1", Target: "local-drafts"})
-	return (read || draft) && o.Version == 1 && o.Schema == 1 &&
+	if !o.A2A.IsZero() && (!read || !o.MCP.IsZero() || !o.A2A.Valid()) {
+		return false
+	}
+	return (read || draft) && (o.MCP.IsZero() || read && o.MCP.Valid()) && o.Version == 1 && o.Schema == 1 &&
 		BelongsTo(o.OperationID, o.JobID) && opaque.MatchString(string(o.NodeID)) && opaque.MatchString(o.TurnID) && callPattern.MatchString(o.CallID)
 }
 
@@ -91,9 +115,10 @@ func (q Request) Binding() string {
 }
 
 type Receipt struct {
-	OperationID string `json:"operation_id"`
-	Outcome     string `json:"outcome"`
-	RecordRef   string `json:"record_ref,omitempty"`
+	DeliveryWithheld bool   `json:"delivery_withheld,omitzero"`
+	OperationID      string `json:"operation_id"`
+	Outcome          string `json:"outcome"`
+	RecordRef        string `json:"record_ref,omitempty"`
 }
 
 // Reject extra members even when their value is empty or null. The two
