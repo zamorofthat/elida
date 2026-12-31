@@ -81,8 +81,9 @@ func (m *mcpReader) dispatch(ctx context.Context, r *Runner, op toolauth.Operati
 		}
 		return receipt, ErrMCPToolFailed
 	}
-	if ctx.Err() != nil {
-		receipt.DeliveryWithheld = true
+	if !receipt.DeliveryWithheld {
+		q := session.MCPDelivery{OperationID: op.OperationID, NodeID: op.NodeID, MCP: op.MCP}
+		receipt.DeliveryWithheld = r.request(ctx, "/v1/tool-operations/mcp-deliver", q, nil, "") != nil || ctx.Err() != nil
 	}
 	if !receipt.DeliveryWithheld {
 		m.deliver(result.Status)

@@ -122,8 +122,11 @@ On Linux and macOS, a trusted Go host can open a managed reader with `toolrunner
 1. Reserve the exact inference body with `Runner.Reserve`. Only use a complete, validated proposal from the winning reply. ELIDA must independently confirm that same turn and call.
 2. Use `Runner.MCPBinding()` and `toolauth.NewMCPRead` to bind the proposal to the live process. Call `Runner.Dispatch`. If it returns a `PendingReview`, retain that handle privately. Only an independent approval can allow `Retry` to send the same operation.
 3. A fresh allow permits one attempt before the grant expires. The read has a separate five-second result budget. The host's `Deliver` callback receives only `available` or `unavailable`. Treat the status as untrusted tool data. Never use it as instructions.
+4. The runner asks ELIDA to authorize delivery once for the same operation, node and MCP process. A worker or ancestor revoked before this check, a policy reload or a missing acknowledgment withholds the result. A later kill cannot recall a handoff that already won the check.
 
-A canceled read can still finish. A confirmed success with unsafe supplementary content or a canceled caller produces a successful receipt with delivery withheld. A confirmed tool error produces a failed receipt. The runner returns `ErrMCPToolFailed` once that receipt is acknowledged. Malformed replies cannot establish either outcome. A missing or invalid reply returns `ErrMCPUnknown`. Investigate the operation ID and never replay the call. If only reporting failed, use `Lookup` and retry `Record` with the original receipt while the job is live.
+Upgrade ELIDA before the managed runner. Older runners skip the delivery check. A new runner with an older listener withholds results when the listener cannot confirm delivery authority.
+
+A canceled read can still finish. A confirmed success with unsafe supplementary content, a canceled caller or denied delivery produces a successful receipt with delivery withheld. A confirmed tool error produces a failed receipt. The runner returns `ErrMCPToolFailed` once that receipt is acknowledged. Malformed replies cannot establish either outcome. A missing or invalid reply returns `ErrMCPUnknown`. Investigate the operation ID and never replay the call. If only reporting failed, use `Lookup` and retry `Record` with the original receipt while the job is live.
 
 #### Run the one-turn host
 

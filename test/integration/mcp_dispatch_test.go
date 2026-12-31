@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,8 +40,11 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		var observer io.Writer = entries
-		if mode == "late" {
+		switch mode {
+		case "late":
 			observer = waitForCancellation{entries}
+		case "hold_reply":
+			observer = io.MultiWriter(entries, replyGate(path+".gate"))
 		}
 		if serveCatalog(os.Stdin, os.Stdout, observer, mode) != nil {
 			os.Exit(1)
@@ -48,6 +52,24 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+type replyGate string
+
+func (g replyGate) Write(b []byte) (int, error) {
+	peer, err := net.DialTimeout("unix", string(g), time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = peer.Close() }()
+	if err = peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return 0, err
+	}
+	var release [1]byte
+	if _, err = io.ReadFull(peer, release[:]); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 // Hold the M0 response until the runner cancels the observed invocation.
@@ -94,6 +116,7 @@ func TestMCPDispatchOnce(t *testing.T) {
 		{"review", catalogReview},
 		{"drop", catalogAllow},
 		{"late", catalogAllow},
+		{"hold_reply", catalogAllow},
 		{"denied", catalogDeny},
 		{"outage", catalogAllow},
 		{"replaced", catalogAllow},
@@ -101,7 +124,12 @@ func TestMCPDispatchOnce(t *testing.T) {
 	} {
 		mode := tc.mode
 		t.Run(mode, func(t *testing.T) {
-			dir := t.TempDir()
+			// Keep the reply gate within the Unix socket path limit on macOS.
+			dir, dirErr := os.MkdirTemp("/tmp", "mcp-")
+			if dirErr != nil {
+				t.Fatal(dirErr)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
 			entries, resource := filepath.Join(dir, "entries"), filepath.Join(dir, "resource")
 			data := []byte(mode + "\n" + entries)
 			if err := os.WriteFile(entries, nil, 0600); err != nil {
@@ -120,7 +148,13 @@ func TestMCPDispatchOnce(t *testing.T) {
 			reg := mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 3, ProtocolVersion: mcpcatalog.ProtocolVersion,
 				SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: binaryPin, ResourceSHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
 			f := newAgentFixtureWithCatalog(t, mode, &reg, tc.access)
-			f.bind(t, "reader", "")
+			if mode == "hold_reply" {
+				f.bind(t, "root", "")
+				f.bind(t, "researcher", "root")
+				f.bind(t, "reader", "researcher")
+			} else {
+				f.bind(t, "reader", "")
+			}
 			var deliveries atomic.Int32
 			cfg := toolrunner.MCPReaderConfig{Socket: f.cfg.AgentControls.Socket, Token: f.token, Job: f.ticket.JobID, Node: f.nodes["reader"],
 				Executable: exe, Resource: resource, Registration: reg, Deliver: func(status string) {
@@ -186,6 +220,9 @@ func TestMCPDispatchOnce(t *testing.T) {
 				checkCalls(0)
 			case "late":
 				checkLateReceipt(t, reader, op, entries)
+				checkCalls(1)
+			case "hold_reply":
+				checkRevokedReply(t, f, reader, op, entries)
 				checkCalls(1)
 			case "outage":
 				f.outage.Store(true)
@@ -257,6 +294,43 @@ func TestMCPDispatchOnce(t *testing.T) {
 	}
 }
 
+// Revoke an ancestor after the peer has entered tools/call and before
+// it returns. The read still needs a receipt even though delivery is denied.
+func checkRevokedReply(t *testing.T, f *agentFixture, reader *toolrunner.Runner, op toolauth.Operation, entries string) {
+	t.Helper()
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: entries + ".gate", Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	if err = listener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	parent := f.current(t, "researcher").ID
+	done := make(chan error, 1)
+	go func() {
+		rec, dispatchErr := reader.Dispatch(t.Context(), op)
+		if dispatchErr == nil && (rec.OperationID != op.OperationID || rec.Outcome != "succeeded" || !rec.DeliveryWithheld) {
+			dispatchErr = errors.New("late result released to revoked branch or receipt lost")
+		}
+		done <- dispatchErr
+	}()
+	peer, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = peer.Close() }()
+	if !f.manager.Kill(parent) {
+		t.Fatal("parent was not live before revocation")
+	}
+	if _, err = peer.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func checkLateReceipt(t *testing.T, reader *toolrunner.Runner, op toolauth.Operation, entries string) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -302,7 +376,7 @@ func checkMCPHistory(t *testing.T, f *agentFixture, op toolauth.Operation, mode 
 	switch mode {
 	case "review", "losing_leg":
 		wantGrant, wantComplete = 1, 1
-	case "late":
+	case "late", "hold_reply":
 		wantGrant, wantComplete, wantWithheld = 1, 1, 1
 	case "drop":
 		wantGrant = 1
