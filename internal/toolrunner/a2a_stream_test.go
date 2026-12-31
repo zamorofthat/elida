@@ -4,11 +4,32 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"elida/internal/toolauth"
 )
+
+func TestA2AStreamLineEndings(t *testing.T) {
+	const started = "data: " + `{"task":{"id":"t","status":{"state":"TASK_STATE_WORKING"}}}`
+	const ended = "data: " + `{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"}}}`
+	for _, sep := range []string{"\r", "\n", "\r\n"} {
+		t.Run(fmt.Sprintf("%q", sep), func(t *testing.T) {
+			wire := started + sep + sep + ended + sep + sep
+			reader := io.MultiReader(iotest.OneByteReader(strings.NewReader(wire)), iotest.ErrReader(errors.New("peer still open")))
+			var count int
+			_, err := catalogStream(t.Context(), reader, "HTTP+JSON", "rpc", func(remoteTask, uint32) error {
+				count++
+				return nil
+			})
+			if !errors.Is(err, ErrA2ATaskObserved) || count != 2 {
+				t.Fatalf("observations %d, error %v", count, err)
+			}
+		})
+	}
+}
 
 func TestA2ATaskStream(t *testing.T) {
 	task := `{"task":{"id":"t","status":{"state":"TASK_STATE_SUBMITTED"}}}`
@@ -31,7 +52,9 @@ func TestA2ATaskStream(t *testing.T) {
 		{"complete", ": comment\n\n" + active + frame(working) + frame(artifact) + frame(done), 3, ErrA2ATaskObserved},
 		{"context-on-artifact", begin + frame(artifact) + frame(done), 3, ErrA2ATaskObserved},
 		{"unknown-field", "junk: payload\n\n" + frame(message), 0, ErrA2AUnknown},
-		{"bare-cr", ":comment\rdata: invalid\n\n" + frame(message), 0, ErrA2AUnknown},
+		{"invalid-data-after-comment", ":comment\rdata: invalid\n\n" + frame(message), 0, ErrA2AUnknown},
+		{"mixed-line-endings", ":comment\rdata: " + message + "\r\n\r", 0, nil},
+		{"split-crlf-is-one", "data: " + message + "\r\n", 0, ErrA2AUnknown},
 		{"multiline-limit", "data: " + strings.Repeat(" ", 9000) + "\ndata: " + strings.Repeat(" ", 9000) + "\n\n", 0, ErrA2AUnknown},
 		{"foreign-snapshot", begin + frame(strings.Replace(task, `"t"`, `"x"`, 1)), 1, ErrA2AUnknown},
 		{"unexpected-snapshot", begin + frame(strings.Replace(task, "SUBMITTED", "WORKING", 1)), 1, ErrA2AUnknown},
