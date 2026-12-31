@@ -2,6 +2,8 @@
 
 ELIDA includes a dedicated `mcp` policy preset that provides runtime security controls for [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server communication. These rules map directly to the [OWASP MCP Top 10](https://owasp.org/www-project-mcp-top-10/) risk categories.
 
+The preset inspects traffic passing through ELIDA. To control whether a tool actually runs, the [managed catalog read pilot](mcp-execution.md) requires a trusted runner with exclusive access to its MCP server.
+
 ## Quick Start
 
 ```yaml
