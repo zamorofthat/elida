@@ -42,7 +42,13 @@ const (
 	sbcWrite = `{"id":"write_call","type":"function","function":{"name":"draft_create","arguments":"{\"template\":\"dependency-review-v1\",\"target\":\"local-drafts\"}"}}`
 )
 
+type policyHold struct {
+	entered, release chan struct{}
+}
+
 type agentFixture struct {
+	hold                                              atomic.Pointer[policyHold]
+	foreign                                           string
 	dir, id, path, token                              string
 	cfg                                               *config.Config
 	proxy                                             *proxy.Proxy
@@ -87,11 +93,27 @@ func newAgentFixtureWithCatalog(t *testing.T, id string, catalog *mcpcatalog.Reg
 
 func newAgentFixtureWithRoutes(t *testing.T, id string, catalog *mcpcatalog.Registration, agent *a2a.CatalogRoute, access catalogPolicy) *agentFixture {
 	t.Helper()
+	return newAgentFixtureAt(t, id, catalog, agent, access, agentDirectory(t))
+}
+
+func agentDirectory(t *testing.T) string {
+	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "sbc-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func newAgentFixtureInDir(t *testing.T, id string, catalog *mcpcatalog.Registration, access catalogPolicy, dir string, afterRead ...string) *agentFixture {
+	t.Helper()
+	return newAgentFixtureAt(t, id, catalog, nil, access, dir, afterRead...)
+}
+
+func newAgentFixtureAt(t *testing.T, id string, catalog *mcpcatalog.Registration, agent *a2a.CatalogRoute, access catalogPolicy, dir string, afterRead ...string) *agentFixture {
+	t.Helper()
+	var err error
 	f := &agentFixture{dir: dir, id: id, token: rand.Text(), path: "/v1/chat/completions", nodes: map[string]session.NodeID{}, runner: map[string]*toolrunner.Runner{}}
 	f.reply.Store("plain")
 	f.history, err = storage.NewSQLiteStore(filepath.Join(dir, "events.db"))
@@ -112,6 +134,14 @@ func newAgentFixtureWithRoutes(t *testing.T, id string, catalog *mcpcatalog.Regi
 	t.Cleanup(func() { _ = f.observer.Close() })
 
 	decision := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hold := f.hold.Swap(nil); hold != nil {
+			close(hold.entered)
+			select {
+			case <-hold.release:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if access == catalogDeny {
 			_, _ = io.WriteString(w, `{"result":{"decision":"deny","revision":"fixture"}}`)
 			return
@@ -148,6 +178,9 @@ func newAgentFixtureWithRoutes(t *testing.T, id string, catalog *mcpcatalog.Regi
 	cfg.WebSocket.Enabled = false
 	cfg.Session.Store = "memory"
 	cfg.Session.Header = "X-Session-ID"
+	if id == "custom_header" || id == "header_mismatch" {
+		cfg.Session.Header = "X-Work-Session"
+	}
 	cfg.Session.Agreement = config.AgreementConfig{Mode: "enforce", FallbackModels: map[string]map[string]string{"dev": {"fallback": "backup"}}}
 	cfg.AgentControls = config.AgentControlsConfig{Mode: "enforce", Socket: filepath.Join(dir, "runner.sock"), Runners: []config.AgentRunner{{Name: "local", Client: "dev", TokenEnv: "ELIDA_SBC_TEST_TOKEN", Operators: []string{"operator"}, Profiles: []string{"supervisor"}}}, ToolPolicy: pdp.Config{Enabled: true, Endpoint: decision.URL}}
 	cfg.Backends = map[string]config.BackendConfig{
@@ -160,6 +193,7 @@ func newAgentFixtureWithRoutes(t *testing.T, id string, catalog *mcpcatalog.Regi
 	if catalog != nil {
 		cfg.AgentControls.Runners[0].Profiles = []string{"reader"}
 		cfg.AgentControls.Runners[0].MCPCatalog = catalog
+		cfg.AgentControls.Runners[0].BackendsAfterCatalogRead = afterRead
 		actor.Profile, actor.MCPCatalog = "reader", *catalog
 	}
 	if agent != nil {
@@ -210,6 +244,10 @@ func newAgentFixtureWithRoutes(t *testing.T, id string, catalog *mcpcatalog.Regi
 		t.Fatal(err)
 	}
 	service := toolauth.Service{ReviewAll: access == catalogReview, Runs: f.runs, Queue: f.queue, Policy: remote, Drafts: f.history, Clients: cfg.AgentControls.LocalDraftClients()}
+	if catalog != nil {
+		f.foreign = rand.Text()
+		tokens["foreign"] = f.foreign
+	}
 	srv, err := runnerapi.Listen(cfg.AgentControls.Socket, service, tokens)
 	if err != nil {
 		t.Fatal(err)
@@ -243,7 +281,7 @@ func (f *agentFixture) model(t *testing.T, backup bool) http.Handler {
 		} else {
 			f.primary.Add(1)
 		}
-		for _, k := range []string{"X-Elida-Agent-Turn", "X-Elida-API-Key", "X-Elida-Approval-ID", "X-Session-ID"} {
+		for _, k := range []string{"X-Elida-Agent-Turn", "X-Elida-API-Key", "X-Elida-Approval-ID", "X-Session-ID", "X-Work-Session"} {
 			if r.Header.Get(k) != "" {
 				t.Error("private header reached provider", k)
 			}
@@ -255,6 +293,9 @@ func (f *agentFixture) model(t *testing.T, backup bool) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if bytes.Contains(body, []byte(catalogPrivateMarker)) || bytes.Contains(body, []byte(f.token)) {
+			t.Error("private runner data reached model input")
+		}
 		if !backup && f.down.Load() {
 			w.WriteHeader(500)
 			_, _ = io.WriteString(w, `{"type":"message","content":[{"type":"tool_use","name":"catalog_read","id":"losing_call","input":{"id":"dependency-01"}}`)
@@ -326,7 +367,7 @@ func (f *agentFixture) request(t *testing.T, role, client, body, turn string) *h
 	t.Helper()
 	req := httptest.NewRequest("POST", f.path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Session-ID", f.ticket.JobID+"."+role)
+	req.Header.Set(f.cfg.Session.Header, f.ticket.JobID+"."+role)
 	for _, key := range f.cfg.Proxy.Auth.Keys {
 		if key.Name == client {
 			req.Header.Set("X-Elida-API-Key", key.Key)
@@ -364,6 +405,9 @@ func (f *agentFixture) attach(t *testing.T, role, parent string, want int) {
 		q.Ticket = f.ticket.Ticket
 	} else {
 		q.Profile = session.ProfileID(role)
+		if role == "sibling" {
+			q.Profile = "reader"
+		}
 		q.ParentID = f.nodes[parent]
 		if q.ParentID == "" {
 			t.Fatal("missing parent", parent)

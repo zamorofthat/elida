@@ -213,7 +213,7 @@ A canceled read can still finish. A confirmed success with unsafe supplementary 
 
 #### Run the one-turn host
 
-Build on Linux or macOS with `go build -o ./bin/elida-mcp-runner ./cmd/elida-mcp-runner`. Register the reader with the named client, `X-Session-ID` and catalog offer above. Provide your own sandbox. Keep the server, catalog, pipes and credentials private from workers.
+Build on Linux or macOS with `go build -o ./bin/elida-mcp-runner ./cmd/elida-mcp-runner`. Register the reader with the named client, configured session header and catalog offer above. Provide your own sandbox. Keep the server, catalog, pipes and credentials private from workers.
 
 Launch without arguments for each subsequent turn. Send two newline-terminated JSON objects over private stdin.
 
@@ -224,12 +224,15 @@ Launch without arguments for each subsequent turn. Send two newline-terminated J
 {
   "runner_socket": "/run/elida/runner.sock", "runner_token": "<private runner token>",
   "job_id": "<job>", "node_id": "<reader>", "session_id": "<original ID without client prefix>",
+  "session_header": "X-Session-ID",
   "proxy_port": 8421, "proxy_key": "<named client key>", "proxy_tls": {},
   "path": "/v1/chat/completions",
   "executable": "/opt/catalog/server", "resource": "/opt/catalog/data",
   "revision": 1, "binary_sha256": "<lowercase digest>", "resource_sha256": "<lowercase digest>"
 }
 ```
+
+Set `session_header` to the proxy’s `session.header` when using a custom name such as `X-Work-Session`. Omit it to use `X-Session-ID`. The host sends the registered ID in that header alone. Use a dedicated header. Empty names, invalid HTTP field names and collisions with authentication, routing, approval or transport fields stop the host before discovery. The host reserves `anthropic-version` and `anthropic-beta` and sends `anthropic-version: 2023-06-01` only for `/v1/messages`.
 
 `proxy_tls` verifies 127.0.0.1 against system roots. Set `server_name` inside it to verify another certificate name or `ca_pem` to replace system roots. The connection stays on loopback. Omit `proxy_tls` only for HTTP. TLS errors stop the turn.
 
@@ -316,6 +319,8 @@ Run `go test -race -run '^TestSessionDLP' ./internal/config ./internal/session .
 
 Keep `agent_controls.mode` off on existing installations until you choose to enroll a runner. Ordinary HTTP clients keep their configured inference and tool policies. The pilot's one-call limit applies only to runner dispatch. Clients outside the pilot can continue sending multiple tool calls and returning tool results. Reserve the `ar_` session prefix and `X-Elida-Agent-Turn` header for the runner. Enabling enforcement changes instance-wide requirements, including disabling WebSocket. Use a separate instance if those settings would disrupt other clients.
 
+For the managed read-only runner, follow [Qualify a managed MCP catalog read](mcp-execution.md) before enabling a site.
+
 ### Before enabling writes
 
 1. Run the commands below on the target host and follow the [Dex and OPA procedure](enterprise-controls.md#validate-with-dex-and-open-policy-agent). Require every [acceptance case](../test/integration/testdata/agent-controls/sbc-cases.json) and all cancellation tests in each repetition, with no skips. Compare the actual invocations, receipts and database rows. Ordinary clients must still pass streaming, parallel call, tool-result and existing policy checks.
@@ -329,7 +334,27 @@ go test -race -count=10 -v ./test/integration -run '^TestAgentControls'
 go test ./internal/toolrunner -run '^$' -bench '^BenchmarkReviewedDraft$' -benchtime=100x
 ```
 
-The local fixtures use synthetic providers. The operator identity enters at the authenticated control-plane boundary. The worker test runs a separate copy of the test executable with no runner token. On macOS it uses a Seatbelt profile denying access to the private directory and outbound connections. On Linux it synchronizes a seccomp filter across threads to deny the probe's file opens and connection attempts. The parent checks the live resources first. The child must report OS permission errors on all four probes. A missing file, connection refusal or unavailable sandbox fails the test. These checks cover the specified probes only. Production containment requires its own deployment controls.
+### Verify managed worker egress
+
+ELIDA can enforce policy only on traffic it receives. For this pilot the trusted runner holds the named client key and submits requests through ELIDA. The worker has no network access. A managed CLI with its own network access needs separate endpoint and network rules. Inventory unmanaged laptops, extensions and workloads separately.
+
+| Owner | Deployment requirement |
+|---|---|
+| Endpoint administrator | Isolate workers and their children from the trusted runner. Prevent access to provider keys, inherited connections, proxy settings and the runner socket. |
+| Network administrator | Deny worker egress. For a managed client that connects to ELIDA directly, allow only the approved inference listener and required infrastructure. Check alternate relays, IPv4 and IPv6. Restrict ELIDA upstreams to approved providers or gateways. |
+| Operator | Correlate client identity, session, destination, policy decision and timestamps with independent network and destination logs. Exclude secrets and request content. |
+
+Before rollout, use synthetic data and instrumented test destinations. Confirm the provider and an unapproved relay are reachable from a trusted test host. Record the baseline counts. Send one approved request through ELIDA and verify one additional provider request. From the restricted worker try each destination directly. Require an explicit denial for each and zero additional requests at both destinations. Repeat after network or endpoint policy changes. If evidence is missing, keep the worker isolated and investigate.
+
+For an urgent request that policy allows subject to [human review](enterprise-controls.md#human-review), keep the network rules in force. Require an independent approver, record the incident reference and retry the exact request through ELIDA before expiry. Match the requested, reviewed and consumed log entries by `approval_id` and confirm one delivery. Test a changed request, replay and expiry with zero additional deliveries. A denial still wins. If the proxy is unavailable, stop the job.
+
+The [`private_store` case](../test/integration/testdata/agent-controls/sbc-cases.json) in `TestAgentControls` uses loopback destinations. The parent registers the job tree through ELIDA and checks the relay separately. The child runs without the runner token under macOS Seatbelt or a Linux seccomp filter synchronized across threads. It must get OS permission errors for the credential, draft file, runner socket, provider and relay. The parent checks both HTTP request counts. These probes cover the test process only. Verify production endpoint and network controls independently.
+
+Run the approval checks separately. They cover request binding, replay, policy changes, replica selection and expiry.
+
+```sh
+go test -race -count=1 -run '^(TestGovernedAdmission|TestGovernedApprovalBindsSelectedReplica|TestReviewBoundOnce|TestDenyExpiryAndCapacity)$' ./internal/proxy ./internal/approval
+```
 
 ### Expected branch behavior
 

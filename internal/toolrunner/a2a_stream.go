@@ -17,27 +17,55 @@ const (
 	maxStreamEvents = 64
 )
 
+type sseLines struct {
+	reader  *bufio.Reader
+	line    []byte
+	total   int
+	afterCR bool
+}
+
+// A CR ends the line immediately. Consume an optional LF on the next read
+// so a CR-only peer need not send another byte before we process the event.
+func (s *sseLines) next() ([]byte, error) {
+	s.line = s.line[:0]
+	for {
+		b, err := s.reader.ReadByte()
+		if err != nil {
+			if err == io.EOF && len(s.line) != 0 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		s.total++
+		if s.total > maxStreamBytes {
+			return nil, ErrA2AUnknown
+		}
+		if s.afterCR && b == '\n' {
+			s.afterCR = false
+			continue
+		}
+		s.afterCR = b == '\r'
+		if s.afterCR || b == '\n' {
+			return s.line, nil
+		}
+		s.line = append(s.line, b)
+	}
+}
+
 // Read only complete SSE events. EOF cannot terminate a partial frame.
 // Never reconnect or resubmit a message to recover a missing observation.
 func catalogStream(ctx context.Context, body io.Reader, binding, id string, record func(remoteTask, uint32) error) (catalogResult, error) {
-	// A wire line includes framing and may be a comment with no payload.
-	reader := bufio.NewReaderSize(io.LimitReader(body, maxStreamBytes+1), maxStreamBytes)
-	var total int
+	lines := sseLines{reader: bufio.NewReader(io.LimitReader(body, maxStreamBytes+1))}
 	var data []byte
 	var first catalogResult
 	var events int
 	var number uint32
 	for {
-		wire, err := reader.ReadSlice('\n')
-		if err == io.EOF && len(wire) == 0 && len(data) == 0 && first.status != "" && ctx.Err() == nil {
+		line, err := lines.next()
+		if err == io.EOF && len(data) == 0 && first.status != "" && ctx.Err() == nil {
 			return first, nil
 		}
-		total += len(wire)
-		if err != nil || total > maxStreamBytes || ctx.Err() != nil {
-			return catalogResult{}, ErrA2AUnknown
-		}
-		line := bytes.TrimSuffix(wire[:len(wire)-1], []byte("\r"))
-		if bytes.IndexByte(line, '\r') >= 0 {
+		if err != nil || ctx.Err() != nil {
 			return catalogResult{}, ErrA2AUnknown
 		}
 		if len(line) != 0 {
