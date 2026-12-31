@@ -10,6 +10,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"elida/internal/a2a"
 	"elida/internal/approval"
 	"elida/internal/mcpcatalog"
 	"elida/internal/pdp"
@@ -24,6 +25,7 @@ type AgentControlsConfig struct {
 }
 
 type AgentRunner struct {
+	A2ACatalog               *a2a.CatalogRoute        `yaml:"a2a_catalog,omitempty" json:"a2a_catalog,omitempty"`
 	BackendsAfterCatalogRead []string                 `yaml:"backends_after_catalog_read,omitempty" json:"backends_after_catalog_read,omitempty"`
 	MCPCatalog               *mcpcatalog.Registration `yaml:"mcp_catalog,omitempty" json:"mcp_catalog,omitempty"`
 	Name                     string                   `yaml:"name"`
@@ -31,6 +33,18 @@ type AgentRunner struct {
 	TokenEnv                 string                   `yaml:"token_env"`
 	Operators                []string                 `yaml:"operators"`
 	Profiles                 []string                 `yaml:"profiles"`
+}
+
+// LocalDraftClients excludes managed readers even when a runner reuses a
+// previous local writer's name and client after a restart.
+func (c AgentControlsConfig) LocalDraftClients() map[string]string {
+	clients := make(map[string]string)
+	for _, r := range c.Runners {
+		if r.MCPCatalog == nil && r.A2ACatalog == nil {
+			clients[r.Name] = r.Client
+		}
+	}
+	return clients
 }
 
 // Reject unknown catalog settings instead of silently accepting a path or
@@ -48,6 +62,23 @@ func (r *AgentRunner) UnmarshalYAML(n *yaml.Node) error {
 	}
 	for key := range fieldsByName {
 		switch key {
+		case "a2a_catalog":
+			pin := fieldsByName[key]
+			if pin.Kind != yaml.MappingNode || r.A2ACatalog == nil || len(pin.Content) != 6 {
+				return errors.New("expected an A2A catalog route")
+			}
+			for i := 0; i < len(pin.Content); i += 2 {
+				name, value := pin.Content[i].Value, pin.Content[i+1]
+				if name != "agent_id" && name != "policy_sha256" && name != "expires_at" {
+					return errors.New("unknown A2A catalog setting")
+				}
+				if name == "expires_at" && value.Tag == "!!timestamp" {
+					continue
+				}
+				if value.Tag != "!!str" {
+					return errors.New("invalid A2A catalog value")
+				}
+			}
 		case "backends_after_catalog_read":
 			list := fieldsByName[key]
 			if list.Kind != yaml.SequenceNode || len(list.Content) == 0 {
@@ -111,6 +142,11 @@ func (c *Config) validateAgentControls(tokens map[string]string) error {
 					return errors.New("backends_after_catalog_read requires distinct configured backend names")
 				}
 				seen[name] = true
+			}
+		}
+		if a := runner.A2ACatalog; a != nil {
+			if cfg.Mode != "enforce" || !a.Valid() || runner.MCPCatalog != nil || len(runner.Profiles) != 1 || runner.Profiles[0] != "reader" || len(runner.BackendsAfterCatalogRead) == 0 {
+				return errors.New("A2A catalog requires a dedicated pinned reader in enforce mode with backends_after_catalog_read")
 			}
 		}
 		if r := runner.MCPCatalog; r != nil {

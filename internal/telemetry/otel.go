@@ -1029,6 +1029,7 @@ type CapturedRequest struct {
 
 // SessionRecord contains all data for telemetry export
 type SessionRecord struct {
+	A2A          *session.A2ALink
 	SessionID    string
 	State        string
 	Backend      string
@@ -1179,6 +1180,16 @@ func (p *Provider) ExportSessionRecord(ctx context.Context, record SessionRecord
 		attribute.String(AttrViolationSeverity, maxSeverity),
 		attribute.StringSlice(AttrViolationActions, actions),
 		attribute.Int(AttrCaptureCount, record.CaptureCount),
+	}
+	if link := record.A2A; link.Valid() {
+		attrs = append(attrs,
+			attribute.String("a2a.run_ref", link.RunRef),
+			attribute.String("a2a.node_ref", link.NodeRef),
+			attribute.String("a2a.policy_sha256", link.PolicySHA256),
+		)
+		if link.ParentRef != "" {
+			attrs = append(attrs, attribute.String("a2a.parent_ref", link.ParentRef))
+		}
 	}
 	if record.SDRRootHash != "" {
 		attrs = append(attrs,
