@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/json/v2"
 	"errors"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"elida/internal/approval"
 	"elida/internal/mcpcatalog"
 	"elida/internal/session"
 	"elida/internal/toolauth"
@@ -16,6 +18,34 @@ import (
 func readerRegistration() mcpcatalog.Registration {
 	return mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 7, ProtocolVersion: mcpcatalog.ProtocolVersion,
 		SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: strings.Repeat("a", 64), ResourceSHA256: strings.Repeat("b", 64)}
+}
+
+func TestMCPDeliveryClaim(t *testing.T) {
+	f := reviewWithCatalog(t, false, readerRegistration())
+	if w := f.attempt(f.op); w.Code != 200 {
+		t.Fatalf("missing grant %d", w.Code)
+	}
+	q := session.MCPDelivery{OperationID: f.op.OperationID, NodeID: f.op.NodeID, MCP: f.op.MCP}
+	body, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(data []byte, withApproval bool, want int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/v1/tool-operations/mcp-deliver", bytes.NewReader(data))
+		if withApproval {
+			req.Header.Set(approval.Header, rand.Text())
+		}
+		w := httptest.NewRecorder()
+		handle(w, req, f.service, "local-runner")
+		if w.Code != want {
+			t.Fatalf("delivery status %d, want %d", w.Code, want)
+		}
+	}
+	check([]byte("{}"), false, 400)
+	check(body, true, 400)
+	check(body, false, 204)
+	check(body, false, 403)
 }
 
 func TestMCPRefusalBeforeIntent(t *testing.T) {
