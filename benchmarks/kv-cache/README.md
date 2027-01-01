@@ -157,12 +157,19 @@ lab-only key in its process arguments. Never substitute production credentials.
 ```sh
 cd benchmarks/kv-cache
 export AP="$(mktemp -d)"
-uv venv --python 3.12 "$AP/venv"
-uv pip install --python "$AP/venv/bin/python" ./aiperf-adapter
+UV_PROJECT_ENVIRONMENT="$AP/venv" uv sync --project aiperf-adapter --python 3.12 --locked --no-editable
 go build -tags kv_events,kv_diagnostics -o "$AP/elida" ../../cmd/elida
 go build -tags kv_events -o "$AP/fixture" fixture.go
 PYTHONPATH="$PWD" "$AP/venv/bin/python" -B aiperf-adapter/check.py
 ```
+
+Rebuild any existing replay environment from scratch. AIPerf and Kaleido
+depend on [orjson](https://kb.cert.org/vuls/id/691395). The locked uv project
+excludes that distribution and uses [Trail of Bits’ meteorjson](https://pypi.org/project/meteorjson/)
+for their `import orjson` calls. A plain pip install of the plugin skips the
+replay dependencies and cannot enforce the exclusion. Both replay checks
+reject an installed upstream copy even if the compatibility module hides it.
+Revisit the replacement before its maintenance window ends on May 31, 2027.
 
 The check prints aggregate JSON for 32 four-turn sessions under four profiles.
 It compares response-paced and fixed-schedule prefix routing, forces the

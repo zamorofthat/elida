@@ -9,10 +9,12 @@ from types import SimpleNamespace
 import aiperf_replay
 import diagnostics
 import lab
+import pair_build
 
 ap = Path(os.environ["AP"]).resolve()
 if not __debug__:
     raise RuntimeError("Run with assertions enabled")
+pair_build.check_adapter(ap, pair_build.AIPERF_VERSION)
 args = SimpleNamespace(smoke=True, bin_dir=ap)
 workload = lab.agents(32, 4)
 plan = diagnostics.schedule(workload, 32, 200)

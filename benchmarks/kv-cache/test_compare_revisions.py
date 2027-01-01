@@ -128,6 +128,56 @@ class Runner(unittest.TestCase):
             with self.subTest(field=list(change)), self.assertRaises(ValueError):
                 c.require_preflight(bad, 160, "here", self.manifest)
 
+    def test_replay_lock_excludes_upstream_orjson(self):
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            self.skipTest("The optional replay environment requires Python 3.11+")
+
+        project = c.build.ADAPTER.parent
+        config = tomllib.loads((project / "pyproject.toml").read_text())
+        lock = tomllib.loads((project / "uv.lock").read_text())
+        self.assertIn("orjson", config["tool"]["uv"]["exclude-dependencies"])
+        packages = {p["name"]: p["version"] for p in lock["package"]}
+        self.assertNotIn("orjson", packages)
+        self.assertIn("meteorjson", packages)
+        self.assertIn("meteorjson-orjson", packages)
+        self.assertEqual(packages["aiperf"], c.build.AIPERF_VERSION)
+
+    def test_replay_rejects_unsafe_json(self):
+        import shutil
+        import subprocess
+        import venv
+        from pathlib import Path
+
+        # Exercise the interpreter used by the driver without installing AIPerf.
+        env = self.folder / "venv"
+        venv.EnvBuilder(with_pip=False).create(env)
+        site = Path(subprocess.check_output(
+            [env / "bin/python", "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True).strip())
+        shutil.copytree(c.build.ADAPTER, site / "elida_replay")
+
+        def package(name, version):
+            info = site / f"{name}-{version}.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n")
+
+        package("aiperf", "0.15.0")
+        (site / "meteorjson.py").touch()
+        shim = site / "orjson.py"
+        alias = "import sys, meteorjson\nsys.modules[__name__] = meteorjson\n"
+        shim.write_text(alias)
+        c.build.check_adapter(self.folder, "0.15.0")
+
+        shim.write_text("")
+        with self.subTest("wrong module"), self.assertRaises(ValueError):
+            c.build.check_adapter(self.folder, "0.15.0")
+        shim.write_text(alias)
+        package("orjson", "3.11.9")
+        with self.subTest("shim masking an installed orjson"), self.assertRaises(ValueError):
+            c.build.check_adapter(self.folder, "0.15.0")
+
     def test_installed_adapter_drift(self):
         import shutil
         from unittest.mock import patch
