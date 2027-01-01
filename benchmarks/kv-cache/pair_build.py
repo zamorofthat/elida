@@ -27,15 +27,18 @@ def marker(label):
     return "kv-lab-" + label + "-" + REVISIONS[label]
 
 
+AIPERF_VERSION = "0.15.0"
 ADAPTER = lab.HERE / "aiperf-adapter" / "elida_replay"
 ADAPTER_FILES = ("__init__.py", "loader.py", "plugins.yaml")
 
 
 def check_adapter(ap, version):
-    query = ("from importlib.metadata import version; from importlib.util import find_spec; "
-             "print(version('aiperf')); print(find_spec('elida_replay').submodule_search_locations[0])")
-    actual, folder = subprocess.check_output(
-        [ap/"venv/bin/python", "-I", "-c", query], text=True).splitlines()
+    try:
+        actual, folder = subprocess.check_output(
+            [ap / "venv/bin/python", "-I", "-B", ADAPTER.parent / "probe.py"],
+            text=True, stderr=subprocess.PIPE).splitlines()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("rebuild the AIPerf environment with uv sync --locked") from exc
     if actual != version or any(sha(Path(folder)/f) != sha(ADAPTER/f) for f in ADAPTER_FILES):
         raise ValueError("reinstall the pinned AIPerf adapter")
 
@@ -43,7 +46,8 @@ def check_adapter(ap, version):
 def inputs(smoke):
     files = [lab.HERE / name for name in ("lab.py", "diagnostics.py", "compare_revisions.py",
              "pair_build.py", "aiperf_replay.py", "docker-compose.yml", "fixture.go",
-             "aiperf-adapter/pyproject.toml", "../../scripts/kv_bench.py")]
+             "aiperf-adapter/pyproject.toml", "aiperf-adapter/uv.lock",
+             "aiperf-adapter/probe.py", "../../scripts/kv_bench.py")]
     files.extend(ADAPTER/f for f in ADAPTER_FILES)
     files.extend(sorted((lab.HERE / "configs").glob("*.yaml")))
     harness = hashlib.sha256("".join(map(sha, files)).encode()).hexdigest()
@@ -51,7 +55,7 @@ def inputs(smoke):
         raise ValueError("unexpected workload")
     return dict(kind="smoke" if smoke else "gpu", harness_sha256=harness, workload_sha256=WORKLOAD,
                 model=MODEL, snapshot=SNAPSHOT, image=IMAGE, go="go1.27.5", cgo=0, tags=TAGS,
-                aiperf="0.15.0", native=platform.python_version())
+                aiperf=AIPERF_VERSION, native=platform.python_version())
 
 
 def check_binaries(folder, builds):
