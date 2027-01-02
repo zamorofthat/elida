@@ -25,6 +25,13 @@ updates:
       - dependencies
       - go
     groups:
+      # Dependabot uses the first matching group. Keep the inference stack
+      # together for real-model parity checks, separate from routine Go bumps.
+      go-inference:
+        patterns:
+          - "github.com/gomlx/*"
+          - "github.com/knights-analytics/*"
+          - "github.com/microsoft/onnxruntime/go"
       go-dependencies:
         patterns:
           - "*"

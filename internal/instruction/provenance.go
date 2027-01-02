@@ -255,6 +255,10 @@ func (t *Tracker) retained() int {
 
 // MarkCauses records which instruction files the given tool calls name.
 func (r *Registry) MarkCauses(sessionID string, calls []ToolUse) {
+	if r.isPrivate(sessionID) {
+		r.privateTracker.MarkCauses(sessionID, calls)
+		return
+	}
 	r.tracker.MarkCauses(sessionID, calls)
 }
 
@@ -265,7 +269,22 @@ func (r *Registry) MarkCauses(sessionID string, calls []ToolUse) {
 // change (scored, unscored or suppressed) go to the async worker, and a full
 // queue drops them.
 func (r *Registry) Observe(sessionID string, identified bool, file *InstructionFile, result ScanResult) Observation {
-	obs, row := r.tracker.Observe(sessionID, identified, file, result)
+	private := r.isPrivate(sessionID)
+	tracker := r.tracker
+	if private {
+		tracker = r.privateTracker
+		if file != nil && tracked(file.SourcePath) {
+			// The extractor's path slices the original instruction text.
+			local := *file
+			local.SourcePath = strings.Clone(file.SourcePath)
+			file = &local
+		}
+	}
+	obs, row := tracker.Observe(sessionID, identified, file, result)
+	if private {
+		row = nil
+		obs.Path, obs.CauseTool = "", ""
+	}
 	if r.store == nil {
 		return obs
 	}
@@ -282,6 +301,7 @@ func (r *Registry) Observe(sessionID string, identified bool, file *InstructionF
 // Registry has it off; version rows are written either way.
 func (r *Registry) SetChangedSinceLastSeen(on bool) {
 	r.tracker.setSinceLastSeen(on)
+	r.privateTracker.setSinceLastSeen(on)
 }
 
 // LoadPathVersions reads the persisted version record into the tracker, so a
@@ -1091,9 +1111,16 @@ type Stats struct {
 
 // Stats returns the current counters. It holds only counts.
 func (r *Registry) Stats() Stats {
-	t := r.tracker
+	var st Stats
+	r.tracker.addStats(&st)
+	r.privateTracker.addStats(&st)
+	return st
+}
+
+func (t *Tracker) addStats(st *Stats) {
 	t.mu.Lock()
-	st := Stats{TrackedPaths: len(t.paths), ChangedSinceLastSeen: t.sinceLastSeen}
+	st.TrackedPaths += len(t.paths)
+	st.ChangedSinceLastSeen = t.sinceLastSeen
 	for _, el := range t.sessions {
 		s := sessionOf(el)
 		if s == nil {
@@ -1107,6 +1134,6 @@ func (r *Registry) Stats() Stats {
 		}
 	}
 	t.mu.Unlock()
-	st.Changes, st.SuppressedFindings = t.changes.Load(), t.suppressed.Load()
-	return st
+	st.Changes += t.changes.Load()
+	st.SuppressedFindings += t.suppressed.Load()
 }

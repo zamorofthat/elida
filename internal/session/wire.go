@@ -25,22 +25,28 @@ import (
 // replica still decodes. A replica that predates this format drops the newer
 // keys when it rewrites a session: upgrade replicas together.
 type sessionData struct {
-	ID           string            `json:"id"`
-	State        State             `json:"state"`
-	StartTime    time.Time         `json:"start_time"`
-	LastActivity time.Time         `json:"last_activity"`
-	EndTime      *time.Time        `json:"end_time,omitempty"`
-	RequestCount int               `json:"request_count"`
-	BytesIn      int64             `json:"bytes_in"`
-	BytesOut     int64             `json:"bytes_out"`
-	Backend      string            `json:"backend"`
-	ClientAddr   string            `json:"client_addr"`
-	Metadata     map[string]string `json:"metadata,omitempty"`
+	LastTermsFinding *TermsFinding     `json:"last_terms_finding,omitempty"`
+	Agreement        *Agreement        `json:"agreement,omitempty"`
+	ID               string            `json:"id"`
+	State            State             `json:"state"`
+	StartTime        time.Time         `json:"start_time"`
+	LastActivity     time.Time         `json:"last_activity"`
+	EndTime          *time.Time        `json:"end_time,omitempty"`
+	RequestCount     int               `json:"request_count"`
+	BytesIn          int64             `json:"bytes_in"`
+	BytesOut         int64             `json:"bytes_out"`
+	Backend          string            `json:"backend"`
+	ClientAddr       string            `json:"client_addr"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
 
 	BackendsUsed map[string]int `json:"backends_used,omitempty"`
 	Terminated   bool           `json:"terminated,omitempty"`
 
-	// The block the kill asked for; empty: the configured one.
+	// Redis increments this on a committed resume. A stale read must
+	// never reopen a closed channel for the same active period.
+	ResumeCount uint64 `json:"resume_count,omitempty"`
+
+	// Effective block at kill time. Older records may omit the default.
 	KillBlockMode     KillBlockMode `json:"kill_block_mode,omitempty"`
 	KillBlockDuration time.Duration `json:"kill_block_duration,omitempty"`
 
@@ -49,9 +55,12 @@ type sessionData struct {
 	TextFrames   int64 `json:"text_frames,omitempty"`
 	BinaryFrames int64 `json:"binary_frames,omitempty"`
 
-	TokensIn        int64          `json:"tokens_in,omitempty"`
-	TokensOut       int64          `json:"tokens_out,omitempty"`
-	TokensCached    int64          `json:"tokens_cached,omitempty"`
+	TokensIn     int64 `json:"tokens_in,omitempty"`
+	TokensOut    int64 `json:"tokens_out,omitempty"`
+	TokensCached int64 `json:"tokens_cached,omitempty"`
+
+	CacheByBackend map[string]CacheStats `json:"cache_by_backend,omitempty"`
+
 	ToolCalls       int            `json:"tool_calls,omitempty"`
 	ToolCallCounts  map[string]int `json:"tool_call_counts,omitempty"`
 	ToolCallHistory []toolCallWire `json:"tool_call_history,omitempty"`
@@ -112,6 +121,7 @@ func sessionToData(sess *Session) *sessionData {
 		Metadata:          maps.Clone(sess.Metadata),
 		BackendsUsed:      maps.Clone(sess.BackendsUsed),
 		Terminated:        sess.Terminated,
+		ResumeCount:       sess.resumeCount,
 		KillBlockMode:     sess.KillBlockMode,
 		KillBlockDuration: sess.KillBlockDuration,
 		IsWebSocket:       sess.IsWebSocket,
@@ -121,6 +131,7 @@ func sessionToData(sess *Session) *sessionData {
 		TokensIn:          sess.TokensIn,
 		TokensOut:         sess.TokensOut,
 		TokensCached:      sess.TokensCached,
+		CacheByBackend:    maps.Clone(sess.CacheByBackend),
 		ToolCalls:         sess.ToolCalls,
 		ToolCallCounts:    maps.Clone(sess.ToolCallCounts),
 		FailedBackends:    slices.Clone(sess.FailedBackends),
@@ -129,6 +140,9 @@ func sessionToData(sess *Session) *sessionData {
 		PromptSampleTokens: sess.PromptSampleTokens,
 		PromptSampleBytes:  sess.PromptSampleBytes,
 
+		LastTermsFinding: sess.LastTermsFinding.clone(),
+
+		Agreement:          sess.Agreement.clone(),
 		FailoverEvents:     slices.Clone(sess.FailoverEvents),
 		TranslationDropped: maps.Clone(sess.TranslationDropped),
 		SemanticShadow:     slices.Clone(sess.SemanticShadow),
@@ -157,6 +171,7 @@ func sessionToData(sess *Session) *sessionData {
 // first (keep the head), the tool history is oldest first (keep the tail).
 func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 	sess := &Session{
+		saved:             accountingBaseline(sd),
 		ID:                sd.ID,
 		State:             sd.State,
 		StartTime:         sd.StartTime,
@@ -170,6 +185,7 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 		Metadata:          sd.Metadata,
 		BackendsUsed:      sd.BackendsUsed,
 		Terminated:        sd.Terminated,
+		resumeCount:       sd.ResumeCount,
 		KillBlockMode:     sd.KillBlockMode,
 		KillBlockDuration: sd.KillBlockDuration,
 		IsWebSocket:       sd.IsWebSocket,
@@ -180,6 +196,7 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 		TokensIn:          sd.TokensIn,
 		TokensOut:         sd.TokensOut,
 		TokensCached:      sd.TokensCached,
+		CacheByBackend:    maps.Clone(sd.CacheByBackend),
 		ToolCalls:         sd.ToolCalls,
 		ToolCallCounts:    sd.ToolCallCounts,
 		FailedBackends:    sd.FailedBackends,
@@ -188,6 +205,9 @@ func newSessionFromData(sd *sessionData, killChan chan struct{}) *Session {
 		PromptSampleTokens: sd.PromptSampleTokens,
 		PromptSampleBytes:  sd.PromptSampleBytes,
 
+		LastTermsFinding: sd.LastTermsFinding.clone(),
+
+		Agreement:          sd.Agreement.clone(),
 		FailoverEvents:     sd.FailoverEvents,
 		TranslationDropped: sd.TranslationDropped,
 		SemanticShadow:     clampHead(sd.SemanticShadow, MaxSemanticShadow),

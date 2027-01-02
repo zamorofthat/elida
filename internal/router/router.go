@@ -18,6 +18,7 @@ import (
 
 // Backend represents a configured backend with its routing rules
 type Backend struct {
+	kvGroup string
 	Name    string
 	URL     *url.URL
 	WSURL   *url.URL // Derived WebSocket URL: ws:// or wss://
@@ -35,6 +36,15 @@ type Backend struct {
 	// limit from; "" = max_tokens.
 	MaxTokensField string
 	Transport      *http.Transport
+}
+
+// SessionScope keeps an implicit session stable when a KV group can
+// serve successive turns on different replicas.
+func (b *Backend) SessionScope(kv bool) string {
+	if kv && b.kvGroup != "" {
+		return "kv-group:" + b.kvGroup
+	}
+	return b.Name
 }
 
 // Router handles routing requests to multiple backends
@@ -75,6 +85,7 @@ func NewRouter(backends map[string]config.BackendConfig, routing config.RoutingC
 		wsURL := deriveWebSocketURL(backendURL)
 
 		backend := &Backend{
+			kvGroup: bcfg.KVGroup,
 			Name:    name,
 			URL:     backendURL,
 			WSURL:   wsURL,
@@ -140,7 +151,7 @@ var ErrModelBlocked = fmt.Errorf("model is blocked by policy")
 var ErrModelNotAllowed = fmt.Errorf("model not allowed (strict mode enabled)")
 
 // NewSingleBackendRouter creates a router with a single backend (backward compatibility)
-func NewSingleBackendRouter(backendURL string) (*Router, error) {
+func NewSingleBackendRouter(backendURL string, blockedModels ...string) (*Router, error) {
 	parsed, err := url.Parse(backendURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid backend URL: %w", err)
@@ -164,6 +175,7 @@ func NewSingleBackendRouter(backendURL string) (*Router, error) {
 		backends:       map[string]*Backend{"default": backend},
 		defaultBackend: backend,
 		methods:        []string{"default"},
+		blockedModels:  blockedModels,
 	}, nil
 }
 
@@ -182,16 +194,22 @@ func deriveWebSocketURL(httpURL *url.URL) *url.URL {
 
 // Select chooses the appropriate backend for a request
 func (r *Router) Select(req *http.Request, body []byte) (*Backend, error) {
-	// Extract model from request body for blocklist/strict checking
+	backend, _, err := r.SelectWithModel(req, body)
+	return backend, err
+}
+
+// SelectWithModel returns the client model checked by routing policy so the
+// proxy can reuse it for replica selection and accounting before any rewrites.
+func (r *Router) SelectWithModel(req *http.Request, body []byte) (*Backend, string, error) {
 	model := extractModel(body)
 
 	// Check blocklist first (LLM05 - Supply Chain)
-	if model != "" && r.isModelBlocked(model) {
+	if model != "" && r.IsModelBlocked(model) {
 		slog.Warn("model blocked by policy",
 			"model", model,
 			"blocked_models", r.blockedModels,
 		)
-		return nil, ErrModelBlocked
+		return nil, "", ErrModelBlocked
 	}
 
 	var matchedByModel bool
@@ -202,7 +220,7 @@ func (r *Router) Select(req *http.Request, body []byte) (*Backend, error) {
 		case "header":
 			backend = r.matchByHeader(req)
 		case "model":
-			backend = r.matchByModel(body)
+			backend = r.matchByModel(model)
 			if backend != nil {
 				matchedByModel = true
 			}
@@ -214,7 +232,7 @@ func (r *Router) Select(req *http.Request, body []byte) (*Backend, error) {
 				slog.Warn("model not allowed in strict mode",
 					"model", model,
 				)
-				return nil, ErrModelNotAllowed
+				return nil, "", ErrModelNotAllowed
 			}
 			backend = r.defaultBackend
 		}
@@ -225,16 +243,16 @@ func (r *Router) Select(req *http.Request, body []byte) (*Backend, error) {
 				"backend", backend.Name,
 				"url", backend.URL.String(),
 			)
-			return backend, nil
+			return backend, model, nil
 		}
 	}
 
 	// Should never reach here if default is in methods
-	return r.defaultBackend, nil
+	return r.defaultBackend, model, nil
 }
 
-// isModelBlocked checks if a model matches any blocked pattern
-func (r *Router) isModelBlocked(model string) bool {
+// IsModelBlocked applies the same blocklist to routing and discovery.
+func (r *Router) IsModelBlocked(model string) bool {
 	for _, pattern := range r.blockedModels {
 		matched, err := filepath.Match(pattern, model)
 		if err != nil {
@@ -284,18 +302,20 @@ func ModelMatches(patterns []string, model string) bool {
 	return false
 }
 
-// matchByModel extracts model from request body and matches against backend patterns
-func (r *Router) matchByModel(body []byte) *Backend {
-	if len(body) == 0 {
-		return nil
-	}
-
-	model := extractModel(body)
+// matchByModel matches the client model against backend patterns.
+func (r *Router) matchByModel(model string) *Backend {
 	if model == "" {
 		return nil
 	}
 
+	// Session agreements bind to the logical destination before KV load
+	// balancing. Prefer the matching group default, then the lowest name,
+	// so map iteration cannot change that destination between turns.
+	var base *Backend
 	for _, backend := range r.backends {
+		if base != nil && backend.kvGroup != base.kvGroup {
+			continue
+		}
 		for _, pattern := range backend.Models {
 			matched, err := filepath.Match(pattern, model)
 			if err != nil {
@@ -308,12 +328,18 @@ func (r *Router) matchByModel(body []byte) *Backend {
 					"pattern", pattern,
 					"backend", backend.Name,
 				)
-				return backend
+				if backend.kvGroup == "" || backend.Default {
+					return backend
+				}
+				if base == nil || backend.Name < base.Name {
+					base = backend
+				}
+				break
 			}
 		}
 	}
 
-	return nil
+	return base
 }
 
 // matchByPath matches request path against backend types
@@ -345,6 +371,9 @@ func (r *Router) matchByPath(req *http.Request) *Backend {
 
 // extractModel parses the request body JSON to extract the model field
 func extractModel(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
 	var payload struct {
 		Model string `json:"model"`
 	}

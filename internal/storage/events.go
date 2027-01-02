@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"elida/internal/policy"
 )
 
 // EventType defines the type of event
@@ -60,6 +62,8 @@ type SessionEndedData struct {
 
 // ViolationDetectedData contains data for violation_detected events
 type ViolationDetectedData struct {
+	Anomaly *policy.AnomalyEvidence `json:"anomaly,omitempty"`
+
 	RuleName    string `json:"rule_name"`
 	Description string `json:"description"`
 	Severity    string `json:"severity"`
@@ -132,15 +136,19 @@ type ListEventsOptions struct {
 
 // RecordEvent records an immutable event
 func (s *SQLiteStore) RecordEvent(ctx context.Context, eventType EventType, sessionID string, severity string, data interface{}) error {
+	return recordEvent(ctx, s.db, time.Now(), eventType, sessionID, severity, data)
+}
+
+func recordEvent(ctx context.Context, db historyDB, at time.Time, eventType EventType, sessionID, severity string, data any) error {
 	dataJSON, err := json.Marshal(data)
 	if err != nil {
 		return fmt.Errorf("failed to marshal event data: %w", err)
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO events (timestamp, event_type, session_id, severity, data)
 		VALUES (?, ?, ?, ?, ?)`,
-		time.Now(),
+		at,
 		string(eventType),
 		sessionID,
 		severity,

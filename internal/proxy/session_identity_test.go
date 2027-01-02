@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"elida/internal/config"
@@ -15,8 +16,35 @@ func identityProxy(openaiUser bool, bodyPath string) *Proxy {
 	return &Proxy{config: cfg}
 }
 
-// Feedback #4: precedence is header -> body_path (explicit config wins) ->
-// user field -> "" (IP fallback).
+// The fallback header is part of the HTTP contract even when the
+// configured header has a custom name. Unsafe values leave body lookup intact.
+func TestResolveSessionIDClaudeHeader(t *testing.T) {
+	p := identityProxy(true, "metadata.conversation_id")
+	p.config.Session.Header = "X-Task-ID"
+	body := []byte(`{"metadata":{"conversation_id":"thread"},"user":"client"}`)
+	maxID := strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, explicit, claude, want string
+	}{
+		{"configured header first", "task", "claude", "task"},
+		{"before body", "", "cli:run.1-A_2", "cli:run.1-A_2"},
+		{"maximum length", "", maxID, maxID},
+		{"too long", "", maxID + "a", "user-thread"},
+		{"invalid character", "", "two words", "user-thread"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/v1/messages", nil)
+			if tc.explicit != "" {
+				r.Header.Set("X-Task-ID", tc.explicit)
+			}
+			r.Header.Set("X-Claude-Code-Session-Id", tc.claude)
+			if got := p.resolveSessionID(r, body); got != tc.want {
+				t.Errorf("resolved ID = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveSessionIDPrecedence(t *testing.T) {
 	p := identityProxy(true, "")
 

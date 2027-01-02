@@ -15,8 +15,12 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"elida/internal/approval"
 	"elida/internal/correlation"
+	"elida/internal/fleet"
 	"elida/internal/framework"
+	"elida/internal/identity"
+	"elida/internal/pdp"
 )
 
 // envRefPattern matches ${IDENTIFIER} references in config values.
@@ -59,6 +63,13 @@ func autoBackendKey(name, typ string) (string, string) {
 
 // Config holds all configuration for ELIDA
 type Config struct {
+	AgentControls  AgentControlsConfig `yaml:"agent_controls,omitempty"`
+	Approvals      approval.Config     `yaml:"approvals,omitempty"`
+	ExternalPolicy pdp.Config          `yaml:"external_policy,omitempty"`
+	Fleet          fleet.Config        `yaml:"fleet,omitempty"`
+	Isolation      IsolationConfig     `yaml:"cache_isolation"`
+	KV             KVConfig            `yaml:"kv_routing"`
+
 	Listen          string                   `yaml:"listen"`
 	Backend         string                   `yaml:"backend"`  // Single backend (backward compat)
 	Backends        map[string]BackendConfig `yaml:"backends"` // Multi-backend configuration
@@ -382,6 +393,7 @@ type TLSConfig struct {
 
 // StorageConfig holds persistent storage configuration
 type StorageConfig struct {
+	Recovery              RecoveryConfig  `yaml:"recovery"`
 	Enabled               bool            `yaml:"enabled"`
 	Path                  string          `yaml:"path"`                     // SQLite database path
 	RetentionDays         int             `yaml:"retention_days"`           // Days to keep session, voice and TTS history; 0 or less keeps it forever
@@ -541,12 +553,18 @@ type PolicyRule struct {
 
 // BackendConfig defines a single backend configuration
 type BackendConfig struct {
-	URL     string   `yaml:"url"`
-	Type    string   `yaml:"type"`    // ollama, openai, anthropic, mistral
-	Models  []string `yaml:"models"`  // glob patterns: ["gpt-*", "claude-*"]
-	Default bool     `yaml:"default"` // is this the default backend?
-	APIKey  string   `yaml:"api_key"` // API key to inject (keeps client keyless)
-	Model   string   `yaml:"model"`   // model id to substitute when FAILOVER lands on this backend (feedback #8); normal routing never rewrites
+	CacheSaltVerified bool   `yaml:"cache_salt_verified"`
+	KVGroup           string `yaml:"kv_group"`
+	MetricsURL        string `yaml:"metrics_url"`
+	// Optional capability declarations for session agreement observation.
+	SupportedTools []string `yaml:"supported_tools"`
+	NoStreaming    bool     `yaml:"no_streaming"`
+	URL            string   `yaml:"url"`
+	Type           string   `yaml:"type"`    // ollama, openai, anthropic, mistral
+	Models         []string `yaml:"models"`  // glob patterns: ["gpt-*", "claude-*"]
+	Default        bool     `yaml:"default"` // is this the default backend?
+	APIKey         string   `yaml:"api_key"` // API key to inject (keeps client keyless)
+	Model          string   `yaml:"model"`   // model id to substitute when FAILOVER lands on this backend (feedback #8); normal routing never rewrites
 	// ContextWindow is the backend's context window in tokens. Failover
 	// passes over a backend too small for the conversation. 0 = unknown,
 	// treated as large enough.
@@ -567,8 +585,31 @@ type RoutingConfig struct {
 	BlockedModels       []string `yaml:"blocked_models"`        // Models to always reject (glob patterns)
 }
 
+// AgreementConfig controls session-local chat capabilities.
+type AgreementConfig struct {
+	Mode             string                       `yaml:"mode"`
+	FallbackModels   map[string]map[string]string `yaml:"fallback_models"` // authenticated client -> backend -> exact model
+	Observe          bool                         `yaml:"observe"`
+	Models           []string                     `yaml:"models"`
+	Tools            []string                     `yaml:"tools"`
+	DisableStreaming bool                         `yaml:"disable_streaming"`
+	MaxOutput        int                          `yaml:"max_output_tokens"`
+}
+
+// EffectiveMode keeps the original observe flag as a compatibility alias.
+func (a AgreementConfig) EffectiveMode() string {
+	if a.Mode != "" {
+		return a.Mode
+	}
+	if a.Observe {
+		return "audit"
+	}
+	return "disabled"
+}
+
 // SessionConfig holds session-related configuration
 type SessionConfig struct {
+	Agreement         AgreementConfig     `yaml:"agreement"`
 	Timeout           time.Duration       `yaml:"timeout"`
 	Header            string              `yaml:"header"`
 	GenerateIfMissing bool                `yaml:"generate_if_missing"`
@@ -610,24 +651,27 @@ type KillBlockConfig struct {
 
 // RedisConfig holds Redis connection configuration
 type RedisConfig struct {
-	Addr      string `yaml:"addr"`
-	Password  string `yaml:"password"`
-	DB        int    `yaml:"db"`
-	KeyPrefix string `yaml:"key_prefix"`
+	Addr             string        `yaml:"addr"`
+	Password         string        `yaml:"password"`
+	DB               int           `yaml:"db"`
+	KeyPrefix        string        `yaml:"key_prefix"`
+	MigrationTimeout time.Duration `yaml:"migration_timeout,omitempty"`
 }
 
 // ControlConfig holds control API configuration
 type ControlConfig struct {
-	Listen  string            `yaml:"listen"`
-	Enabled bool              `yaml:"enabled"`
-	Auth    ControlAuthConfig `yaml:"auth"`
+	OutcomeReporters []OutcomeReporter `yaml:"outcome_reporters,omitempty"`
+	Listen           string            `yaml:"listen"`
+	Enabled          bool              `yaml:"enabled"`
+	Auth             ControlAuthConfig `yaml:"auth"`
 }
 
 // ControlAuthConfig holds control API authentication settings
 type ControlAuthConfig struct {
-	Enabled       bool   `yaml:"enabled"`
-	APIKey        string `yaml:"api_key"`        // API key for Bearer token auth
-	AllowInsecure bool   `yaml:"allow_insecure"` // Allow non-loopback without auth
+	OIDC          identity.Config `yaml:"oidc,omitempty"`
+	Enabled       bool            `yaml:"enabled"`
+	APIKey        string          `yaml:"api_key"`        // API key for Bearer token auth
+	AllowInsecure bool            `yaml:"allow_insecure"` // Allow non-loopback without auth
 }
 
 // LoggingConfig holds logging configuration
@@ -910,6 +954,11 @@ func Load(path string) (*Config, error) {
 		cfg.Proxy.Auth.Keys[i].Key = expandEnvRefs(cfg.Proxy.Auth.Keys[i].Key)
 	}
 	cfg.Control.Auth.APIKey = expandEnvRefs(cfg.Control.Auth.APIKey)
+	for i := range cfg.Control.OutcomeReporters {
+		r := &cfg.Control.OutcomeReporters[i]
+		r.Key = expandEnvRefs(r.Key)
+		r.ReviewerKey = expandEnvRefs(r.ReviewerKey)
+	}
 	for name, b := range cfg.Backends {
 		b.URL = expandEnvRefs(b.URL)
 		b.APIKey = expandEnvRefs(b.APIKey)
@@ -1583,6 +1632,21 @@ func (c *Config) Validate() *ValidationResult {
 	var errors []ValidationError
 	var warnings []ValidationError
 
+	if err := c.ValidateKV(); err != nil {
+		errors = append(errors, ValidationError{Field: "kv_routing", Message: err.Error()})
+	}
+	switch c.Session.Agreement.EffectiveMode() {
+	case "disabled", "audit":
+	case "enforce":
+		if c.Policy.Mode != "audit" && (!c.Proxy.Auth.Enabled || len(c.Proxy.Auth.Keys) == 0 || c.Session.Store == "redis") {
+			errors = append(errors, ValidationError{Field: "session.agreement.mode", Message: "enforcement requires named proxy keys and a single in-memory session manager"})
+		}
+	default:
+		errors = append(errors, ValidationError{Field: "session.agreement.mode", Message: "expected disabled, audit or enforce"})
+	}
+	if c.Session.Agreement.MaxOutput < 0 {
+		errors = append(errors, ValidationError{Field: "session.agreement.max_output_tokens", Message: "must be non-negative"})
+	}
 	if w := c.Panel.ToolChainWeight; math.IsNaN(w) || w < 0 || w > 1 {
 		errors = append(errors, ValidationError{
 			Field:   "panel.tool_chain_weight",
@@ -1673,6 +1737,12 @@ func (c *Config) Validate() *ValidationResult {
 			})
 		}
 	}
+	if c.Session.Redis.MigrationTimeout < 0 {
+		errors = append(errors, ValidationError{
+			Field:   "session.redis.migration_timeout",
+			Message: "must be a positive duration or zero for the default",
+		})
+	}
 	if c.Session.Timeout <= 0 {
 		errors = append(errors, ValidationError{
 			Field:   "session.timeout",
@@ -1682,6 +1752,9 @@ func (c *Config) Validate() *ValidationResult {
 	}
 
 	// Storage config
+	if err := c.Storage.validateRecovery(); err != nil {
+		errors = append(errors, ValidationError{Field: "storage.recovery", Message: err.Error(), Hint: "check the recovery directory, size and mode"})
+	}
 	if c.Storage.CaptureMode != "" && c.Storage.CaptureMode != "all" && c.Storage.CaptureMode != "flagged_only" {
 		errors = append(errors, ValidationError{
 			Field:   "storage.capture_mode",
@@ -1779,7 +1852,10 @@ func (c *Config) Validate() *ValidationResult {
 	}
 
 	// Control API auth
-	if c.Control.Auth.Enabled && c.Control.Auth.APIKey == "" {
+	if err := c.ValidateEnterprise(); err != nil {
+		errors = append(errors, ValidationError{Field: "enterprise", Message: err.Error()})
+	}
+	if c.Control.Auth.Enabled && c.Control.Auth.APIKey == "" && !c.Control.Auth.OIDC.Enabled {
 		errors = append(errors, ValidationError{
 			Field:   "control.auth.api_key",
 			Message: "API key required when auth is enabled",
@@ -1796,6 +1872,9 @@ func (c *Config) Validate() *ValidationResult {
 		})
 	}
 	errors = append(errors, validateProxyAuthKeys(c.Proxy.Auth)...)
+	if err := c.validateOutcomeReporters(); err != nil {
+		errors = append(errors, ValidationError{Field: "control.outcome_reporters", Message: err.Error()})
+	}
 	cfErrors, cfWarnings := validateCrossFormat(c)
 	errors = append(errors, cfErrors...)
 	warnings = append(warnings, cfWarnings...)

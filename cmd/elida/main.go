@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"elida/internal/approval"
 	"elida/internal/cli"
 	"elida/internal/config"
 	"elida/internal/control"
@@ -31,15 +33,20 @@ import (
 	"elida/internal/decision/runner"
 	"elida/internal/decision/scheduler"
 	"elida/internal/fingerprint"
+	"elida/internal/fleet"
+	"elida/internal/identity"
 	"elida/internal/instruction"
 	"elida/internal/instructionstore"
 	"elida/internal/panel"
+	"elida/internal/pdp"
 	"elida/internal/policy"
 	"elida/internal/proxy"
 	"elida/internal/redaction"
+	"elida/internal/runnerapi"
 	"elida/internal/session"
 	"elida/internal/storage"
 	"elida/internal/telemetry"
+	"elida/internal/toolauth"
 	"elida/internal/websocket"
 )
 
@@ -49,8 +56,13 @@ var Version = "dev"
 // app holds all shared state for the ELIDA application.
 // This replaces forward-declared variables and makes dependencies explicit.
 type app struct {
-	cfg        *config.Config
-	configPath string
+	agentRuns    *session.AgentRuns
+	runnerServer *runnerapi.Server
+	approvals    *approval.Queue
+	oidc         *identity.Verifier
+	fleetManager *fleet.Fleet
+	cfg          *config.Config
+	configPath   string
 
 	store      session.Store
 	redisStore *session.RedisStore
@@ -176,6 +188,12 @@ func main() {
 		"session_store", cfg.Session.Store,
 	)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := a.initEnterprise(ctx); err != nil {
+		slog.Error("enterprise initialization failed", "error", err)
+		os.Exit(1)
+	}
 	a.initSessionStore()
 	a.initSQLiteStorage()
 	a.initRedactor()
@@ -189,11 +207,6 @@ func main() {
 	a.initDecision()
 	a.logCorrelationSummary()
 
-	// Start session manager (handles timeouts, cleanup)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go a.manager.Run(ctx)
-
 	// Enforce storage retention: one sweep now, then one per interval.
 	if a.sqliteStore != nil {
 		go a.sqliteStore.RunRetention(ctx, a.retentionPolicy(), storage.DefaultRetentionInterval)
@@ -205,6 +218,9 @@ func main() {
 	}
 
 	a.initProxy()
+	if a.cfg.Fleet.IsAgent() {
+		go a.proxyHandler.RunFleet(ctx)
+	}
 	a.initWebSocket()
 	a.initSettings()
 	// settings.yaml's decision section, through the same mapping a settings
@@ -214,7 +230,13 @@ func main() {
 		slog.Error("startup failed", "error", err)
 		os.Exit(1)
 	}
+	if err := a.initListeners(); err != nil {
+		slog.Error("listener initialization failed", "error", err)
+		os.Exit(1)
+	}
 	a.initControlAPI()
+	// Finish installing agent lifecycle hooks before the first cleanup tick.
+	go a.manager.Run(ctx)
 
 	errChan := a.startServers()
 
@@ -266,10 +288,11 @@ func (a *app) initSessionStore() {
 	case "redis":
 		var err error
 		a.redisStore, err = session.NewRedisStore(session.RedisConfig{
-			Addr:      a.cfg.Session.Redis.Addr,
-			Password:  a.cfg.Session.Redis.Password,
-			DB:        a.cfg.Session.Redis.DB,
-			KeyPrefix: a.cfg.Session.Redis.KeyPrefix,
+			Addr:             a.cfg.Session.Redis.Addr,
+			Password:         a.cfg.Session.Redis.Password,
+			DB:               a.cfg.Session.Redis.DB,
+			KeyPrefix:        a.cfg.Session.Redis.KeyPrefix,
+			MigrationTimeout: a.cfg.Session.Redis.MigrationTimeout,
 		}, a.cfg.Session.Timeout)
 		if err != nil {
 			slog.Error("failed to connect to Redis", "error", err)
@@ -313,6 +336,17 @@ func (a *app) initSQLiteStorage() {
 	if err != nil {
 		slog.Error("failed to initialize SQLite storage", "error", err)
 		os.Exit(1)
+	}
+	if recovery := a.cfg.Storage.Recovery; recovery.Enabled {
+		limit, err := recovery.ByteLimit()
+		if err == nil {
+			err = a.sqliteStore.EnableRecovery(recovery.Path, limit, recovery.Mode != "best_effort")
+		}
+		if err != nil {
+			slog.Error("failed to initialize durable history recovery", "error", err)
+			os.Exit(1)
+		}
+		a.manager.SetSessionAdmission(a.sqliteStore.CanStartSession)
 	}
 	policy := a.retentionPolicy()
 	slog.Info("SQLite storage enabled", "path", a.cfg.Storage.Path,
@@ -424,11 +458,22 @@ func (a *app) initPanel() {
 }
 
 func (a *app) initSessionEndCallback() {
-	if !a.cfg.Storage.Enabled && !a.cfg.Telemetry.Enabled && !a.cfg.OCSF.Enabled && a.fingerprinter == nil && !a.cfg.Decision.Enabled {
+	export := a.cfg.Storage.Enabled || a.cfg.Telemetry.Enabled || a.cfg.OCSF.Enabled || a.fingerprinter != nil || a.cfg.Decision.Enabled
+	// Startup wires this callback before it constructs the policy engine.
+	if !export && !a.cfg.Policy.Enabled {
 		return
 	}
 
 	a.manager.SetSessionEndCallback(func(sess *session.Session) {
+		// A kill report carries the generation from before a concurrent resume.
+		resumes := sess.ResumeCount()
+		if !export {
+			if a.policyEngine != nil {
+				a.policyEngine.ReleaseSession(sess.ID, sess.StartTime, resumes)
+			}
+			return
+		}
+
 		// Release the session from the semantic runner first, so a late
 		// async result is dropped rather than recorded onto a session whose
 		// record is being built below.
@@ -458,6 +503,8 @@ func (a *app) initSessionEndCallback() {
 			Backend:      snap.Backend,
 			ClientAddr:   snap.ClientAddr,
 			Metadata:     snap.Metadata,
+
+			CacheByBackend: snap.CacheByBackend,
 			// Shadow decisions carry no content, so redaction does not
 			// apply to them.
 			SemanticShadow: storage.SemanticShadowFromSession(snap.SemanticShadow),
@@ -466,11 +513,16 @@ func (a *app) initSessionEndCallback() {
 			CorrelationShadow: storage.CorrelationShadowFromSession(snap.CorrelationShadow),
 			// The failover record carries backend names, reasons and
 			// counts, no content.
+			LastTermsFinding:   snap.LastTermsFinding,
+			Agreement:          snap.Agreement,
 			FailoverEvents:     snap.FailoverEvents,
 			TranslationDropped: snap.TranslationDropped,
 		}
 
-		a.enrichRecordFromPolicy(&record, snap.ID, snap.StartTime)
+		if a.policyEngine != nil {
+			findings := a.policyEngine.ClaimSessionFindings(snap.ID, snap.StartTime, resumes)
+			enrichRecordFromPolicy(&record, findings)
+		}
 		a.enrichRecordFromCaptureBuffer(&record, snap.ID)
 		a.redactRecord(&record)
 		res := a.scoreFingerprint(&snap)
@@ -483,41 +535,24 @@ func (a *app) initSessionEndCallback() {
 			record.FingerprintBucket = res.Bucket
 			record.FingerprintClass = res.Class
 		}
-		integrity := a.persistToSQLite(&record, sess, endTime)
-		a.exportToTelemetry(&record, &snap, endTime, integrity)
-
-		// The record is saved and exported, so the policy engine can let go
-		// of the session: its flagged entry, events and semantic dedup set
-		// would otherwise live for the whole process (alongside Unbind
-		// above, which releases the runner's side). A session at block or
-		// terminate is retained (bounded), so a client reusing its ID still
-		// meets that action; see policy.Engine.ReleaseFlaggedSession.
+		// The record now owns a copy of the evidence and fingerprint scoring
+		// has finished updating risk. Retire the live state before slow I/O
+		// so a resumed request cannot re-export the previous finding.
 		if a.policyEngine != nil {
-			a.policyEngine.ReleaseFlaggedSession(sess.ID)
+			a.policyEngine.ReleaseSession(sess.ID, sess.StartTime, resumes)
 		}
+		integrity := a.persistToSQLite(&record, &snap)
+		a.exportToTelemetry(&record, &snap, endTime, integrity)
 	})
 }
 
-// enrichRecordFromPolicy adds the policy engine's captures, violations (with
-// their representative semantic metadata) and per-decision semantic records
-// for the ending session to its record.
-//
-// Only this session instance's violations and decision records are added.
-// A violation that last fired before start was carried over by a retained
-// block/terminate entry from an earlier session with the same ID; it is
-// skipped here, at the source, so neither SQLite events nor the OTEL/OCSF
-// export (which are built from this record) report it again for a session
-// whose requests were all refused. SQLite history still holds it:
-// SaveSession carries it from the stored row.
-func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID string, start time.Time) {
-	if a.policyEngine == nil {
-		return
-	}
-	flagged := a.policyEngine.GetFlaggedSession(sessionID)
+// enrichRecordFromPolicy copies a policy snapshot without claiming findings.
+// Only the session-end callback claims the events for SQLite and telemetry.
+func enrichRecordFromPolicy(record *storage.SessionRecord, flagged *policy.FlaggedSession) {
 	if flagged == nil {
 		return
 	}
-	slog.Debug("found flagged session for history", "session_id", sessionID, "captures", len(flagged.CapturedContent), "violations", len(flagged.Violations))
+	slog.Debug("found flagged session for history", "session_id", record.ID, "captures", len(flagged.CapturedContent), "violations", len(flagged.Violations))
 	for _, cap := range flagged.CapturedContent {
 		record.CapturedContent = append(record.CapturedContent, storage.CapturedRequest{
 			Timestamp:    cap.Timestamp,
@@ -529,9 +564,6 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 		})
 	}
 	for _, v := range flagged.Violations {
-		if !v.Timestamp.IsZero() && v.Timestamp.Before(start) {
-			continue
-		}
 		record.Violations = append(record.Violations, storage.Violation{
 			RuleName:      v.RuleName,
 			Description:   v.Description,
@@ -549,13 +581,14 @@ func (a *app) enrichRecordFromPolicy(record *storage.SessionRecord, sessionID st
 			Timestamp:         v.Timestamp,
 			// Decision metadata carries no content, so it needs no redaction.
 			Semantic: storage.SemanticEvidenceFromPolicy(v.Semantic),
+			Anomaly:  v.Anomaly,
 			// Match evidence carries no content either.
 			Correlation: storage.CorrelationEvidenceFromPolicy(v.Correlation),
 		})
 	}
 	// Same ending-instance rule as the violations above. The records carry
 	// no content, so they need no redaction.
-	record.SemanticDecisions = storage.SemanticDecisionsFromPolicy(flagged.SemanticDecisions, start)
+	record.SemanticDecisions = storage.SemanticDecisionsFromPolicy(flagged.SemanticDecisions, record.StartTime)
 	record.SemanticDecisionsDropped = flagged.SemanticDecisionsDropped
 }
 
@@ -706,105 +739,20 @@ func (a *app) scoreFingerprint(snap *session.Session) fingerprintResult {
 	return res
 }
 
-func (a *app) persistToSQLite(record *storage.SessionRecord, sess *session.Session, endTime time.Time) *storage.SDRIntegrity {
+func (a *app) persistToSQLite(record *storage.SessionRecord, snap *session.Session) *storage.SDRIntegrity {
 	if a.sqliteStore == nil {
 		return nil
 	}
-	snap := sess.Snapshot()
-
-	if saveErr := a.sqliteStore.SaveSession(*record); saveErr != nil {
-		slog.Error("failed to save session to history", "session_id", snap.ID, "error", saveErr)
+	// Keep only the ordered trajectory, never tool arguments or results.
+	calls := make([]storage.ToolCall, len(snap.ToolCallHistory))
+	for i, rec := range snap.ToolCallHistory {
+		calls[i] = storage.ToolCall{ToolName: rec.ToolName, ToolType: rec.ToolType, RequestID: rec.RequestID, Timestamp: rec.Timestamp}
 	}
-
-	eventCtx := context.Background()
-
-	if eventErr := a.sqliteStore.RecordEvent(eventCtx, storage.EventSessionEnded, snap.ID, "", storage.SessionEndedData{
-		State:        snap.State.String(),
-		DurationMs:   endTime.Sub(snap.StartTime).Milliseconds(),
-		RequestCount: snap.RequestCount,
-		BytesIn:      snap.BytesIn,
-		BytesOut:     snap.BytesOut,
-	}); eventErr != nil {
-		slog.Error("failed to record session_ended event", "session_id", snap.ID, "error", eventErr)
-	}
-
-	for _, v := range record.Violations {
-		// Defense in depth: enrichRecordFromPolicy already drops violations
-		// carried over by a retained policy entry (a reused block/terminate
-		// session ID); their violation_detected event was emitted by the
-		// session they belong to.
-		if !v.Timestamp.IsZero() && v.Timestamp.Before(snap.StartTime) {
-			continue
-		}
-		if eventErr := a.sqliteStore.RecordEvent(eventCtx, storage.EventViolationDetected, snap.ID, v.Severity, storage.ViolationDetectedData{
-			RuleName:      v.RuleName,
-			Description:   v.Description,
-			Severity:      v.Severity,
-			MatchedText:   v.MatchedText,
-			Action:        v.Action,
-			EvidenceOnly:  v.EvidenceOnly,
-			EventID:       v.EventID,
-			EventCategory: v.EventCategory,
-			SourceRole:    v.SourceRole,
-		}); eventErr != nil {
-			slog.Error("failed to record violation event", "session_id", snap.ID, "error", eventErr)
-		}
-	}
-
-	tokensIn, tokensOut := sess.GetTokens()
-	if tokensIn > 0 || tokensOut > 0 {
-		if eventErr := a.sqliteStore.RecordEvent(eventCtx, storage.EventTokensUsed, snap.ID, "", storage.TokensUsedData{
-			TokensIn:  tokensIn,
-			TokensOut: tokensOut,
-		}); eventErr != nil {
-			slog.Error("failed to record tokens_used event", "session_id", snap.ID, "error", eventErr)
-		}
-	}
-
-	for toolName, count := range sess.GetToolCallCounts() {
-		if eventErr := a.sqliteStore.RecordEvent(eventCtx, storage.EventToolCalled, snap.ID, "", storage.ToolCalledData{
-			ToolName:  toolName,
-			CallCount: count,
-		}); eventErr != nil {
-			slog.Error("failed to record tool_called event", "session_id", snap.ID, "error", eventErr)
-		}
-	}
-
-	// Persist the faithful per-call ordered tool trajectory alongside the
-	// aggregate counts above. This preserves true call order and inter-call
-	// timing (the most-recent <=100 calls, per the live ring buffer) for
-	// transition-order consumers such as export-sessions; the aggregate
-	// tool_called events remain for counts/stats/UI.
-	if history := sess.GetToolCallHistory(); len(history) > 0 {
-		calls := make([]storage.ToolCall, len(history))
-		for i, rec := range history {
-			calls[i] = storage.ToolCall{
-				ToolName:  rec.ToolName,
-				ToolType:  rec.ToolType,
-				RequestID: rec.RequestID,
-				Timestamp: rec.Timestamp,
-			}
-		}
-		if eventErr := a.sqliteStore.RecordEvent(eventCtx, storage.EventToolSequence, snap.ID, "", storage.ToolSequenceData{Calls: calls}); eventErr != nil {
-			slog.Error("failed to record tool_sequence event", "session_id", snap.ID, "error", eventErr)
-		}
-	}
-
-	integrity, err := a.sqliteStore.ComputeAndStoreSDRIntegrity(eventCtx, snap.ID)
+	integrity, err := a.sqliteStore.SaveSessionEnd(*record, snap.ToolCallCounts, calls)
 	if err != nil {
-		slog.Error("failed to compute SDR integrity metadata", "session_id", snap.ID, "error", err)
-		return nil
-	}
-	if integrity == nil {
-		slog.Debug("no events available for SDR integrity metadata", "session_id", snap.ID)
-		return nil
+		slog.Error("session history write incomplete", "session_id", record.ID, "error", err)
 	}
 	record.Integrity = integrity
-	slog.Debug("SDR integrity metadata stored",
-		"session_id", snap.ID,
-		"event_count", integrity.EventCount,
-		"root_hash", integrity.RootHash,
-	)
 	return integrity
 }
 
@@ -881,6 +829,8 @@ func telemetryRecordFrom(record *storage.SessionRecord, snap *session.Session, e
 		CaptureCount: len(record.CapturedContent),
 		TokensIn:     snap.TokensIn,
 		TokensOut:    snap.TokensOut,
+
+		CacheByBackend: snap.CacheByBackend,
 	}
 	if integrity != nil {
 		telemRecord.SDRRootHash = integrity.RootHash
@@ -901,6 +851,7 @@ func telemetryRecordFrom(record *storage.SessionRecord, snap *session.Session, e
 			SourceRole:    v.SourceRole,
 			EvidenceOnly:  v.EvidenceOnly,
 			EventID:       v.EventID,
+			Anomaly:       v.Anomaly,
 			Semantic:      telemetrySemantic(v.Semantic),
 			Correlation:   telemetryCorrelation(v.Correlation),
 		})
@@ -1082,6 +1033,12 @@ func (a *app) setupPolicyEngine() error {
 	}
 
 	a.policyEngine = policy.NewEngine(policy.Config{
+		ActiveResume: func(id string) (time.Time, uint64) {
+			if a.manager == nil {
+				return time.Time{}, 0
+			}
+			return a.manager.ActiveResume(id)
+		},
 		Enabled:        a.cfg.Policy.Enabled,
 		Mode:           a.cfg.Policy.Mode,
 		CaptureContent: a.cfg.Policy.CaptureContent,
@@ -1100,17 +1057,11 @@ func (a *app) setupPolicyEngine() error {
 	})
 
 	// Wire anomaly callback for real-time OCSF 2004 emission
-	a.policyEngine.SetAnomalyCallback(func(sessionID string, v policy.Violation, det *policy.SessionDetector) {
+	a.policyEngine.SetAnomalyCallback(func(sessionID string, v policy.Violation) {
 		if a.ocsfEmitter == nil {
 			return
 		}
-		var compoundScore, rateScore, entropyScore float64
-		if det != nil {
-			rateScore = det.RateScore()
-			entropyScore = det.EntropyScore()
-			compoundScore = rateScore * entropyScore
-		}
-		finding := telemetry.BuildCompoundAnomalyDetection(sessionID, compoundScore, rateScore, entropyScore, v.RuleName)
+		finding := telemetry.BuildAnomalyAlert(sessionID, v)
 		a.ocsfEmitter.Emit(context.Background(), telemetry.OCSFClassDetectionFinding, finding.SeverityID, finding)
 	})
 
@@ -1315,9 +1266,37 @@ func (a *app) initInstructionIntegrity() {
 	)
 }
 
+// initEnterprise fails before either listener starts. The proxy and control
+// handlers must share the same process-local queue.
+func (a *app) initEnterprise(ctx context.Context) error {
+	if err := a.cfg.ValidateEnterprise(); err != nil {
+		return err
+	}
+	var err error
+	if c := a.cfg.Control.Auth.OIDC; c.Enabled {
+		a.oidc, err = identity.New(ctx, c)
+		if err != nil {
+			return err
+		}
+	}
+	if a.cfg.Fleet.IsManager() {
+		a.fleetManager, err = fleet.New(a.cfg.Fleet)
+		if err != nil {
+			return err
+		}
+	}
+	if a.approvals = approval.New(a.cfg.Approvals); a.approvals != nil {
+		go a.approvals.Run(ctx)
+	}
+	return nil
+}
+
 func (a *app) initProxy() {
 	var err error
 	var proxyOpts []proxy.ProxyOption
+	if a.approvals != nil {
+		proxyOpts = append(proxyOpts, proxy.WithApprovals(a.approvals))
+	}
 	if a.tp != nil {
 		proxyOpts = append(proxyOpts, proxy.WithTelemetry(a.tp))
 	}
@@ -1453,8 +1432,85 @@ func (a *app) initSettings() {
 	slog.Info("settings store initialized", "path", filepath.Join(configDir, "settings.yaml"))
 }
 
+// Validate TLS before binding the runner socket. A fatal startup error
+// after Listen would leave a stale socket that blocks the next launch.
+func (a *app) initListeners() error {
+	a.proxyServer = &http.Server{
+		Addr:         a.cfg.Listen,
+		Handler:      a.proxyHandler,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 0, // Disable for streaming
+		IdleTimeout:  120 * time.Second,
+	}
+
+	if a.cfg.TLS.Enabled {
+		tlsConfig, err := setupTLS(a.cfg.TLS)
+		if err != nil {
+			return fmt.Errorf("setting up TLS: %w", err)
+		}
+		a.proxyServer.TLSConfig = tlsConfig
+		slog.Info("TLS enabled for proxy server")
+	}
+
+	if a.cfg.AgentControls.Mode != "observe" && a.cfg.AgentControls.Mode != "enforce" {
+		return nil
+	}
+	tokens, err := a.cfg.ResolveRunnerTokens()
+	if err != nil {
+		return err
+	}
+	if a.cfg.AgentControls.Mode == "enforce" && (a.sqliteStore == nil || !a.sqliteStore.DurableAgentHistory()) {
+		return errors.New("tool authorization requires durable file-backed SQLite history with synchronous FULL or EXTRA")
+	}
+	a.agentRuns, err = a.manager.EnableAgentRuns()
+	if err != nil {
+		return err
+	}
+	if a.policyEngine != nil {
+		a.agentRuns.TrackPolicy(a.policyEngine)
+	}
+	if a.sqliteStore != nil {
+		a.agentRuns.SetEventSink(a.sqliteStore.AppendAgentEvents)
+	}
+	if a.cfg.AgentControls.Mode == "enforce" {
+		if err = a.agentRuns.EnableToolAuthorization(a.cfg.Approvals.EffectiveTTL()); err != nil {
+			return err
+		}
+	}
+	toolPolicy, err := pdp.New(a.cfg.AgentControls.ToolPolicy)
+	if err != nil {
+		return err
+	}
+	service := toolauth.Service{Runs: a.agentRuns, Queue: a.approvals, Policy: toolPolicy, ReviewAll: a.cfg.Approvals.Requires(approval.ToolAction)}
+	if a.sqliteStore != nil {
+		service.Drafts = a.sqliteStore
+		service.Clients = make(map[string]string)
+		for _, runner := range a.cfg.AgentControls.Runners {
+			// Reusing a local writer's identity for discovery must not grant
+			// access to its outstanding draft receipts after a restart.
+			if runner.MCPCatalog == nil {
+				service.Clients[runner.Name] = runner.Client
+			}
+		}
+	}
+	a.runnerServer, err = runnerapi.Listen(a.cfg.AgentControls.Socket, service, tokens)
+	return err
+}
+
 func (a *app) initControlAPI() {
 	var controlOpts []control.Option
+	if a.agentRuns != nil {
+		controlOpts = append(controlOpts, control.WithAgentRuns(a.agentRuns, a.cfg.Control.Auth.OIDC.Issuer, a.cfg.AgentControls.Runners))
+	}
+	if a.oidc != nil {
+		controlOpts = append(controlOpts, control.WithOIDC(a.oidc))
+	}
+	if a.approvals != nil {
+		controlOpts = append(controlOpts, control.WithApprovals(a.cfg.Approvals, a.approvals))
+	}
+	if a.fleetManager != nil {
+		controlOpts = append(controlOpts, control.WithFleetManager(a.fleetManager))
+	}
 	if a.sqliteStore != nil {
 		controlOpts = append(controlOpts, control.WithHistory(a.sqliteStore))
 	}
@@ -1465,7 +1521,7 @@ func (a *app) initControlAPI() {
 		controlOpts = append(controlOpts, control.WithInstructionRegistry(a.instructionRegistry))
 	}
 	if a.cfg.Control.Auth.Enabled {
-		controlOpts = append(controlOpts, control.WithAuth(a.cfg.Control.Auth.APIKey))
+		controlOpts = append(controlOpts, control.WithAuth(a.cfg.Control.Auth.APIKey), control.WithOutcomeReporters(a.cfg.Control.OutcomeReporters))
 	}
 	// The same redactor that scrubs stored records scrubs flagged content
 	// served live. Checked here so a nil *PatternRedactor never becomes a
@@ -1505,6 +1561,7 @@ func (a *app) initControlAPI() {
 	// Always wired, so the status reports the configured mode and why the
 	// feature is or is not running (disabled, degraded, mode-disabled).
 	a.controlHandler.SetDecisionProvider(a)
+	a.controlHandler.SetKVEventCounts(a.proxyHandler.KVEventCounts)
 	// Always wired, so a settings save applies decision.mode and
 	// decision.preprocessing.* and re-caps the runner on a policy.mode
 	// change; with no runner it refuses decision changes as not running.
@@ -1518,14 +1575,6 @@ func (a *app) initControlAPI() {
 }
 
 func (a *app) startServers() chan error {
-	a.proxyServer = &http.Server{
-		Addr:         a.cfg.Listen,
-		Handler:      a.proxyHandler,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 0, // Disable for streaming
-		IdleTimeout:  120 * time.Second,
-	}
-
 	if a.cfg.Control.Enabled {
 		a.controlServer = &http.Server{
 			Addr:         a.cfg.Control.Listen,
@@ -1536,17 +1585,7 @@ func (a *app) startServers() chan error {
 		}
 	}
 
-	errChan := make(chan error, 2)
-
-	if a.cfg.TLS.Enabled {
-		tlsConfig, err := setupTLS(a.cfg.TLS)
-		if err != nil {
-			slog.Error("failed to setup TLS", "error", err)
-			os.Exit(1)
-		}
-		a.proxyServer.TLSConfig = tlsConfig
-		slog.Info("TLS enabled for proxy server")
-	}
+	errChan := make(chan error, 3)
 
 	go func() {
 		if a.cfg.TLS.Enabled {
@@ -1562,6 +1601,13 @@ func (a *app) startServers() chan error {
 		}
 	}()
 
+	if a.runnerServer != nil {
+		go func() {
+			if err := a.runnerServer.Serve(); err != nil {
+				errChan <- fmt.Errorf("runner server error: %w", err)
+			}
+		}()
+	}
 	if a.controlServer != nil {
 		go func() {
 			slog.Info("control server starting", "addr", a.cfg.Control.Listen)
@@ -1575,10 +1621,18 @@ func (a *app) startServers() chan error {
 }
 
 func (a *app) shutdown(cancel context.CancelFunc) {
+	if a.proxyHandler != nil {
+		a.proxyHandler.StopKV()
+	}
 	slog.Info("shutting down gracefully", "timeout", a.cfg.ShutdownTimeout)
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), a.cfg.ShutdownTimeout)
 	defer shutdownCancel()
+	if a.runnerServer != nil {
+		if err := a.runnerServer.Shutdown(shutdownCtx); err != nil {
+			slog.Error("runner server shutdown error", "error", err)
+		}
+	}
 
 	// Step 1: Stop accepting new connections, drain in-flight HTTP requests
 	if err := a.proxyServer.Shutdown(shutdownCtx); err != nil {
@@ -1586,6 +1640,7 @@ func (a *app) shutdown(cancel context.CancelFunc) {
 	}
 
 	if a.controlServer != nil {
+		a.controlHandler.StopStreams()
 		if err := a.controlServer.Shutdown(shutdownCtx); err != nil {
 			slog.Error("control server shutdown error", "error", err)
 		}

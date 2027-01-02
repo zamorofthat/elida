@@ -174,3 +174,69 @@ func TestKeyedClientWithoutAnIDAndTheRecordedClient(t *testing.T) {
 		}
 	}
 }
+
+func TestOutcomeNamespaceReserved(t *testing.T) {
+	for _, trusted := range []bool{false, true} {
+		var hits int64
+		p, manager, closeBackend := keyedFixture(t, &hits, func(cfg *config.Config) {
+			cfg.Control.OutcomeReporters = []config.OutcomeReporter{{Client: "team-a", Name: "ci", Key: "reporter"}}
+			if trusted {
+				cfg.Proxy.Auth.TrustedNetworks = []string{"192.0.2.0/24"}
+			}
+		})
+		defer closeBackend()
+		if code := send(p, "shared-key", "team-a:attempt"); code != http.StatusForbidden {
+			t.Errorf("unnamed trusted=%v: got %d", trusted, code)
+		}
+		p.SetWebSocketHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+		r := httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", "websocket")
+		r.Header.Set("X-Elida-API-Key", "key-b")
+		r.Header.Set("X-Session-ID", "team-a:attempt")
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("WebSocket trusted=%v: got %d", trusted, w.Code)
+		}
+		if _, exists := manager.Get("team-a:attempt"); exists {
+			t.Error("unnamed traffic reached the named session")
+		}
+		if code := send(p, "shared-key", "ordinary:session"); code != http.StatusOK {
+			t.Errorf("ordinary session: %d", code)
+		}
+		if !trusted {
+			if code := send(p, "key-a", "attempt"); code != http.StatusOK {
+				t.Errorf("named client: %d", code)
+			}
+			if code := send(p, "shared-key", "team-a:attempt"); code != http.StatusForbidden {
+				t.Errorf("existing named session: %d", code)
+			}
+		}
+	}
+}
+
+func TestRejectInvalidSessionHeader(t *testing.T) {
+	var hits int64
+	p, m, closeBackend := keyedFixture(t, &hits, func(cfg *config.Config) { cfg.Session.Header = "X-Task-ID" })
+	defer closeBackend()
+	p.SetWebSocketHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	for _, ws := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m1"}`))
+		if ws {
+			req = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+		}
+		req.Header.Set("X-Elida-API-Key", "key-a")
+		req.Header.Set("X-Task-ID", "bad\xff")
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("websocket=%v: got %d, want 400", ws, w.Code)
+		}
+	}
+	if len(m.ListAll()) != 0 || atomic.LoadInt64(&hits) != 0 {
+		t.Error("invalid ID created a session or reached the backend")
+	}
+}

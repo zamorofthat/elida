@@ -452,9 +452,12 @@ func TestEmbeddedBreaker_CooldownAdmitsExactlyOneProbe(t *testing.T) {
 		}()
 	}
 
-	// Wait until the 31 rejected callers have returned; only the probe remains.
+	// The losers can all return after admission but before the winner
+	// enters Logits. Wait for both events before checking the exact counts.
+	release := sync.OnceFunc(func() { close(probeGate) })
+	defer release()
 	deadline := time.Now().Add(5 * time.Second)
-	for len(answered) < callers-1 && time.Now().Before(deadline) {
+	for (len(answered) < callers-1 || calls.Load() == before) && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	if got := calls.Load() - before; got != 1 {
@@ -469,7 +472,7 @@ func TestEmbeddedBreaker_CooldownAdmitsExactlyOneProbe(t *testing.T) {
 		}
 	}
 
-	close(probeGate)
+	release()
 	wg.Wait()
 	if !<-answered {
 		t.Fatal("the probe should have been answered")

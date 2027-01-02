@@ -1,0 +1,1 @@
+kv_routing: {enabled: true, levels: [session], metrics_interval: 100ms, spill_queue_depth: 2}

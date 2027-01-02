@@ -1,0 +1,222 @@
+package control
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"elida/internal/config"
+	"elida/internal/identity"
+	"elida/internal/mcpcatalog"
+	"elida/internal/policy"
+	"elida/internal/session"
+)
+
+type jobLogin struct{ fakeLogin }
+
+func (v jobLogin) Verify(ctx context.Context, token string) (identity.Principal, error) {
+	if token == "expired" {
+		return identity.Principal{Role: "operator", Subject: "person-operator", ExpiresAt: time.Now().Add(-time.Hour)}, nil
+	}
+	if token == "unassigned" {
+		return identity.Principal{Role: "operator", Subject: "someone", ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}
+	return v.fakeLogin.Verify(ctx, token)
+}
+
+func TestAgentRunIdentity(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := session.NewManager(store, time.Minute)
+	runs, err := m.EnableAgentRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runners := []config.AgentRunner{{Name: "local", Client: "dev", Operators: []string{"person-operator"}, Profiles: []string{"supervisor"}}}
+	h := New(store, m, WithAuth("admin-key"), WithOIDC(jobLogin{}), WithAgentRuns(runs, "https://issuer.example", runners))
+	defer h.StopStreams()
+	const body = `{"runner":"local","profile":"supervisor"}`
+	for _, token := range []string{"", "viewer", "approver", "admin", "admin-key", "runner-key", "unassigned", "expired"} {
+		w := opRequest(h, token, "POST", "agent-runs", body, "")
+		if w.Code != 401 && w.Code != 403 {
+			t.Errorf("accepted %q: %d", token, w.Code)
+		}
+	}
+	for _, bad := range []string{
+		`{"runner":"local","profile":"supervisor","subject":"ops"}`,
+		`{"runner":"local","runner":"local","profile":"supervisor"}`,
+		body + body, strings.Repeat(" ", 4096) + body,
+		strings.Replace(body, "local", "other", 1), strings.Replace(body, "supervisor", "owner", 1),
+	} {
+		if w := opRequest(h, "operator", "POST", "agent-runs", bad, ""); w.Code != 400 && w.Code != 403 {
+			t.Errorf("bad body returned %d", w.Code)
+		}
+	}
+	w := opRequest(h, "operator", "POST", "agent-runs", body, "")
+	var grant session.AgentTicket
+	if w.Code != 201 || w.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(w.Body.Bytes(), &grant) != nil || grant.JobID == "" || grant.Ticket == "" || time.Until(grant.Deadline) <= 0 || time.Until(grant.Deadline) > time.Minute {
+		t.Fatalf("invalid ticket response, status %d", w.Code)
+	}
+	for url, method := range map[string]string{"/v1/nodes": "POST", "/v1/jobs/" + grant.JobID + "/root": "GET"} {
+		r := httptest.NewRequest(method, url, nil)
+		r.Header.Set("Authorization", "Bearer runner-key")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if _, pattern := h.mux.Handler(r); pattern != "/{path...}" || rec.Code == 201 || strings.Contains(rec.Body.String(), grant.Ticket) {
+			t.Fatal("runner API on control listener")
+		}
+	}
+}
+
+func TestAgentRunVisibility(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := session.NewManager(store, time.Hour)
+	runs, err := m.EnableAgentRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runners := []config.AgentRunner{{Name: "local", Client: "dev", Operators: []string{"person-operator", "someone"}, Profiles: []string{"supervisor"}}}
+	h := New(store, m, WithAuth("admin-key"), WithOIDC(jobLogin{}), WithAgentRuns(runs, "issuer", runners))
+	defer h.StopStreams()
+	start := opRequest(h, "operator", "POST", "agent-runs", `{"runner":"local","profile":"supervisor"}`, "")
+	var grant session.AgentTicket
+	if start.Code != 201 || json.Unmarshal(start.Body.Bytes(), &grant) != nil {
+		t.Fatal("start", start.Code)
+	}
+	path := "agent-runs/" + grant.JobID
+	raw := grant.JobID + ".sensitive"
+	s, err := m.AcquireWithClient(session.NamedSessionID("dev", raw, ""), "test", "", "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.TouchAndRecord(1, "test")
+	s.BeginAgentChat()(true)
+	root, err := runs.RegisterNode(t.Context(), session.RunnerPrincipal{Runner: "local"}, session.RegisterRequest{
+		JobID: grant.JobID, Ticket: grant.Ticket, SessionID: raw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{"unassigned", "viewer", "approver", "admin-key", "expired", ""} {
+		w := opRequest(h, token, "GET", path, "", "")
+		missing := opRequest(h, token, "GET", "agent-runs/missing", "", "")
+		if w.Code < 400 || w.Code != missing.Code || w.Body.String() != missing.Body.String() {
+			t.Errorf("job existence leaked to %q, %d/%d", token, w.Code, missing.Code)
+		}
+	}
+	for _, token := range []string{"operator", "admin"} {
+		w := opRequest(h, token, "GET", path, "", "")
+		body := w.Body.String()
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(body, string(root.NodeID)) || !strings.Contains(body, "supervisor") {
+			t.Errorf("no tree for %s: %d", token, w.Code)
+		}
+		for _, sensitive := range []string{grant.Ticket, raw, "session_id", "agreement", "arguments", "person-operator", "sensitive"} {
+			if strings.Contains(body, sensitive) {
+				t.Fatal("private details in tree")
+			}
+		}
+		if opRequest(h, token, "POST", path, "", "").Code != 403 {
+			t.Fatal("accepted write")
+		}
+	}
+	if !m.Kill(s.ID) {
+		t.Fatal("kill root")
+	}
+	closed := opRequest(h, "operator", "GET", path, "", "")
+	var tree session.RunView
+	if closed.Code != 200 || json.Unmarshal(closed.Body.Bytes(), &tree) != nil || len(tree.Nodes) != 1 || tree.Nodes[0].Lifecycle != "closed" {
+		t.Fatal("missing closed node")
+	}
+	if permissions := tree.Nodes[0].Permissions; permissions == nil || len(permissions) != 0 {
+		t.Fatal("closed node must return an empty permissions array")
+	}
+	otherIssuer := New(store, m, WithOIDC(jobLogin{}), WithAgentRuns(runs, "other", runners))
+	defer otherIssuer.StopStreams()
+	if w := opRequest(otherIssuer, "operator", "GET", path, "", ""); w.Code != 404 {
+		t.Fatal("issuer mismatch", w.Code)
+	}
+}
+
+func TestMCPRegisteredRunner(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := session.NewManager(store, time.Minute)
+	runs, err := m.EnableAgentRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs.TrackPolicy(policy.NewEngine(policy.Config{Enabled: true, Mode: "enforce"}))
+	runs.SetEventSink(func([]session.AgentEvent) error { return nil })
+	if err = runs.EnableToolAuthorization(time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	reg := mcpcatalog.Registration{ServerID: mcpcatalog.ServerID, Revision: 2, ProtocolVersion: mcpcatalog.ProtocolVersion, SchemaSHA256: mcpcatalog.SchemaDigest(), BinarySHA256: strings.Repeat("a", 64), ResourceSHA256: strings.Repeat("b", 64)}
+	managed := config.AgentRunner{Name: "managed", Client: "catalog", Operators: []string{"person-operator"}, Profiles: []string{"reader"}, MCPCatalog: &reg}
+	h := New(store, m, WithAuth("admin-key"), WithOIDC(jobLogin{}), WithAgentRuns(runs, "https://issuer.example", []config.AgentRunner{managed}))
+	defer h.StopStreams()
+	for body, want := range map[string]int{
+		`{"runner":"managed","profile":"writer"}`:                  403,
+		`{"runner":"managed","profile":"reader","mcp":{}}`:         400,
+		`{"runner":"managed","profile":"reader","client":"other"}`: 400,
+	} {
+		w := opRequest(h, "operator", "POST", "agent-runs", body, "")
+		if w.Code != want {
+			t.Errorf("registration got %d, want %d", w.Code, want)
+		}
+	}
+	w := opRequest(h, "operator", "POST", "agent-runs", `{"runner":"managed","profile":"reader"}`, "")
+	var ticket session.AgentTicket
+	if w.Code != 201 || strings.Contains(w.Body.String(), reg.BinarySHA256) || json.Unmarshal(w.Body.Bytes(), &ticket) != nil {
+		t.Fatal("expected a private ticket without registration pins")
+	}
+	raw := ticket.JobID + ".root"
+	s, err := m.AcquireWithClient(session.NamedSessionID(managed.Client, raw, ""), "model", "", managed.Client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terms := session.Terms{Model: "model", Tools: map[string]string{mcpcatalog.Tool: reg.SchemaSHA256}}
+	s.TouchAndRecord(1, terms.Model)
+	m.CheckTerms(s, terms, terms, true)
+	s.BeginAgentChat()(true)
+	runner := session.RunnerPrincipal{Runner: managed.Name}
+	node, err := m.RegisterNode(t.Context(), runner, session.RegisterRequest{JobID: ticket.JobID, Ticket: ticket.Ticket, SessionID: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := session.ToolTurnRequest{JobID: ticket.JobID, NodeID: node.NodeID, Method: "POST", Path: "/v1/messages", BodySHA256: strings.Repeat("0", 64)}
+	if _, err = runs.ReserveToolTurn(t.Context(), runner, turn); err == nil {
+		t.Fatal("control job silently selected local adapter")
+	}
+	turn.MCP = reg.NewBinding()
+	stale := turn
+	stale.MCP.Revision--
+	if _, err = runs.ReserveToolTurn(t.Context(), runner, stale); !errors.Is(err, session.ErrToolDenied) {
+		t.Fatalf("stale registration revision: got %v, want ErrToolDenied", err)
+	}
+	if _, err = runs.ReserveToolTurn(t.Context(), runner, turn); err != nil {
+		t.Fatal("lost configured registration", err)
+	}
+}
+
+func TestMCPCatalogCannotStartLocalJob(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := session.NewManager(store, time.Minute)
+	runs, err := m.EnableAgentRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := config.AgentRunner{Name: "local", Client: "dev", Operators: []string{"person-operator"}, Profiles: []string{"reader"}}
+	managed := local
+	managed.Name, managed.Client = "managed", "catalog"
+	managed.MCPCatalog = &mcpcatalog.Registration{ServerID: mcpcatalog.ServerID}
+	h := New(store, m, WithAuth("admin-key"), WithOIDC(jobLogin{}), WithAgentRuns(runs, "https://issuer.example", []config.AgentRunner{local, managed}))
+	defer h.StopStreams()
+	for runner, want := range map[string]int{"managed": 403, "local": 201} {
+		w := opRequest(h, "operator", "POST", "agent-runs", `{"runner":"`+runner+`","profile":"reader"}`, "")
+		if w.Code != want {
+			t.Errorf("runner %s status %d, want %d", runner, w.Code, want)
+		}
+	}
+}

@@ -92,13 +92,15 @@ type asyncJob struct {
 
 // Registry is the in-memory hash registry with inline scanning and async persistence.
 type Registry struct {
-	scanner  *Scanner
-	store    Store
-	redactor Redactor
-	tracker  *Tracker
+	scanner        *Scanner
+	store          Store
+	redactor       Redactor
+	tracker        *Tracker
+	privateTracker *Tracker
 
-	mu      sync.RWMutex
-	entries map[string]*registryEntry
+	mu           sync.RWMutex
+	entries      map[string]*registryEntry
+	metadataOnly func(string) bool
 
 	jobCh    chan asyncJob
 	done     chan struct{}
@@ -117,15 +119,30 @@ func NewRegistry(scanner *Scanner, store Store, queueSize int) *Registry {
 		queueSize = 100
 	}
 	r := &Registry{
-		scanner: scanner,
-		store:   store,
-		tracker: newTracker(scanner),
-		entries: make(map[string]*registryEntry),
-		jobCh:   make(chan asyncJob, queueSize),
-		done:    make(chan struct{}),
+		scanner:        scanner,
+		store:          store,
+		tracker:        newTracker(scanner),
+		privateTracker: newTracker(scanner),
+		entries:        make(map[string]*registryEntry),
+		jobCh:          make(chan asyncJob, queueSize),
+		done:           make(chan struct{}),
 	}
 	go r.worker()
 	return r
+}
+
+// SetMetadataOnlySessions installs a pure session classifier at startup.
+// Private changes must never become the baseline for a public path history.
+func (r *Registry) SetMetadataOnlySessions(match func(string) bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.metadataOnly = match
+}
+
+func (r *Registry) isPrivate(sessionID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.metadataOnly != nil && r.metadataOnly(sessionID)
 }
 
 // SetRedactor sets the redactor for content persistence.
@@ -176,6 +193,16 @@ func (r *Registry) Check(sessionID string, file *InstructionFile) ScanResult {
 		return ScanResult{}
 	}
 
+	// The shared cache holds matched text and updates persistent file counts
+	// even on a hit. Private files bypass it in both directions.
+	if r.isPrivate(sessionID) {
+		result := r.scan(file)
+		for i := range result.Violations {
+			result.Violations[i].MatchedText = ""
+		}
+		return result.CappedFor(file.Confidence)
+	}
+
 	// Fast path: known hash
 	r.mu.RLock()
 	entry, ok := r.entries[file.Hash]
@@ -193,10 +220,7 @@ func (r *Registry) Check(sessionID string, file *InstructionFile) ScanResult {
 	}
 
 	// Cache miss: inline scan
-	var result ScanResult
-	if r.scanner != nil {
-		result = r.scanner.Scan(file.Content)
-	}
+	result := r.scan(file)
 
 	status := ScanStatusClean
 	if len(result.Violations) > 0 {
@@ -219,6 +243,13 @@ func (r *Registry) Check(sessionID string, file *InstructionFile) ScanResult {
 	r.enqueue(asyncJob{kind: jobInstructionFile, sessionID: sessionID, file: *file, result: result}, file.Hash)
 
 	return result.CappedFor(file.Confidence)
+}
+
+func (r *Registry) scan(file *InstructionFile) ScanResult {
+	if r.scanner == nil {
+		return ScanResult{}
+	}
+	return r.scanner.Scan(file.Content)
 }
 
 // worker processes async jobs.

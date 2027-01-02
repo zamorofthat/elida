@@ -39,6 +39,11 @@ func instructionToolUses(calls []ToolCallInfo) []instruction.ToolUse {
 // cause tool and hidden-content code-point labels and line numbers: never by
 // matched text or anything else from the file's content.
 func (p *Proxy) recordInstructionFindings(sessionID string, file *instruction.InstructionFile, obs instruction.Observation) bool {
+	if p.privateAgent(sessionID) {
+		label := *file
+		label.SourcePath = ""
+		file = &label
+	}
 	recorded := false
 	for _, sv := range obs.Static {
 		p.policy.RecordInstructionViolation(sessionID, policy.Violation{

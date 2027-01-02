@@ -205,3 +205,51 @@ func TestHandlePanel_EmitsRollingStats(t *testing.T) {
 		}
 	}
 }
+
+func TestKVEventStatsRequireControlAuth(t *testing.T) {
+	h := newTestAPIWithAuth(t)
+	h.SetKVEventCounts(func() map[string]map[string]uint64 { return map[string]map[string]uint64{"a": {"BlockRemoved": 2}} })
+	for _, auth := range []bool{false, true} {
+		req := httptest.NewRequest("GET", "/control/stats", nil)
+		if auth {
+			req.Header.Set("X-API-Key", testControlAPIKey)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if !auth {
+			if w.Code != 401 || strings.Contains(w.Body.String(), "BlockRemoved") {
+				t.Fatal("event counts leaked")
+			}
+			continue
+		}
+		var stats statsResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &stats) != nil || stats.KVEvents["a"]["BlockRemoved"] != 2 {
+			t.Fatal(w.Body.String())
+		}
+	}
+}
+
+func TestStatsReportRuntimeBehindControlAuth(t *testing.T) {
+	h := newTestAPIWithAuth(t)
+	for _, auth := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodGet, "/control/stats?runtime=1", nil)
+		if auth {
+			req.Header.Set("X-API-Key", testControlAPIKey)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if !auth {
+			if w.Code != 401 || strings.Contains(w.Body.String(), "heap_live_bytes") {
+				t.Fatal("runtime counters leaked")
+			}
+			continue
+		}
+		var got struct {
+			Heap       *uint64 `json:"heap_live_bytes"`
+			Goroutines int     `json:"goroutines"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Heap == nil || got.Goroutines <= 0 {
+			t.Fatalf("missing runtime counters: %s", w.Body.String())
+		}
+	}
+}

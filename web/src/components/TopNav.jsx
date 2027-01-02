@@ -29,6 +29,9 @@ export function TopNav({ activePage, onNavigate, activeCount, status, lastUpdate
         {navItems.map((item) => (
           <button
             key={item.id}
+            aria-label={item.label}
+            aria-current={activePage === item.id ? 'page' : undefined}
+            title={item.label}
             class={'topnav-item' + (activePage === item.id ? ' active' : '')}
             onClick={() => onNavigate(item.id)}
           >

@@ -161,13 +161,6 @@ func freeAddr(t *testing.T) string {
 func startELIDA(t *testing.T, upstream string) *elidaProcess {
 	t.Helper()
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "elida")
-	build := exec.Command("go", "build", "-o", bin, "elida/cmd/elida")
-	build.Dir = filepath.Join("..", "..")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("building elida: %v\n%s", err, out)
-	}
-
 	e := &elidaProcess{proxy: freeAddr(t), control: freeAddr(t), log: filepath.Join(dir, "elida.log")}
 	cfg := fmt.Sprintf(`listen: %q
 backends:
@@ -206,6 +199,19 @@ policy:
   trust:
     trusted_tags: ["system-reminder"]
 `, e.proxy, upstream, upstream, replaySessionTimeout, e.control, filepath.Join(dir, "history.db"))
+	e.launch(t, dir, cfg)
+	return e
+}
+
+func (e *elidaProcess) launch(t *testing.T, dir, cfg string) {
+	t.Helper()
+	bin := filepath.Join(dir, "elida")
+	build := exec.Command("go", "build", "-o", bin, "elida/cmd/elida")
+	build.Dir = filepath.Join("..", "..")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("building elida: %v\n%s", err, out)
+	}
+
 	cfgPath := filepath.Join(dir, "elida.yaml")
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
@@ -237,7 +243,7 @@ policy:
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
-				return e
+				return
 			}
 		}
 		if time.Now().After(deadline) {

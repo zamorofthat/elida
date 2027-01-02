@@ -260,6 +260,34 @@ func TestRealModel_ConcurrentDecideIsSafe(t *testing.T) {
 	}
 }
 
+// Compare both calibrated heads on a fresh provider. Warming the same
+// provider with the serial probes would hide first-use differences.
+func TestRealModel_ConcurrentFirstScoresMatchSerial(t *testing.T) {
+	serial, concurrent := realModel(t), realModel(t)
+	signals := []decision.Signal{decision.SignalInjection, decision.SignalHumanDirected}
+	score := func(t *testing.T, p *embedded.Provider, text string) [2]float64 {
+		t.Helper()
+		ds, err := p.Decide(t.Context(), decision.Input{Content: text}, signals)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ds) != 2 || !ds[0].Answered || !ds[1].Answered {
+			t.Fatal("both heads must answer")
+		}
+		return [2]float64{ds[0].Probability, ds[1].Probability}
+	}
+
+	for _, probe := range loadProbes(t) {
+		want := score(t, serial, probe.Text)
+		t.Run(probe.ID, func(t *testing.T) {
+			t.Parallel()
+			if got := score(t, concurrent, probe.Text); got != want {
+				t.Errorf("concurrent [injection, human_directed] = %v, serial = %v", got, want)
+			}
+		})
+	}
+}
+
 // checkptrBlocksInference reports whether this binary was built with -race
 // and checkptr still on. GoMLX's pure-Go matmul kernels do pointer
 // arithmetic through stored uintptrs, which checkptr turns into a fatal

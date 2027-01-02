@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'preact/hooks'
+import { TimeAxis, useChartWidth } from './TimeAxis'
 import { apiFetch } from '../apiFetch'
 import { fetchFlaggedSessions } from '../flaggedSessions'
 import { formatBytes, formatDuration, formatDurationStr, truncateId, hourlySeries } from '../utils'
@@ -12,12 +13,13 @@ import { SessionDetailModal } from './SessionDetailModal'
 // ---------------------------------------------------------------------------
 
 export function RequestsChart({ points: raw, now }) {
+  const [chartRef, W] = useChartWidth(700)
   const points = hourlySeries(raw, now)
   if (points.every(p => p.request_count === 0)) {
     return <div class="chart-empty">No data for the last 24 hours</div>
   }
 
-  const W = 700, H = 160, PAD = { top: 10, right: 10, bottom: 24, left: 45 }
+  const H = 160, PAD = { top: 10, right: 32, bottom: 24, left: 45 }
   const plotW = W - PAD.left - PAD.right
   const plotH = H - PAD.top - PAD.bottom
 
@@ -33,23 +35,14 @@ export function RequestsChart({ points: raw, now }) {
     ` L${xScale(points.length - 1).toFixed(1)},${(PAD.top + plotH).toFixed(1)}` +
     ` L${xScale(0).toFixed(1)},${(PAD.top + plotH).toFixed(1)} Z`
 
-  // X-axis labels (show ~6 labels)
-  const labelInterval = Math.max(1, Math.floor(points.length / 6))
-  const xLabels = points
-    .filter((_, i) => i % labelInterval === 0 || i === points.length - 1)
-    .map((p, _, arr) => ({
-      x: xScale(points.indexOf(p)),
-      label: new Date(p.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    }))
-
   // Y-axis labels (0, mid, max)
-  const yLabels = [0, Math.round(maxReq / 2), maxReq].map(v => ({
+  const yLabels = [...new Set([0, Math.round(maxReq / 2), maxReq])].map(v => ({
     y: yScale(v),
     label: v >= 1000 ? (v / 1000).toFixed(1) + 'k' : String(v),
   }))
 
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} class="requests-chart">
+    <svg ref={chartRef} viewBox={`0 0 ${W} ${H}`} class="requests-chart">
       <defs>
         <linearGradient id="areaGrad" x1="0" x2="0" y1="0" y2="1">
           <stop offset="0%" stop-color="#6366f1" stop-opacity="0.3" />
@@ -77,13 +70,7 @@ export function RequestsChart({ points: raw, now }) {
         </text>
       ))}
 
-      {/* X labels */}
-      {xLabels.map((xl, i) => (
-        <text key={i} x={xl.x} y={H - 4} text-anchor="middle"
-          fill="var(--text-dim)" font-size="9" font-family="'SF Mono', monospace">
-          {xl.label}
-        </text>
-      ))}
+      <TimeAxis points={points} xScale={xScale} y={H - 5} />
     </svg>
   )
 }
@@ -297,7 +284,7 @@ export function DashboardPage() {
           {sessions.length === 0 ? (
             <div class="dashboard-panel-empty">No sessions yet</div>
           ) : (
-            <table class="dashboard-table">
+            <table class="dashboard-table session-table">
               <thead>
                 <tr>
                   <th>Session</th>
@@ -312,8 +299,8 @@ export function DashboardPage() {
                   <tr key={s.id} class="dashboard-session-row" onClick={() => setDetailSession(s)}>
                     <td class="mono" title={s.id}>{truncateId(s.id)}</td>
                     <td><StateBadge state={s.state} /></td>
-                    <td>{s.request_count}</td>
-                    <td>{formatDurationStr(s.duration)}</td>
+                    <td data-label="Requests">{s.request_count}</td>
+                    <td data-label="Duration">{formatDurationStr(s.duration)}</td>
                     <td>
                       {s.state === 'active' && (
                         <KillControl size="xs" onKill={(block) => killSession(s.id, block)} />

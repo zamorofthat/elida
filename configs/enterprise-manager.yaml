@@ -1,0 +1,25 @@
+# Example for a central manager. Keep the unused inference port private.
+listen: 127.0.0.1:8080
+control:
+  enabled: true
+  listen: 127.0.0.1:9090
+  auth:
+    enabled: true
+    oidc:
+      enabled: true
+      issuer: https://login.example.org/tenant
+      client_id: elida-manager
+      group_roles:
+        fleet-admins: admin
+        fleet-reviewers: approver
+
+fleet:
+  state_file: /var/lib/elida/fleet.json
+  agents:
+    - id: east
+      token_env: EAST_FLEET_TOKEN
+
+approvals:
+  enabled: true
+  actions: [fleet.write]
+  ttl: 5m

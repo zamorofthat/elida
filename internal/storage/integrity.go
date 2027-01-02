@@ -188,9 +188,21 @@ func VerifySDRProof(proof SDRProof) bool {
 	return expectedIndex == proof.EventIndex
 }
 
+// Both *sql.DB and *sql.Tx implement these operations. Session finalization
+// must read its own uncommitted events on the transaction's connection.
+type historyDB interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 // ComputeAndStoreSDRIntegrity finalizes and stores the Merkle root for a session.
 func (s *SQLiteStore) ComputeAndStoreSDRIntegrity(ctx context.Context, sessionID string) (*SDRIntegrity, error) {
-	events, err := s.getSessionEventsForIntegrity(ctx, sessionID)
+	return computeAndStoreSDRIntegrity(ctx, s.db, sessionID)
+}
+
+func computeAndStoreSDRIntegrity(ctx context.Context, db historyDB, sessionID string) (*SDRIntegrity, error) {
+	events, err := getSessionEventsForIntegrity(ctx, db, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -220,21 +232,25 @@ func (s *SQLiteStore) ComputeAndStoreSDRIntegrity(ctx context.Context, sessionID
 		RootHash:                rootHash,
 		LeafHashes:              leafHashes,
 	}
-	if err := s.SaveSDRIntegrity(ctx, integrity); err != nil {
+	if err := saveSDRIntegrity(ctx, db, integrity); err != nil {
 		return nil, err
 	}
 
-	return s.GetSDRIntegrity(ctx, sessionID)
+	return getSDRIntegrity(ctx, db, sessionID)
 }
 
 // SaveSDRIntegrity stores finalized SDR integrity metadata.
 func (s *SQLiteStore) SaveSDRIntegrity(ctx context.Context, integrity SDRIntegrity) error {
+	return saveSDRIntegrity(ctx, s.db, integrity)
+}
+
+func saveSDRIntegrity(ctx context.Context, db historyDB, integrity SDRIntegrity) error {
 	leafHashes, err := json.Marshal(integrity.LeafHashes)
 	if err != nil {
 		return fmt.Errorf("failed to marshal SDR leaf hashes: %w", err)
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 		INSERT OR REPLACE INTO sdr_integrity
 		(session_id, algorithm, canonicalization_version, event_count, root_hash, leaf_hashes_json)
 		VALUES (?, ?, ?, ?, ?, ?)`,
@@ -253,7 +269,11 @@ func (s *SQLiteStore) SaveSDRIntegrity(ctx context.Context, integrity SDRIntegri
 
 // GetSDRIntegrity retrieves finalized SDR integrity metadata for a session.
 func (s *SQLiteStore) GetSDRIntegrity(ctx context.Context, sessionID string) (*SDRIntegrity, error) {
-	row := s.db.QueryRowContext(ctx, `
+	return getSDRIntegrity(ctx, s.db, sessionID)
+}
+
+func getSDRIntegrity(ctx context.Context, db historyDB, sessionID string) (*SDRIntegrity, error) {
+	row := db.QueryRowContext(ctx, `
 		SELECT session_id, algorithm, canonicalization_version, event_count, root_hash, leaf_hashes_json, created_at
 		FROM sdr_integrity WHERE session_id = ?`, sessionID)
 
@@ -292,7 +312,7 @@ func (s *SQLiteStore) GetSDRProof(ctx context.Context, sessionID string, eventID
 		return nil, nil
 	}
 
-	events, err := s.getSessionEventsForIntegrity(ctx, sessionID)
+	events, err := getSessionEventsForIntegrity(ctx, s.db, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -337,8 +357,8 @@ func (s *SQLiteStore) GetSDRProof(ctx context.Context, sessionID string, eventID
 	}, nil
 }
 
-func (s *SQLiteStore) getSessionEventsForIntegrity(ctx context.Context, sessionID string) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func getSessionEventsForIntegrity(ctx context.Context, db historyDB, sessionID string) ([]Event, error) {
+	rows, err := db.QueryContext(ctx, `
 		SELECT id, timestamp, event_type, session_id, severity, data, created_at
 		FROM events WHERE session_id = ?
 		ORDER BY id ASC`, sessionID)

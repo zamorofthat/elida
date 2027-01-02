@@ -71,7 +71,7 @@ session:
     # Mode options:
     #   "duration"          - Block for a specific duration after kill
     #   "until_hour_change" - Block until the hour changes (session ID regenerates)
-    #   "permanent"         - Block permanently until server restart
+    #   "permanent"         - Until restart in memory, no key expiry in Redis
     mode: "duration"
     # Duration to block (only used if mode is "duration")
     duration: 30m
@@ -193,6 +193,13 @@ storage:
   enabled: true
   # Path to SQLite database file
   path: "data/elida.db"
+  # Optional durable queue for completed sessions. Mount a separate persistent
+  # volume at this directory. See docs/deployment.md for recovery and backup.
+  # recovery:
+  #   enabled: true
+  #   path: "/var/lib/elida/recovery"
+  #   max_size: 512MB
+  #   mode: strict  # strict pauses new sessions under pressure, best_effort continues
   # Days to keep session, voice and TTS history. Older records are deleted at
   # startup and then hourly. 0 keeps history forever.
   # The event log follows this value unless storage.events.retention_days is set.

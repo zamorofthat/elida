@@ -570,3 +570,21 @@ func TestKillBlockRetains_UntilHourChangeEndsWithTheHourOfTheKill(t *testing.T) 
 		t.Error("a session that was not killed is retained")
 	}
 }
+
+func TestResumeMarkerSurvivesStaleCopy(t *testing.T) {
+	store := NewCopyStore()
+	s := NewSession("a:run", "backend", "client")
+	store.Put(s)
+	stale, _ := store.Get(s.ID)
+	s.Kill()
+	store.Put(s)
+	if !s.Resume() {
+		t.Fatal("resume failed")
+	}
+	store.Put(s)
+	saveCopy(store, stale, true)
+	current, _ := store.Get(s.ID)
+	if current.Metadata["resumed"] != "true" {
+		t.Fatal("stale copy lost resume marker")
+	}
+}

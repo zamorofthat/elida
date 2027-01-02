@@ -16,6 +16,38 @@ This enables security teams to:
 - Review blocked requests with full context
 - Analyze patterns across historical sessions
 
+## Prompt cache usage
+
+Live sessions and SQLite history include an optional `cache_by_backend` map
+keyed by the configured backend that served each reply. A successful HTTP
+reply reaching token accounting counts once, including a stream with many
+usage events. Failed attempts do not count. Cross-provider failover uses the
+original provider usage before response translation.
+
+```json
+{
+  "cache_by_backend": {
+    "gpu-a": {"responses": 3, "reported_responses": 2, "reported_prompt_tokens": 1000, "cached_prompt_tokens": 600},
+    "gpu-b": {"responses": 1, "reported_responses": 0, "reported_prompt_tokens": 0, "cached_prompt_tokens": null}
+  }
+}
+```
+
+Here two of four replies reported cache usage. Of the 1,000 prompt tokens
+covered by those replies, 60% were cached and 400 were uncached. Sum counts
+before dividing across sessions or backends. If the covered prompt total is
+zero, the ratio is unknown. Show reporting coverage alongside the ratio.
+
+An explicit zero counts as a measured miss. Missing, null or out-of-range
+counts contribute no prompt tokens to this calculation. Older sessions can
+lack the entire map. The existing `tokens_cached` total remains numeric.
+OpenTelemetry session spans include a `cache.usage` event per backend with
+`elida.backend` and the same fields prefixed by `cache.`. The two token
+attributes are omitted when no cache counts were observed.
+
+See the [KV cache roadmap](proposals/kv-cache-aware-routing.md) for proposed
+routing and isolation experiments.
+
 ## Configuration
 
 ### Enable Session Storage
@@ -132,10 +164,55 @@ Each policy violation includes source attribution and SIEM classification:
 | `framework_ref` | string | Framework reference: `OWASP-LLM01` through `OWASP-LLM10`, `ELIDA-FIREWALL` |
 | `event_id` | string | Stable occurrence ID; for a correlation match, the match ID. Absent on older rows |
 | `evidence_only` | bool | Recorded as evidence that contributed no risk |
+| `anomaly` | object | Numeric evidence for a rate or compound anomaly. Older records omit it. |
 | `semantic` | object | Semantic rules only: the representative decision's metadata (see [api.md](api.md#semantic-decision-records)) |
 | `correlation` | object | Correlation matches only: `match_id`, `rule`, `shape`, `mode`, `event_ids`, `categories`, `first_event`, `last_event` (see [api.md](api.md#correlation-evidence)) |
 
 `correlation` holds the retained match per rule: a later firing of the rule in the session replaces the earlier evidence, so the column is not a ledger of every match.
+
+### Evidence after a resume
+
+When a killed session resumes, `GET /control/history/{id}` keeps the later
+session state and totals even if the kill report arrives last. SQLite
+combines the findings, enabled captures, semantic decisions and shadow
+matches from both endings within the history limits. A resumed completion
+does not reissue a `violation_detected` event for a finding the kill
+already reported. Match each reported finding to its event by `event_id`.
+
+An SDR proof verifies that an event belongs to the recorded event set.
+It does not cover captured bodies or prove the session row is complete.
+
+### Anomaly evidence
+
+With SQLite enabled, look up `violations[].anomaly` in
+`GET /control/history/{id}`. At session end, ELIDA saves the latest firing
+of each rule and includes its evidence in the corresponding
+`violation_detected` event. Match the two by `event_id`. When OCSF is enabled,
+each live alert carries `elida.event_id` and `elida.anomaly` in `unmapped`.
+Repeated firings replace the session's representative finding. Keep the
+live alerts separately if you need individual occurrences.
+
+Resuming a killed session starts a fresh detector warmup. The history API
+keeps the previous anomaly for each rule until it fires again. Saving the
+resumed session does not generate a second audit event for the old finding.
+
+| Rule category | Decision | Additional evidence |
+| --- | --- | --- |
+| `compound_anomaly` | `compound_score` exceeds `threshold` (`gt`) | `rate_score` × `entropy_score` |
+| `rate_anomaly` | `p_value` falls below `threshold` (`lt`) | `expected_requests` and `observed_requests` in the test window |
+
+Both store `detected_at`, `metric`, `score`, `comparison`, `threshold`,
+`samples` and `min_samples`. A score of zero is a measured value. The
+snapshot contains no request text, response text or byte frequencies.
+If a producer supplies a non-finite measurement, ELIDA logs a warning
+and keeps the finding and risk score without the numeric snapshot.
+[Capture settings](#capture-modes) govern stored content separately.
+
+For evidence that must survive a history outage and restart, enable
+[strict durable recovery](deployment.md#enable-durable-recovery) on a
+separate persistent volume. Recovery protects completed queue writes.
+A crash can still lose an active session's latest finding. Set
+[retention](#retention) for both session records and audit events.
 
 ### Correlation shadow
 
@@ -418,3 +495,19 @@ ELIDA extends the CDR concept with:
 - Policy violation tracking
 - Backend routing information
 - Metadata for custom attributes
+
+## Experimental cache routing history
+
+With [KV routing or isolation](proposals/kv-cache-aware-routing.md) active,
+each backend's `cache_by_backend` entry can include the latest 64 `routes`
+and a `routes_dropped` count. A route contains the serving backend, HTTP
+status, route reason, affinity score, prompt tokens, nullable cached prompt
+tokens and nullable `ttft_ms`. Isolation adds the mode and a domain
+fingerprint. TTFT measures elapsed time from request processing to the first
+nonempty streamed chat content delta observed from the backend. A role-only
+delta or a nonstreaming response has no TTFT.
+
+Request spans expose the same observations as `elida.*` attributes, omitting
+unknown counts and timings. Session span cache events contain only aggregate
+counts. The offline report uses retained successful routes and includes the
+dropped count so consumers can distinguish a sample from full-session totals.

@@ -4,21 +4,31 @@ Session-aware reverse proxy for securing AI agent traffic. Think of it as a Sess
 
 ## Features
 
-- **Session Tracking** - Track agent sessions by client IP + backend
+- **Session Tracking** - Resolve sessions using headers, body fields and client fallbacks
 - **Kill Switch** - Instantly terminate runaway or compromised agents
 - **Policy Engine** - OWASP LLM Top 10 security rules built-in
 - **Multi-Backend** - Route to OpenAI, Anthropic, Mistral, Ollama, etc.
 - **WebSocket Support** - Real-time voice agents (OpenAI Realtime, Deepgram)
-- **Audit Logging** - Full request/response capture for compliance
+- **Audit Logging** - Record session history with configurable capture and redaction
 - **Dashboard** - Built-in web UI for monitoring sessions
 
 ## Quick Start
 
+The packaged config routes Claude models to Anthropic and Mistral models to
+Mistral. Its `backends` map takes precedence over the single-backend
+`ELIDA_BACKEND` variable. For other providers, mount a
+[custom configuration](#multi-backend-configuration).
+
+The container listens on `:9090` internally. These local examples publish
+both ports on host loopback. Export a private control key in your shell
+before running any example. Choose one container at a time.
+
 ```bash
+export ELIDA_CONTROL_API_KEY="$(openssl rand -hex 32)"
 docker run -d \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:9090:9090 \
-  -e ELIDA_BACKEND=https://api.openai.com \
+  -e ELIDA_CONTROL_API_KEY \
   zamorofthat/elida:latest
 ```
 
@@ -28,9 +38,9 @@ Then configure your AI tools to use `http://localhost:8080` as the API base URL.
 
 ```bash
 docker run -d \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:9090:9090 \
-  -e ELIDA_BACKEND=https://api.openai.com \
+  -e ELIDA_CONTROL_API_KEY \
   -e ELIDA_POLICY_ENABLED=true \
   -e ELIDA_POLICY_PRESET=standard \
   zamorofthat/elida:latest
@@ -38,15 +48,16 @@ docker run -d \
 
 ## Full Audit Trail (Policy + Storage)
 
-Capture all requests/responses for compliance:
+Request capture for all sessions, subject to size limits and redaction.
 
 ```bash
 docker run -d \
   --stop-timeout 60 \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:9090:9090 \
+  -e ELIDA_CONTROL_API_KEY \
   -v elida-data:/data \
-  -e ELIDA_BACKEND=https://api.anthropic.com \
+  -e ELIDA_STORAGE_PATH=/data/elida.db \
   -e ELIDA_POLICY_ENABLED=true \
   -e ELIDA_POLICY_PRESET=standard \
   -e ELIDA_STORAGE_ENABLED=true \
@@ -70,9 +81,9 @@ Export session records to Jaeger, Datadog, etc.:
 
 ```bash
 docker run -d \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:9090:9090 \
-  -e ELIDA_BACKEND=https://api.anthropic.com \
+  -e ELIDA_CONTROL_API_KEY \
   -e ELIDA_POLICY_ENABLED=true \
   -e ELIDA_POLICY_PRESET=standard \
   -e ELIDA_TELEMETRY_ENABLED=true \
@@ -83,13 +94,14 @@ docker run -d \
 
 ## With Redis (Horizontal Scaling)
 
-Share session state across multiple instances:
+Use an existing Docker network named `elida-net` with a Redis service named `redis`. Review [Redis expiry and resume limits](configuration.md#redis-session-state) first.
 
 ```bash
 docker run -d \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:9090:9090 \
-  -e ELIDA_BACKEND=https://api.anthropic.com \
+  -e ELIDA_CONTROL_API_KEY \
+  --network elida-net \
   -e ELIDA_SESSION_STORE=redis \
   -e ELIDA_REDIS_ADDR=redis:6379 \
   -e ELIDA_POLICY_ENABLED=true \
@@ -103,19 +115,18 @@ Maximum protection for unattended agents:
 
 ```bash
 # Generate a random API key
-export ELIDA_CONTROL_API_KEY=$(openssl rand -base64 32)
+export ELIDA_CONTROL_API_KEY="$(openssl rand -hex 32)"
 
 docker run -d \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:9090:9090 \
+  -e ELIDA_CONTROL_API_KEY \
   -v elida-data:/data \
-  -e ELIDA_BACKEND=https://api.anthropic.com \
+  -e ELIDA_STORAGE_PATH=/data/elida.db \
   -e ELIDA_POLICY_ENABLED=true \
   -e ELIDA_POLICY_PRESET=strict \
   -e ELIDA_STORAGE_ENABLED=true \
   -e ELIDA_STORAGE_CAPTURE_MODE=all \
-  -e ELIDA_SESSION_TIMEOUT=30m \
-  -e ELIDA_CONTROL_API_KEY=$ELIDA_CONTROL_API_KEY \
   zamorofthat/elida:latest
 
 # Access control API with auth
@@ -129,15 +140,13 @@ curl -H "Authorization: Bearer $ELIDA_CONTROL_API_KEY" \
 
 ```bash
 # Generate your own API key (save this somewhere secure)
-export ELIDA_CONTROL_API_KEY=$(openssl rand -base64 32)
-echo "Save this key: $ELIDA_CONTROL_API_KEY"
+export ELIDA_CONTROL_API_KEY="$(openssl rand -hex 32)"
 
 # Run with auth enabled (setting the key auto-enables auth)
 docker run -d \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:9090:9090 \
-  -e ELIDA_BACKEND=https://api.anthropic.com \
-  -e ELIDA_CONTROL_API_KEY=$ELIDA_CONTROL_API_KEY \
+  -e ELIDA_CONTROL_API_KEY \
   zamorofthat/elida:latest
 ```
 
@@ -162,21 +171,24 @@ curl -X POST -H "Authorization: Bearer $ELIDA_CONTROL_API_KEY" \
 - **Rotate keys** periodically and after any suspected compromise
 
 ```bash
-# Production: control API on localhost only, proxy on all interfaces
+# Local deployment with authenticated control API
 docker run -d \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:9090:9090 \
-  -e ELIDA_BACKEND=https://api.anthropic.com \
-  -e ELIDA_CONTROL_API_KEY=$ELIDA_CONTROL_API_KEY \
+  -e ELIDA_CONTROL_API_KEY \
   zamorofthat/elida:latest
 ```
 
 ## Environment Variables
 
+The table lists binary defaults with the image listener overrides. The
+packaged YAML also enables policy and storage. Set the idle timeout with
+`session.timeout` in YAML.
+
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `ELIDA_LISTEN` | Proxy listen address | `:8080` |
-| `ELIDA_BACKEND` | Default backend URL | `http://localhost:11434` |
+| `ELIDA_BACKEND` | Single-backend URL when no backend map is configured | `http://localhost:11434` |
 | `ELIDA_CONTROL_LISTEN` | Control API address inside the container | `:9090` |
 | `ELIDA_CONTROL_AUTH_ALLOW_INSECURE` | Allow unauthenticated non-loopback control bind. Set to `true` for local Docker use or behind network isolation. | not set |
 | `ELIDA_CONTROL_AUTH_ENABLED` | Enable control API auth | `false` |
@@ -187,7 +199,6 @@ docker run -d \
 | `ELIDA_STORAGE_ENABLED` | Enable session history (SQLite) | `false` |
 | `ELIDA_STORAGE_CAPTURE_MODE` | Capture mode: `flagged_only` or `all` | `flagged_only` |
 | `ELIDA_SESSION_STORE` | Session store: `memory` or `redis` | `memory` |
-| `ELIDA_SESSION_TIMEOUT` | Session idle timeout | `5m` |
 | `ELIDA_SHUTDOWN_TIMEOUT` | How long to wait for in-flight requests on stop; keep `--stop-timeout` above it | `30s` |
 | `ELIDA_REDIS_ADDR` | Redis address for scaling | `localhost:6379` |
 | `ELIDA_TELEMETRY_ENABLED` | Enable OpenTelemetry export | `false` |
@@ -208,10 +219,10 @@ docker run -d \
 curl http://localhost:9090/control/health
 
 # List active sessions
-curl http://localhost:9090/control/sessions
+curl -H "Authorization: Bearer $ELIDA_CONTROL_API_KEY" http://localhost:9090/control/sessions
 
 # Kill a session
-curl -X POST http://localhost:9090/control/sessions/{id}/kill
+curl -X POST -H "Authorization: Bearer $ELIDA_CONTROL_API_KEY" http://localhost:9090/control/sessions/{id}/kill
 
 # View dashboard
 open http://localhost:9090/
@@ -223,9 +234,10 @@ Mount a config file for advanced routing:
 
 ```bash
 docker run -d \
-  -p 8080:8080 \
-  -p 9090:9090 \
-  -v $(pwd)/elida.yaml:/etc/elida/elida.yaml \
+  -p 127.0.0.1:8080:8080 \
+  -p 127.0.0.1:9090:9090 \
+  -e ELIDA_CONTROL_API_KEY \
+  -v "$PWD/elida.yaml:/etc/elida/elida.yaml:ro" \
   zamorofthat/elida:latest \
   -config /etc/elida/elida.yaml
 ```

@@ -87,6 +87,9 @@ type crossFormatKey struct{}
 // crossFormat travels with a translated request, on its context, so its
 // reply can be translated back the same way.
 type crossFormat struct {
+	nativeTool   *observedToolBody
+	nativeUsage  *TokenUsage
+	nativeStream *streamUsage
 	clientFormat string
 	model        string // the model the client asked for
 	includeUsage bool
@@ -252,6 +255,10 @@ func translateReply(resp *http.Response) (ok bool) {
 		header.Set("Retry-After", v)
 	}
 
+	if opts, okTurn := resp.Request.Context().Value(agentChatKey{}).(agentChatOptions); okTurn && opts.toolTurn {
+		cf.nativeTool = &observedToolBody{ReadCloser: resp.Body}
+		resp.Body = cf.nativeTool
+	}
 	isStream := resp.StatusCode < 400 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
 	if isStream && !cf.stream {
 		// A stream nobody asked for cannot be relayed as the one reply
@@ -273,6 +280,13 @@ func translateReply(resp *http.Response) (ok bool) {
 		header.Set("Cache-Control", "no-cache")
 		resp.Header, resp.ContentLength = header, -1
 		stream := &translatedStream{src: resp.Body, conv: conv, sess: cf.sess}
+		// A converter can synthesize message_stop from a finish reason.
+		// Verify the original stream before the first translated read.
+		if opts, bootstrap := resp.Request.Context().Value(agentChatKey{}).(agentChatOptions); bootstrap {
+			stream.nativeChat = &translate.ChatStream{ReadCloser: stream.src, Anthropic: !toAnthropic, MaxEventBytes: opts.maxEventBytes}
+			stream.src = stream.nativeChat
+		}
+		cf.nativeStream = &stream.usage
 		resp.Body = stream
 		// Whether this is a reply at all shows in its first event. A
 		// backend that sends its headers and then nothing would hold the
@@ -315,6 +329,7 @@ func translateReply(resp *http.Response) (ok bool) {
 			setClientError(resp, toAnthropic, header)
 			return false
 		}
+		cf.nativeUsage = ExtractTokenUsage(raw)
 		cf.sess.AddTranslationDropped(dropped)
 	}
 	header.Set("Content-Type", "application/json")
@@ -348,12 +363,14 @@ type streamConverter interface {
 // translatedStream reads a backend's stream and yields it in the client's
 // format.
 type translatedStream struct {
-	src   io.ReadCloser
-	conv  streamConverter
-	sess  *session.Session
-	chunk []byte
-	ready []byte
-	ended bool
+	nativeChat *translate.ChatStream
+	usage      streamUsage
+	src        io.ReadCloser
+	conv       streamConverter
+	sess       *session.Session
+	chunk      []byte
+	ready      []byte
+	ended      bool
 }
 
 func (t *translatedStream) Read(p []byte) (int, error) {
@@ -389,6 +406,7 @@ func (t *translatedStream) fill() {
 	for len(t.ready) == 0 && !t.ended {
 		n, err := t.src.Read(t.chunk)
 		if n > 0 {
+			t.usage.Write(t.chunk[:n])
 			t.ready = t.conv.Convert(t.chunk[:n])
 		}
 		if err != nil {

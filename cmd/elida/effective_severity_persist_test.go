@@ -2,7 +2,6 @@ package main
 
 import (
 	"testing"
-	"time"
 
 	"elida/internal/policy"
 	"elida/internal/storage"
@@ -32,9 +31,8 @@ func TestSessionEndRecordKeepsSourceWeightedSeverity(t *testing.T) {
 		t.Fatalf("test needs one violation the engine re-weights, got %+v", live)
 	}
 
-	a := &app{policyEngine: engine}
 	record := storage.SessionRecord{ID: sessionID}
-	a.enrichRecordFromPolicy(&record, sessionID, time.Time{})
+	enrichRecordFromPolicy(&record, live)
 
 	if len(record.Violations) != 1 {
 		t.Fatalf("expected one violation on the record, got %d", len(record.Violations))

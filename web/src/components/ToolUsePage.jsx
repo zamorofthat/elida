@@ -233,7 +233,7 @@ export function ToolUsePage() {
         {filtered.length === 0 ? (
           <div class="tooluse-empty">No sessions with tool calls</div>
         ) : (
-          <table class="dashboard-table">
+          <table class="dashboard-table session-table">
             <thead>
               <tr>
                 <th>Session</th>
@@ -254,7 +254,7 @@ export function ToolUsePage() {
                   <tr key={s.id} class="dashboard-session-row" onClick={() => setDetailSession(s)}>
                     <td class="mono" title={s.id}>{truncateId(s.id)}</td>
                     <td><StateBadge state={s.state} /></td>
-                    <td>{s.tool_calls || 0}</td>
+                    <td data-label="Tools">{s.tool_calls || 0}</td>
                     <td class="tool-pills-cell">
                       {shown.map(([name, count]) => (
                         <ToolPill key={name} name={name} count={count} />

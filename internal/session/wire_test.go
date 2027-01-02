@@ -33,6 +33,8 @@ func wireTime(sec int) time.Time {
 func fullWireSession() *Session {
 	end := wireTime(59)
 	s := &Session{
+		LastTermsFinding:  &TermsFinding{Reason: "tool_added", Action: "audit"},
+		Agreement:         &Agreement{Version: 1, Hash: "test", Terms: Terms{Model: "demo", Tools: map[string]string{"demo": "hash"}}},
 		ID:                "sess-wire",
 		State:             Killed,
 		StartTime:         wireTime(1),
@@ -58,6 +60,7 @@ func fullWireSession() *Session {
 		TokensIn:          31,
 		TokensOut:         32,
 		TokensCached:      16,
+		CacheByBackend:    map[string]CacheStats{"b1": {Responses: 2, ReportedResponses: 1, ReportedPromptTokens: 20, CachedPromptTokens: new(int64(16))}},
 		ToolCalls:         2,
 		ToolCallCounts:    map[string]int{"bash": 2},
 		Messages:          []Message{{Role: "user", Content: "hi", Timestamp: wireTime(4)}},

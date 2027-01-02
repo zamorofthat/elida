@@ -172,7 +172,7 @@ func detectMethod() string {
 // binary's defaults still apply to an older home.
 func renderConfig(h Home, proxyPort, controlPort int) string {
 	return fmt.Sprintf(`# ELIDA configuration for this computer.
-# Written once by "elida init"; ELIDA never overwrites it, so edits are safe.
+# "elida init" keeps existing files. "elida setup" configures named keys.
 # After editing, run "elida restart". If something stops working, run
 # "elida doctor". Every setting is documented at
 # https://github.com/zamorofthat/elida/blob/main/configs/elida.yaml
@@ -253,5 +253,6 @@ func runInit(args []string, version string, stdout, stderr io.Writer) int {
 	outf(stdout, "  AI tools connect to  http://%s\n", res.ProxyAddr)
 	outf(stdout, "  Dashboard            http://%s\n", res.ControlAddr)
 	outf(stdout, "Next: elida start\n")
+	outln(stdout, "For named Claude Code and Codex keys, run elida setup.")
 	return 0
 }

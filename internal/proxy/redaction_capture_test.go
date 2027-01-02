@@ -22,6 +22,7 @@ import (
 // method proxy.go's capture redaction call site lives in).
 func TestPersistFlaggedSessionUsesJSONAwareRedaction(t *testing.T) {
 	const sessionID = "sess-redaction-capture"
+	sess := session.NewSession(sessionID, "default", "127.0.0.1")
 	const triggerPattern = "TRIGGER_FLAG"
 
 	// Policy engine with a request-content rule that flags the session and
@@ -90,8 +91,6 @@ func TestPersistFlaggedSessionUsesJSONAwareRedaction(t *testing.T) {
 		t.Fatalf("New proxy: %v", err)
 	}
 	p.SetStorage(store)
-
-	sess := session.NewSession(sessionID, "default", "127.0.0.1")
 
 	// The capture -> redact -> persist path (proxy.go:1610 lives inside this call).
 	p.persistFlaggedSession(sess, "default")

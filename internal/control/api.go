@@ -1,18 +1,22 @@
 package control
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime/metrics"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"elida/internal/approval"
 	"elida/internal/config"
 	"elida/internal/correlation"
 	"elida/internal/dashboard"
@@ -172,6 +176,10 @@ type DecisionConfigurer interface {
 
 // Handler handles control API requests
 type Handler struct {
+	access
+	live          *session.LiveFeed
+	streamCtx     context.Context
+	stopStreams   context.CancelFunc
 	store         session.Store
 	manager       *session.Manager
 	historyStore  *storage.SQLiteStore
@@ -187,6 +195,7 @@ type Handler struct {
 	// decisionProvider reports semantic detection status; nil means the
 	// feature is off.
 	decisionProvider DecisionProvider
+	kvEvents         func() map[string]map[string]uint64
 	// decisionConfigurer applies runtime decision settings; nil means
 	// decision changes are validated only by config rules and never applied.
 	decisionConfigurer DecisionConfigurer
@@ -199,8 +208,9 @@ type Handler struct {
 	mux        *http.ServeMux
 
 	// Authentication
-	authEnabled bool
-	apiKey      string
+	outcomeReporters []config.OutcomeReporter
+	authEnabled      bool
+	apiKey           string
 
 	// instructionRegistry, when set, adds instruction_integrity to /control/stats
 	instructionRegistry *instruction.Registry
@@ -215,6 +225,11 @@ type Handler struct {
 
 // Option configures a Handler.
 type Option func(*Handler)
+
+// WithOutcomeReporters enables client-scoped outcomes and experiment history.
+func WithOutcomeReporters(reporters []config.OutcomeReporter) Option {
+	return func(h *Handler) { h.outcomeReporters = reporters }
+}
 
 // WithHistory enables session history storage.
 func WithHistory(store *storage.SQLiteStore) Option {
@@ -282,8 +297,13 @@ func New(store session.Store, manager *session.Manager, opts ...Option) *Handler
 		captureMode: "disabled",
 	}
 
+	h.streamCtx, h.stopStreams = context.WithCancel(context.Background())
 	for _, opt := range opts {
 		opt(h)
+	}
+
+	if h.historyStore != nil && len(h.outcomeReporters) != 0 {
+		h.historyStore = h.historyStore.WithLiveSessions(store)
 	}
 
 	// Dashboard UI (catch-all pattern for Go 1.22+)
@@ -293,6 +313,13 @@ func New(store session.Store, manager *session.Manager, opts ...Option) *Handler
 	h.mux.HandleFunc("/control/health", h.handleHealth)
 	h.mux.HandleFunc("/control/ready", h.handleReady)
 	h.mux.HandleFunc("/control/stats", h.handleStats)
+	if h.authEnabled && (h.apiKey != "" || h.oidc != nil) && manager != nil {
+		h.live = manager.EnableLive()
+		if h.policyEngine != nil {
+			h.policyEngine.SetRiskObserver(h.live.RiskChanged)
+		}
+	}
+	h.mux.HandleFunc("/control/sessions/events", h.liveEvents)
 	h.mux.HandleFunc("/control/sessions", h.handleSessions)
 	h.mux.HandleFunc("/control/sessions/{id}", h.handleSession)
 	h.mux.HandleFunc("/control/sessions/{id}/{action}", h.handleSession)
@@ -331,9 +358,20 @@ func New(store session.Store, manager *session.Manager, opts ...Option) *Handler
 	h.mux.HandleFunc("/control/events/{id}", h.handleSessionEvents)
 
 	// Settings endpoints (layered config)
-	h.mux.HandleFunc("/control/settings", h.handleSettings)
+	h.mux.HandleFunc("/control/settings", h.guardWrites("settings.write", h.handleSettings))
+	if h.agentRuns != nil {
+		h.mux.HandleFunc("/control/agent-runs", h.agentRuns.start)
+		h.mux.HandleFunc("/control/agent-runs/{id}", h.agentRuns.inspect)
+	}
+	if h.approvals != nil {
+		h.mux.HandleFunc("/control/approvals", h.handleApprovals)
+		h.mux.HandleFunc("/control/approvals/{id}/{decision}", h.handleApprovals)
+	}
+	if h.fleet != nil {
+		h.mux.HandleFunc("/control/fleet", h.guardWrites("fleet.write", h.fleet.ServeAdmin))
+	}
 	h.mux.HandleFunc("/control/settings/defaults", h.handleSettingsDefaults)
-	h.mux.HandleFunc("/control/settings/local", h.handleSettingsLocal)
+	h.mux.HandleFunc("/control/settings/local", h.guardWrites("settings.write", h.handleSettingsLocal))
 	h.mux.HandleFunc("/control/settings/diff", h.handleSettingsDiff)
 
 	// Instruction file integrity
@@ -378,6 +416,9 @@ func (h *Handler) SetFingerprinter(fp FingerprintProvider) {
 func (h *Handler) SetPanel(p PanelProvider) {
 	h.panelProvider = p
 }
+
+// SetKVEventCounts supplies per-backend counts for /control/stats.
+func (h *Handler) SetKVEventCounts(f func() map[string]map[string]uint64) { h.kvEvents = f }
 
 // SetDecisionProvider sets the provider used to report semantic decision
 // status. Call it before serving starts.
@@ -584,10 +625,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, "+approval.Header)
 
 	if r.Method == "OPTIONS" {
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// Agent credentials work only on this sync endpoint.
+	if h.fleet != nil && r.URL.Path == "/control/fleet/sync" {
+		h.fleet.ServeSync(w, r)
+		return
+	}
+	// Reporter credentials authorize only these exact paths. All other
+	// control routes keep the existing administrator check below.
+	switch r.URL.Path {
+	case "/control/outcomes", "/control/experiments", "/control/comparisons", recommendationPath, reviewPath:
+		h.handleReporter(w, r)
 		return
 	}
 
@@ -600,14 +654,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// join them — an exempt route that reports state is an oracle for
 	// anyone who can reach the port.
 	if h.authEnabled && strings.HasPrefix(r.URL.Path, "/control/") && !probeRoute(r.URL.Path) {
-		if !h.checkAuth(r) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="ELIDA Control API"`)
-			writeJSON(w, http.StatusUnauthorized, map[string]string{
-				"error":   "unauthorized",
-				"message": "Valid API key required. Use 'Authorization: Bearer <api_key>' header.",
-			})
-			return
-		}
+		h.serveAuthorized(w, r)
+		return
 	}
 
 	h.mux.ServeHTTP(w, r)
@@ -615,6 +663,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // checkAuth verifies the request has a valid API key using constant-time comparison
 func (h *Handler) checkAuth(r *http.Request) bool {
+	if h.apiKey == "" {
+		return false
+	}
 	// Check Authorization header (Bearer token)
 	authHeader := r.Header.Get("Authorization")
 	if authHeader != "" {
@@ -708,11 +759,8 @@ func healthCapabilityReason(capability string) string {
 // where facts accumulate, and this route is unauthenticated for the same
 // reason health is: probes cannot carry credentials.
 //
-// Not ready means detection was switched on and is not working: the operator
-// asked for inspection, the process is serving traffic, and nothing is
-// inspecting it. Kubernetes then takes the pod out of the Service rather than
-// quietly forwarding unexamined traffic. A deployment that never enabled
-// detection is ready, because nothing was promised.
+// Stop routing new traffic here while required detection is degraded or
+// session history writes are failing. Details belong on authenticated stats.
 //
 // Liveness stays on /control/health, which always answers 200 while the
 // process serves. Returning 503 there would fail the liveness probe too and
@@ -720,6 +768,10 @@ func healthCapabilityReason(capability string) string {
 func (h *Handler) handleReady(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.historyStore != nil && h.historyStore.HistoryStats().Degraded {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	if h.decisionProvider != nil {
@@ -749,6 +801,21 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 		Stats:        h.manager.Stats(),
 		Capabilities: h.capabilities(),
 	}
+	if h.historyStore != nil {
+		stats := h.historyStore.HistoryStats()
+		resp.History = &stats
+	}
+	if r.URL.Query().Get("runtime") == "1" {
+		// Read the last completed GC without forcing a collection during a run.
+		samples := []metrics.Sample{{Name: "/gc/heap/live:bytes"}, {Name: "/sched/goroutines:goroutines"}}
+		metrics.Read(samples)
+		heap := samples[0].Value.Uint64()
+		resp.HeapLiveBytes = &heap
+		resp.Goroutines = samples[1].Value.Uint64()
+	}
+	if h.kvEvents != nil {
+		resp.KVEvents = h.kvEvents()
+	}
 	if h.instructionRegistry != nil {
 		ii := h.instructionRegistry.Stats()
 		resp.InstructionIntegrity = &ii
@@ -760,9 +827,13 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 // Stats is embedded, so every field it has always had stays at the top level
 // of the response and existing consumers are unaffected.
 type statsResponse struct {
+	History *storage.HistoryStats `json:"history,omitempty"`
 	session.Stats
-	Capabilities         capabilities       `json:"capabilities"`
-	InstructionIntegrity *instruction.Stats `json:"instruction_integrity,omitempty"`
+	HeapLiveBytes        *uint64                      `json:"heap_live_bytes,omitempty"`
+	Goroutines           uint64                       `json:"goroutines,omitempty"`
+	KVEvents             map[string]map[string]uint64 `json:"kv_events,omitempty"`
+	Capabilities         capabilities                 `json:"capabilities"`
+	InstructionIntegrity *instruction.Stats           `json:"instruction_integrity,omitempty"`
 }
 
 // capabilities describes optional subsystems so a client can tell a feature
@@ -864,7 +935,7 @@ func (h *Handler) handleSession(w http.ResponseWriter, r *http.Request) {
 		case "terminate":
 			h.terminateSession(w, sessionID)
 		case "resume":
-			h.resumeSession(w, sessionID)
+			h.resumeSession(w, r, sessionID)
 		case "unpin":
 			h.unpinSession(w, sessionID)
 		default:
@@ -877,10 +948,29 @@ func (h *Handler) handleSession(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// A failed write can have an unknown outcome. Only a notification error
+// means we positively confirmed the block before the failure.
+func writeSessionError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, session.ErrKillNotification):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "kill_notification_failed", "persisted": true})
+	case errors.Is(err, session.ErrSessionChanged):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "session_changed"})
+	case errors.Is(err, session.ErrSessionNotFound):
+		http.Error(w, "Session not found", http.StatusNotFound)
+	default:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "session_store_unavailable"})
+	}
+}
+
 // getSession handles GET /control/sessions/{id}
 func (h *Handler) getSession(w http.ResponseWriter, id string) {
-	sess, ok := h.manager.Get(id)
-	if !ok {
+	sess, err := h.manager.Lookup(id)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	if sess == nil {
 		http.Error(w, "Session not found", http.StatusNotFound)
 		return
 	}
@@ -938,7 +1028,12 @@ func (h *Handler) killSession(w http.ResponseWriter, r *http.Request, id string)
 	if set {
 		override = &kb
 	}
-	if h.manager.KillWithBlock(id, override) {
+	killed, err := h.manager.KillWithBlockChecked(id, override)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	if killed {
 		block := req.Block
 		if !set {
 			block = "default"
@@ -957,29 +1052,65 @@ func (h *Handler) killSession(w http.ResponseWriter, r *http.Request, id string)
 // failed over stays on its fallback; this sends its next request back
 // through normal routing.
 func (h *Handler) unpinSession(w http.ResponseWriter, id string) {
-	if _, ok := h.manager.Get(id); !ok {
-		http.Error(w, "Session not found", http.StatusNotFound)
+	unpinned, err := h.manager.UnpinChecked(id)
+	if err != nil {
+		writeSessionError(w, err)
 		return
 	}
 	status := "not_pinned"
-	if h.manager.Unpin(id) {
+	if unpinned {
 		status = "unpinned"
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": status, "session_id": id})
 }
 
 // resumeSession handles POST /control/sessions/{id}/resume
-func (h *Handler) resumeSession(w http.ResponseWriter, id string) {
+func (h *Handler) resumeSession(w http.ResponseWriter, r *http.Request, id string) {
 	slog.Info("resume request received", "session_id", id)
 
-	if h.manager.Resume(id) {
+	pending := errors.New("approval required")
+	resumed, err := h.manager.ResumeWithCheck(id, func(start time.Time, resumes uint64) error {
+		if h.rules.Requires("session.resume") {
+			req := approval.Request{Action: "session.resume", Subject: principal(r).Subject, SessionID: id}
+			kill := start.UTC().Format(time.RFC3339Nano) + "/" + strconv.FormatUint(resumes, 10)
+			if !h.approvals.Require(w, r, req, nil, kill) {
+				return pending
+			}
+		}
+		client, _, named := strings.Cut(id, ":")
+		if named && h.historyStore != nil {
+			for _, reporter := range h.outcomeReporters {
+				if reporter.Client == client {
+					return h.historyStore.MarkResumed(r.Context(), id, start)
+				}
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, pending) {
+		return
+	}
+	if err != nil {
+		if errors.Is(err, session.ErrSessionStore) || errors.Is(err, session.ErrSessionChanged) {
+			writeSessionError(w, err)
+			return
+		}
+		http.Error(w, "Cannot invalidate prior session outcome", http.StatusServiceUnavailable)
+		return
+	}
+	if resumed {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status":     "resumed",
 			"session_id": id,
 		})
 	} else {
 		// Check if it's terminated
-		if sess, ok := h.manager.Get(id); ok && sess.IsTerminated() {
+		sess, err := h.manager.Lookup(id)
+		if err != nil {
+			writeSessionError(w, err)
+			return
+		}
+		if sess != nil && sess.IsTerminated() {
 			http.Error(w, "Session is terminated and cannot be resumed", http.StatusForbidden)
 			return
 		}
@@ -991,7 +1122,12 @@ func (h *Handler) resumeSession(w http.ResponseWriter, id string) {
 func (h *Handler) terminateSession(w http.ResponseWriter, id string) {
 	slog.Warn("terminate request received", "session_id", id)
 
-	if h.manager.Terminate(id) {
+	terminated, err := h.manager.TerminateChecked(id)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	if terminated {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status":     "terminated",
 			"session_id": id,
@@ -1040,11 +1176,17 @@ type SessionInfo struct {
 	TokensIn       int64          `json:"tokens_in"`
 	TokensOut      int64          `json:"tokens_out"`
 	TokensCached   int64          `json:"tokens_cached"`
-	RiskScore      float64        `json:"risk_score,omitempty"`
-	CurrentAction  string         `json:"current_action,omitempty"`
-	FailedBackends []string       `json:"failed_backends,omitempty"`
-	PinnedBackend  string         `json:"pinned_backend,omitempty"`
 
+	CacheByBackend map[string]session.CacheStats `json:"cache_by_backend,omitempty"`
+
+	RiskScore      float64  `json:"risk_score,omitempty"`
+	CurrentAction  string   `json:"current_action,omitempty"`
+	FailedBackends []string `json:"failed_backends,omitempty"`
+	PinnedBackend  string   `json:"pinned_backend,omitempty"`
+
+	LastTermsFinding *session.TermsFinding `json:"last_terms_finding,omitempty"`
+
+	Agreement          *session.Agreement      `json:"agreement,omitempty"`
 	FailoverEvents     []session.FailoverEvent `json:"failover_events,omitempty"`
 	TranslationDropped map[string]int          `json:"translation_dropped,omitempty"`
 
@@ -1102,9 +1244,13 @@ func (h *Handler) buildSessionInfo(snap *session.Session, sess *session.Session)
 		TokensIn:       snap.TokensIn,
 		TokensOut:      snap.TokensOut,
 		TokensCached:   snap.TokensCached,
+		CacheByBackend: snap.CacheByBackend,
 		FailedBackends: snap.FailedBackends,
 		PinnedBackend:  snap.PinnedBackend,
 
+		LastTermsFinding: snap.LastTermsFinding,
+
+		Agreement:          snap.Agreement,
 		FailoverEvents:     snap.FailoverEvents,
 		TranslationDropped: snap.TranslationDropped,
 		Terminated:         snap.Terminated,
@@ -1200,15 +1346,16 @@ func (h *Handler) getSessionTurns(w http.ResponseWriter, r *http.Request, id str
 		}
 	}
 
-	// Add tool calls
+	// Add tool calls. Their arguments and results are content the model or a
+	// tool produced, so they are redacted here like the messages above.
 	for _, tc := range snap.ToolCallHistory {
 		turns = append(turns, TurnEntry{
 			Timestamp: tc.Timestamp,
 			Type:      "tool_call",
 			ToolName:  tc.ToolName,
 			ToolType:  tc.ToolType,
-			Arguments: tc.Arguments,
-			Result:    tc.Result,
+			Arguments: h.redactArguments(tc.Arguments),
+			Result:    h.redactText(tc.Result),
 		})
 	}
 
@@ -1252,6 +1399,32 @@ func (h *Handler) getSessionTurns(w http.ResponseWriter, r *http.Request, id str
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// redactText applies the handler's redactor to served text, if there is one.
+func (h *Handler) redactText(text string) string {
+	if h.redactor == nil || text == "" {
+		return text
+	}
+	return h.redactor.RedactBody(text)
+}
+
+// redactArguments returns a tool call's arguments with every string value
+// redacted. The recorded arguments are not changed. If they cannot be
+// rebuilt after redaction they are withheld rather than served raw.
+func (h *Handler) redactArguments(args map[string]any) map[string]any {
+	if h.redactor == nil || len(args) == 0 {
+		return args
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return map[string]any{"redaction_error": "arguments withheld"}
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(h.redactor.RedactBody(string(raw))), &out); err != nil {
+		return map[string]any{"redaction_error": "arguments withheld"}
+	}
+	return out
 }
 
 // sortTurns sorts turn entries by timestamp (ascending).
@@ -1739,27 +1912,28 @@ func (h *Handler) handleVoiceSessions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Collect all voice sessions across all WebSocket connections
-	managers := h.wsHandler.ListVoiceManagers()
+	parents := h.wsHandler.VoiceParentIDs()
 	allSessions := make([]websocket.VoiceSessionInfo, 0)
 	stats := make(map[string]int)
 
-	for sessionID, mgr := range managers {
+	for _, sessionID := range parents {
 		sessions := h.wsHandler.ListVoiceSessions(sessionID)
 		allSessions = append(allSessions, sessions...)
 
-		// Count by state
 		for _, vs := range sessions {
 			stats[vs.State]++
 		}
-		mgrStats := mgr.Stats()
-		stats["active"] = mgrStats.ActiveSessions
-		stats["completed"] = mgrStats.CompletedSessions
+	}
+	// Preserve the API's live/completed totals across all connections.
+	if len(parents) > 0 {
+		stats["completed"] = stats[websocket.VoiceSessionTerminated.String()]
+		stats["active"] = len(allSessions) - stats["completed"]
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"voice_sessions":     allSessions,
 		"total":              len(allSessions),
-		"websocket_sessions": len(managers),
+		"websocket_sessions": len(parents),
 		"stats":              stats,
 	})
 }
@@ -1829,12 +2003,7 @@ func (h *Handler) listVoiceSessions(w http.ResponseWriter, sessionID string) {
 		return
 	}
 
-	mgr := h.wsHandler.GetVoiceManager(sessionID)
-	var stats interface{}
-	if mgr != nil {
-		stats = mgr.Stats()
-	}
-
+	stats := websocket.VoiceStats(sessions)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"session_id":     sessionID,
 		"voice_sessions": sessions,
@@ -1851,20 +2020,21 @@ func (h *Handler) getVoiceSession(w http.ResponseWriter, sessionID, voiceID stri
 		return
 	}
 
+	snap := vs.Snapshot()
 	info := websocket.VoiceSessionInfo{
-		ID:              vs.ID,
-		ParentSessionID: vs.ParentSessionID,
-		State:           vs.GetState().String(),
-		AudioFramesIn:   vs.AudioFramesIn,
-		AudioFramesOut:  vs.AudioFramesOut,
-		AudioBytesIn:    vs.AudioBytesIn,
-		AudioBytesOut:   vs.AudioBytesOut,
-		AudioDurationMs: vs.AudioDurationMs,
-		TurnCount:       vs.TurnCount,
-		Model:           vs.Model,
-		Voice:           vs.Voice,
-		Language:        vs.Language,
-		Metadata:        vs.Metadata,
+		ID:              snap.ID,
+		ParentSessionID: snap.ParentSessionID,
+		State:           snap.State.String(),
+		AudioFramesIn:   snap.AudioFramesIn,
+		AudioFramesOut:  snap.AudioFramesOut,
+		AudioBytesIn:    snap.AudioBytesIn,
+		AudioBytesOut:   snap.AudioBytesOut,
+		AudioDurationMs: snap.AudioDurationMs,
+		TurnCount:       snap.TurnCount,
+		Model:           snap.Model,
+		Voice:           snap.Voice,
+		Language:        snap.Language,
+		Metadata:        snap.Metadata,
 	}
 
 	writeJSON(w, http.StatusOK, info)

@@ -48,7 +48,7 @@ body {
 /* App Layout */
 .app-layout {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: var(--topnav-height) 1fr;
   grid-template-areas:
     "topnav"
@@ -288,6 +288,8 @@ body {
 
 .panel-header {
   display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
   justify-content: space-between;
   align-items: center;
   padding: 1rem 1.25rem;
@@ -392,7 +394,7 @@ body {
 
 .table-container {
   overflow-x: auto;
-  max-height: calc(100vh - 300px);
+  max-height: max(12rem, calc(100vh - 300px));
   overflow-y: auto;
 }
 
@@ -561,6 +563,7 @@ body {
 }
 
 .modal-body {
+  overflow-wrap: anywhere;
   padding: 1.5rem;
 }
 
@@ -903,6 +906,7 @@ body {
 /* Voice Session Specific */
 .voice-info {
   display: flex;
+  flex-wrap: wrap;
   gap: 2rem;
   margin-bottom: 1rem;
 }
@@ -943,6 +947,7 @@ body {
 /* Settings Page */
 .settings-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.75rem;
   align-items: center;
   margin-bottom: 1.5rem;
@@ -987,7 +992,7 @@ body {
 
 .settings-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   gap: 1.25rem;
 }
 
@@ -1181,15 +1186,51 @@ body {
   }
 }
 
+/* Allow for the optional Voice tab and the live session count. */
+@media (max-width: 1120px) {
+  .topnav { gap: 0.5rem; }
+  .topnav-item { padding: 0.5rem; min-height: 44px; }
+  .refresh-indicator { display: none; }
+}
+
+@media (max-width: 940px) {
+  .topnav-item {
+    flex-direction: column;
+    justify-content: center;
+    gap: 0.25rem;
+    font-size: 0.6875rem;
+    padding: 0.25rem 0.5rem;
+  }
+}
+
+@media (max-width: 700px) {
+  :root { --topnav-height: 96px; }
+  .topnav {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    grid-template-rows: 42px 1fr;
+    gap: 0;
+    padding: 0 0.375rem 0.25rem;
+  }
+  .topnav-logo { margin-left: 0.375rem; }
+  .topnav-logo svg { width: 23px; height: 23px; }
+  .topnav-right { justify-self: end; margin-right: 0.375rem; }
+  .refresh-indicator { display: flex; }
+  .topnav-items { grid-area: 2 / 1 / 3 / -1; margin: 0; }
+  .topnav-item { flex: 1; padding: 0.25rem 0; min-width: 0; font-size: 0.625rem; }
+  .topnav-item:first-child { flex-grow: 1.2; }
+  .topnav-item svg { width: 18px; height: 18px; }
+  .main-content { padding: 0.75rem; }
+}
+
+@media (max-width: 374px) {
+  .topnav-item span { display: none; }
+  .topnav-item svg { width: 20px; height: 20px; }
+  .topnav-right { gap: 0.5rem; }
+  .refresh-indicator { display: none; }
+}
+
 @media (max-width: 768px) {
-  .topnav-item span {
-    display: none;
-  }
-
-  .topnav-logo-text {
-    display: none;
-  }
-
   .metrics-row {
     grid-template-columns: repeat(2, 1fr);
   }
@@ -1268,6 +1309,7 @@ body {
 /* Sessions Page */
 .sessions-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   margin-bottom: 1rem;
@@ -1276,6 +1318,7 @@ body {
 
 .sessions-filters {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.375rem;
 }
 
@@ -1420,7 +1463,38 @@ body {
   display: flex;
   align-items: center;
   gap: 0.75rem;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1120px) {
+  .session-row {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0.75rem;
+  }
+  .session-row-center { grid-area: 2 / 1 / 3 / -1; flex-wrap: wrap; }
+  .session-row-right { justify-content: flex-end; }
+}
+
+@media (max-width: 700px) {
+  .sessions-toolbar .search-input-wrapper,
+  .panel-actions,
+  .panel-actions .search-input-wrapper,
+  .search-input { width: 100%; }
+  .session-row { display: flex; flex-direction: column; align-items: stretch; padding: 0.75rem; }
+  .session-row-left { flex-wrap: wrap; }
+  .session-row-center { gap: 0.5rem 1rem; }
+  .session-row-right { justify-content: flex-start; gap: 0.5rem; }
+  .session-row-right .btn-secondary { margin-left: auto; }
+}
+
+@media (max-width: 700px), (pointer: coarse) {
+  .btn, .filter-chip, .search-input, .kill-control select, .kill-control input {
+    min-height: 40px;
+    min-width: 40px;
+    justify-content: center;
+  }
+  .btn.btn-xs { font-size: 0.75rem; padding: 0.375rem 0.625rem; }
 }
 
 .session-row-risk {
@@ -1534,6 +1608,8 @@ body {
   min-width: 0;
 }
 
+.turn-violation-row .turn-content { white-space: normal; overflow-wrap: anywhere; }
+
 .turn-violation-row .turn-pill {
   font-weight: 700;
 }
@@ -1578,7 +1654,33 @@ body {
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+@media (min-width: 701px) {
+  .detail-header-right { flex-shrink: 0; max-width: 60%; }
+}
+
+@media (max-width: 700px) {
+  .modal-overlay { padding: 0.5rem; }
+  .detail-modal { max-height: calc(100dvh - 1rem); }
+  .detail-header { flex-direction: column; align-items: stretch; padding: 0.75rem; }
+  .detail-header-left { gap: 0.5rem; overflow-wrap: anywhere; }
+  .detail-header-right .btn-icon { margin-left: auto; }
+  .modal-header, .modal-body { padding: 0.875rem; }
+  .voice-info { gap: 0.75rem; }
+  .session-turns { padding-left: 0; }
+  .session-turn { flex-wrap: wrap; gap: 0.25rem 0.5rem; }
+  .turn-content, .turn-detail { flex-basis: 100%; padding-left: 1.75rem; }
+  .turn-content, .turn-detail, .turn-meta, .turn-pill { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+  .detail-modal .detail-metrics { gap: 0.75rem 1rem; padding: 0.75rem; }
+}
+
+/* Keep the entire conversation reachable when the header and metrics
+   occupy most of a short landscape viewport. */
+@media (max-height: 540px), (max-width: 700px) {
+  .detail-modal { display: block; }
+  .detail-modal .detail-body { overflow: visible; }
 }
 
 .detail-session-id {
@@ -1791,6 +1893,7 @@ body {
 }
 
 .detail-section-body {
+  overflow-wrap: anywhere;
   padding: 0 1.25rem 0.75rem;
 }
 
@@ -2082,7 +2185,7 @@ body {
 }
 
 .kpi-sparkline {
-  flex-shrink: 0;
+  min-width: 0;
   opacity: 0.7;
 }
 
@@ -2162,6 +2265,7 @@ body {
 /* Dashboard tables */
 .dashboard-table {
   width: 100%;
+  overflow-wrap: anywhere;
   border-collapse: collapse;
   font-size: 0.8125rem;
 }
@@ -2189,6 +2293,30 @@ body {
 
 .dashboard-session-row {
   cursor: pointer;
+}
+
+/* Keep the session identity and actions together when columns no longer fit. */
+@media (max-width: 700px) {
+  .kpi-card, .scorecard-row .scorecard, .policy-preset-row .policy-preset-card { padding: 0.75rem; }
+  .kpi-value, .scorecard-row .scorecard-value { font-size: 1.375rem; overflow-wrap: anywhere; }
+  .dashboard-table :is(th, td) { padding: 0.5rem; }
+  .session-table, .session-table tbody { display: block; }
+  .session-table thead { display: none; }
+  .dashboard-session-row {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    gap: 0.625rem;
+    padding: 0.75rem;
+    border-top: 1px solid var(--border-color);
+  }
+  .session-table .dashboard-session-row td { border: 0; padding: 0; }
+  .dashboard-session-row td:nth-child(even) { justify-self: end; }
+  .dashboard-session-row td[data-label]::before { content: attr(data-label) ' '; color: var(--text-muted); }
+  .dashboard-session-row td:is(.tool-pills-cell, :last-child) { grid-column: 1 / -1; }
+  .dashboard-session-row td.tool-pills-cell { justify-self: start; }
+  .dashboard-session-row td:last-child { justify-self: end; }
+  .dashboard-session-row td:last-child:empty { display: none; }
 }
 
 .dashboard-session-row:hover td {
@@ -2265,6 +2393,8 @@ body {
 .tooluse-chart-header,
 .tooluse-table-header {
   display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
   justify-content: space-between;
   align-items: center;
   padding: 0.75rem 1.25rem;
@@ -2281,6 +2411,7 @@ body {
 
 .tooluse-legend {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.75rem;
 }
 
@@ -2491,6 +2622,12 @@ body {
   vertical-align: top;
 }
 
+@media (min-width: 701px) and (max-width: 1120px) {
+  .policy-rules-table th, .policy-rules-table td { padding-inline: 0.5rem; }
+  .policy-rules-table td:first-child { overflow-wrap: anywhere; }
+  .policy-rules-table td:not(:first-child) { white-space: nowrap; }
+}
+
 .policy-rules-table tbody tr:last-child td {
   border-bottom: none;
 }
@@ -2550,6 +2687,31 @@ body {
   color: var(--text-dim);
 }
 
+/* On phones each history, voice or policy record keeps its own column labels. */
+@media (max-width: 700px) {
+  .table-container { max-height: none; }
+  :is(.data-table, .policy-rules-table), :is(.data-table, .policy-rules-table) tbody { display: block; }
+  :is(.data-table, .policy-rules-table) thead { display: none; }
+  :is(.data-table, .policy-rules-table) tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem;
+    padding: 1rem;
+    border-bottom: 1px solid var(--border-color);
+  }
+  :is(.data-table, .policy-rules-table) td { padding: 0; border: 0; overflow-wrap: anywhere; }
+  :is(.data-table, .policy-rules-table) td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 0.25rem;
+    font: 0.6875rem sans-serif;
+    color: var(--text-muted);
+    text-transform: uppercase;
+  }
+  .policy-rules-table td:first-child { grid-column: 1 / -1; }
+  .panel-footer { flex-wrap: wrap; gap: 0.75rem; }
+}
+
 /* Recent violations list */
 .policy-violations-list {
   display: flex;
@@ -2558,6 +2720,7 @@ body {
 
 .policy-violation-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.625rem;
   padding: 0.375rem 1.25rem;
@@ -2585,8 +2748,14 @@ body {
 }
 
 .policy-violation-rule {
+  overflow-wrap: anywhere;
   color: var(--text-secondary);
   font-weight: 500;
+}
+
+@media (max-width: 700px) {
+  .policy-violation-row { padding: 0.75rem 1rem; }
+  .policy-violation-rule { flex-basis: 100%; }
 }
 
 .policy-violation-snippet {

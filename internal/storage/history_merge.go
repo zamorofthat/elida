@@ -2,7 +2,10 @@ package storage
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"elida/internal/policy"
@@ -49,36 +52,161 @@ type priorHistory struct {
 }
 
 // loadPriorHistory returns the history the session being saved must carry.
+// A decode error must abort the write. Treating unreadable evidence as
+// empty would let the replacement row erase it on the next save.
+// The boolean is true when a delayed ending must update only evidence.
 //   - No stored row: none.
 //   - A stored row from the same session (equal start_time): the prior
 //     history that row already carried.
 //   - A stored row from an earlier session: everything that row holds,
 //     which already includes its own prior history.
-func loadPriorHistory(tx *sql.Tx, id string, start time.Time) (priorHistory, error) {
+func loadPriorHistory(tx *sql.Tx, record *SessionRecord) (priorHistory, bool, error) {
+	id, start := record.ID, record.StartTime
 	var storedStart time.Time
-	var captured, violations, shadow, decisions, cshadow, prior sql.NullString
-	err := tx.QueryRow(`SELECT start_time, captured_content, violations, semantic_shadow, semantic_decisions, correlation_shadow, prior_history FROM sessions WHERE id = ?`, id).
-		Scan(&storedStart, &captured, &violations, &shadow, &decisions, &cshadow, &prior)
+	var storedEnd sql.NullTime
+	var state sql.NullString
+	var captured, violations, shadow, decisions, cshadow, prior, resumed sql.NullString
+	err := tx.QueryRow(`SELECT start_time, end_time, state, captured_content, violations, semantic_shadow, semantic_decisions, correlation_shadow, prior_history,
+		CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.resumed') END FROM sessions WHERE id = ?`, id).
+		Scan(&storedStart, &storedEnd, &state, &captured, &violations, &shadow, &decisions, &cshadow, &prior, &resumed)
 	if err == sql.ErrNoRows {
-		return priorHistory{}, nil
+		return priorHistory{}, false, nil
 	}
 	if err != nil {
-		return priorHistory{}, fmt.Errorf("read stored session: %w", err)
+		return priorHistory{}, false, fmt.Errorf("read stored session: %w", err)
 	}
 	var p priorHistory
-	if storedStart.Equal(start) {
-		unmarshalJSON(prior, &p, "prior_history", id)
-		return p, nil
+	same := storedStart.Equal(start)
+	if same && prior.Valid && prior.String != "" {
+		if err := json.Unmarshal([]byte(prior.String), &p); err != nil {
+			return p, false, fmt.Errorf("read prior history: %w", err)
+		}
 	}
-	unmarshalJSON(violations, &p.Violations, "violations", id)
-	unmarshalJSON(captured, &p.CapturedContent, "captured_content", id)
-	unmarshalJSON(shadow, &p.SemanticShadow, "semantic_shadow", id)
+	if same && resumed.String != "true" && record.Metadata["resumed"] != "true" {
+		return p, false, nil
+	}
+
+	var saved SessionRecord
 	var sd semanticDecisionsColumn
-	unmarshalJSON(decisions, &sd, "semantic_decisions", id)
-	p.SemanticDecisions = sd.Decisions
-	p.SemanticDecisionsDropped = sd.Dropped
-	unmarshalJSON(cshadow, &p.CorrelationShadow, "correlation_shadow", id)
-	return p, nil
+	for _, field := range []struct {
+		name string
+		raw  sql.NullString
+		dst  any
+	}{
+		{"violations", violations, &saved.Violations},
+		{"captured_content", captured, &saved.CapturedContent},
+		{"semantic_shadow", shadow, &saved.SemanticShadow},
+		{"semantic_decisions", decisions, &sd},
+		{"correlation_shadow", cshadow, &saved.CorrelationShadow},
+	} {
+		if field.raw.Valid && field.raw.String != "" {
+			if err := json.Unmarshal([]byte(field.raw.String), field.dst); err != nil {
+				return p, false, fmt.Errorf("read stored %s: %w", field.name, err)
+			}
+		}
+	}
+	saved.SemanticDecisions, saved.SemanticDecisionsDropped = sd.Decisions, sd.Dropped
+	if !same {
+		// A reused ID starts with no evaluator verdicts. This rolls back
+		// with the session write if saving fails.
+		if _, err := tx.Exec("DELETE FROM session_outcomes WHERE session_id=?", id); err != nil {
+			return p, false, fmt.Errorf("reset session outcomes: %w", err)
+		}
+		return historyOf(saved), false, nil
+	}
+
+	// mergeHistory puts older instances first, except in newest-first
+	// shadow lists. Set them aside so a resume cannot replace their
+	// findings or count their dropped decisions a second time.
+	saved.Violations = keepTail(saved.Violations, len(saved.Violations)-len(p.Violations))
+	saved.CapturedContent = keepTail(saved.CapturedContent, len(saved.CapturedContent)-len(p.CapturedContent))
+	saved.SemanticShadow = keepHead(saved.SemanticShadow, len(saved.SemanticShadow)-len(p.SemanticShadow))
+	saved.CorrelationShadow = keepHead(saved.CorrelationShadow, len(saved.CorrelationShadow)-len(p.CorrelationShadow))
+	saved.SemanticDecisions = keepTail(saved.SemanticDecisions, len(saved.SemanticDecisions)-len(p.SemanticDecisions))
+	saved.SemanticDecisionsDropped -= p.SemanticDecisionsDropped
+
+	// A delayed kill can own evidence even after the resumed session
+	// completed. Merge in lifecycle order regardless of SQLite write order.
+	late := resumed.String == "true" && record.State == "killed" &&
+		(state.String == "completed" || state.String == "timeout" || storedEnd.Time.After(record.EndTime))
+	if late {
+		saved.ID = id
+		*record = mergeResumedHistory(saved, *record)
+	} else {
+		if record.Metadata["resumed"] != "true" {
+			record.Metadata = maps.Clone(record.Metadata)
+			if record.Metadata == nil {
+				record.Metadata = make(map[string]string)
+			}
+			record.Metadata["resumed"] = "true"
+		}
+		*record = mergeResumedHistory(*record, saved)
+	}
+	return p, late, nil
+}
+
+func historyOf(r SessionRecord) priorHistory {
+	return priorHistory{
+		Violations: r.Violations, CapturedContent: r.CapturedContent,
+		SemanticShadow: r.SemanticShadow, CorrelationShadow: r.CorrelationShadow,
+		SemanticDecisions: r.SemanticDecisions, SemanticDecisionsDropped: r.SemanticDecisionsDropped,
+	}
+}
+
+// mergeResumedHistory keeps distinct findings from both endings but only
+// the latest anomaly snapshot per rule. Neither input may be mutated:
+// the original ending still supplies its own audit events and telemetry.
+func mergeResumedHistory(later, earlier SessionRecord) SessionRecord {
+	later.Violations = slices.Clone(later.Violations)
+	rules := make(map[string]int, len(later.Violations))
+	for i, v := range later.Violations {
+		rules[v.RuleName] = i
+	}
+	history := historyOf(earlier)
+	history.Violations = nil
+	for _, v := range earlier.Violations {
+		if i, ok := rules[v.RuleName]; ok && v.Anomaly != nil {
+			current := later.Violations[i]
+			if current.Timestamp.Before(v.Timestamp) || (current.EventID == v.EventID && current.Anomaly == nil) {
+				later.Violations[i] = v
+			}
+			continue
+		}
+		history.Violations = append(history.Violations, v)
+	}
+	// A later policy snapshot may only have a partial copy of a request
+	// that the earlier ending drained from the full capture buffer.
+	if len(later.CapturedContent) > 0 && len(earlier.CapturedContent) > 0 {
+		later.CapturedContent = slices.Clone(later.CapturedContent)
+		byRequest := make(map[string]CapturedRequest, len(earlier.CapturedContent))
+		for _, c := range earlier.CapturedContent {
+			byRequest[captureKey(c)] = c
+		}
+		for i := range later.CapturedContent {
+			c := &later.CapturedContent[i]
+			if old, ok := byRequest[captureKey(*c)]; ok {
+				c.RequestBody = completeBody(c.RequestBody, old.RequestBody)
+				c.ResponseBody = completeBody(c.ResponseBody, old.ResponseBody)
+				if c.StatusCode == 0 {
+					c.StatusCode = old.StatusCode
+				}
+			}
+		}
+	}
+	// Overlapping snapshots can report the same cumulative drops.
+	dropped := later.SemanticDecisionsDropped
+	later.SemanticDecisionsDropped = 0
+	merged, _ := mergeHistory(later, history)
+	merged.SemanticDecisionsDropped = max(dropped, merged.SemanticDecisionsDropped)
+	return merged
+}
+
+// completeBody preserves the newer redaction if the two copies differ.
+func completeBody(current, previous string) string {
+	if current == "" || sameBody(current, previous) {
+		return fuller(current, previous)
+	}
+	return current
 }
 
 // violationKey identifies a violation occurrence: its EventID when present,

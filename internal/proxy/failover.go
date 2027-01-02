@@ -223,8 +223,14 @@ func (fc *FailoverController) pickFallback(excluded []string, eligible func(*Bac
 		return b.Healthy && !contains(excluded, b.Name) && (eligible == nil || eligible(b))
 	}
 
-	// If explicit fallback order is configured, use it
+	// Eligibility checks can emit an audit event. Check each destination
+	// once across the configured order and the priority fallback.
+	ordered := make(map[string]bool)
 	for _, name := range fc.config.FallbackOrder {
+		if ordered[name] {
+			continue
+		}
+		ordered[name] = true
 		if backend, ok := fc.backends[name]; ok && usable(backend) {
 			return backend, nil
 		}
@@ -233,7 +239,7 @@ func (fc *FailoverController) pickFallback(excluded []string, eligible func(*Bac
 	// Otherwise, select by priority
 	var bestBackend *Backend
 	for _, backend := range fc.backends {
-		if !usable(backend) {
+		if ordered[backend.Name] || !usable(backend) {
 			continue
 		}
 		if bestBackend == nil || backend.Priority < bestBackend.Priority {

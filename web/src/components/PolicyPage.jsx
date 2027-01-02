@@ -159,21 +159,21 @@ export function PolicyPage() {
                   const matches = violationCounts[rule.name] || 0
                   return (
                     <tr key={i} class={matches > 0 ? 'policy-rule-matched' : ''}>
-                      <td>
+                      <td data-label="Rule">
                         <div class="policy-rule-name">{rule.name}</div>
                         {rule.description && (
                           <div class="policy-rule-desc">{rule.description}</div>
                         )}
                       </td>
-                      <td class="mono">{rule.type}</td>
-                      <td class="mono">{rule.target || 'both'}</td>
-                      <td><SeverityBadge severity={rule.severity} /></td>
-                      <td>
+                      <td data-label="Type" class="mono">{rule.type}</td>
+                      <td data-label="Target" class="mono">{rule.target || 'both'}</td>
+                      <td data-label="Severity"><SeverityBadge severity={rule.severity} /></td>
+                      <td data-label="Action">
                         <span class={'policy-action-badge action-' + (rule.action || 'flag')}>
                           {rule.action || 'flag'}
                         </span>
                       </td>
-                      <td>
+                      <td data-label="Matches">
                         {matches > 0 ? (
                           <span class="policy-match-count">{matches}</span>
                         ) : (

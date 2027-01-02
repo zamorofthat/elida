@@ -40,6 +40,10 @@ func (h Home) LogDir() string          { return filepath.Join(h.Dir, "logs") }
 func (h Home) LogPath() string         { return filepath.Join(h.LogDir(), "elida.log") }
 func (h Home) InstallInfoPath() string { return filepath.Join(h.Dir, "install.json") }
 
+// SettingsPath is where the server keeps settings saved from the dashboard:
+// beside the config file it was started with.
+func (h Home) SettingsPath() string { return filepath.Join(h.Dir, "settings.yaml") }
+
 // StderrLogPath is where the background service's own stderr goes: what
 // ELIDA prints before its log file is open, such as a config that fails to
 // load.

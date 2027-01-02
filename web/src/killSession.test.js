@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { AUTH_KEY } from './apiFetch'
 import { killSessionRequest } from './killSession'
 
 describe('killSessionRequest', () => {
@@ -6,6 +7,7 @@ describe('killSessionRequest', () => {
   beforeEach(() => {
     fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
+    vi.stubGlobal('localStorage', { getItem: (key) => key === AUTH_KEY ? 'test-key' : null })
   })
   afterEach(() => vi.unstubAllGlobals())
 
@@ -15,6 +17,7 @@ describe('killSessionRequest', () => {
     const [url, opts] = fetchMock.mock.calls[0]
     expect(url).toBe('/control/sessions/s1/kill')
     expect(opts.method).toBe('POST')
+    expect(opts.headers.Authorization).toBe('Bearer test-key')
     expect(opts.body).toBeUndefined()
   })
 

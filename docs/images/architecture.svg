@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="360" viewBox="0 0 1000 360" role="img" aria-labelledby="title desc">
+  <title id="title">How ELIDA controls an agent session</title>
+  <desc id="desc">Agents send requests to the ELIDA proxy. It checks session state and policy before routing allowed requests to a model API. Operators can inspect and stop live sessions over a separate control API.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse">
+      <path d="M1 1l5 3-5 3" fill="none" stroke="#818cf8" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 20px; font-weight: 600 }
+      .small { font-size: 17px; font-weight: 400; fill: #cbd5e1 }
+      .label { font-size: 14px; font-weight: 700; fill: #c7d2fe; letter-spacing: 2px }
+      .box { fill: #172237; stroke: #354360; stroke-width: 1.5 }
+      .arrow { fill: none; stroke: #818cf8; stroke-width: 2.5; marker-end: url(#arrow) }
+    </style>
+  </defs>
+  <rect width="1000" height="360" rx="18" fill="#0d1525"/>
+  <rect x="26" y="48" width="212" height="148" rx="12" class="box"/>
+  <text x="132" y="80" class="label">AI CLIENTS</text>
+  <text x="132" y="114">Claude Code</text>
+  <text x="132" y="143">Codex</text>
+  <text x="132" y="172" class="small">Custom agents</text>
+  <path d="M238 122H308" class="arrow"/>
+
+  <rect x="318" y="26" width="364" height="192" rx="14" fill="#222557" stroke="#818cf8" stroke-width="2"/>
+  <g transform="translate(437 47)">
+    <rect width="28" height="28" rx="7" fill="#6366f1"/>
+    <path d="M7 7h14v2.8H7zM7 12.6h10.5v2.8H7zM7 18.2h14V21H7z" fill="#fff"/>
+  </g>
+  <text x="516" y="70" style="font-size:25px;letter-spacing:1px">ELIDA</text>
+  <text x="500" y="108">Identify the session</text>
+  <text x="500" y="139">Apply policy</text>
+  <text x="500" y="170">Route allowed requests</text>
+  <text x="500" y="198" class="small">Track usage and decisions</text>
+
+  <path d="M682 122H752" class="arrow"/>
+  <rect x="762" y="48" width="212" height="148" rx="12" class="box"/>
+  <text x="868" y="80" class="label">MODEL APIS</text>
+  <text x="868" y="114">Anthropic</text>
+  <text x="868" y="143">OpenAI · Mistral</text>
+  <text x="868" y="172" class="small">Local inference</text>
+
+  <path d="M500 229V261" class="arrow" marker-start="url(#arrow)"/>
+  <rect x="221" y="272" width="558" height="64" rx="12" class="box"/>
+  <text x="500" y="299">Dashboard and control API</text>
+  <text x="500" y="322" class="small">Inspect findings · Stop a session · Review history</text>
+</svg>

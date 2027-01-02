@@ -6,18 +6,25 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/google/uuid"
 
+	"elida/internal/approval"
 	"elida/internal/config"
 	"elida/internal/instruction"
 	"elida/internal/policy"
@@ -54,6 +61,10 @@ type WebSocketHandler interface {
 
 // Proxy handles proxying requests to the backend
 type Proxy struct {
+	governance
+	cacheSecret []byte
+	kv          *kvRouter
+
 	config                  *config.Config
 	store                   session.Store
 	manager                 *session.Manager
@@ -131,6 +142,18 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 		manager: manager,
 	}
 
+	if err := cfg.ValidateKV(); err != nil {
+		return nil, err
+	}
+	if cfg.Isolation.Enabled {
+		p.cacheSecret = []byte(os.Getenv(strings.TrimPrefix(cfg.Isolation.SaltSecretRef, "env:")))
+		if len(p.cacheSecret) < 32 {
+			return nil, fmt.Errorf("cache secret unavailable")
+		}
+	}
+	if cfg.KV.Enabled {
+		p.kv = newKV(cfg.KV)
+	}
 	nets, err := parseTrustedNetworks(cfg.Proxy.Auth.TrustedNetworks)
 	if err != nil {
 		return nil, fmt.Errorf("parsing proxy.auth.trusted_networks: %w", err)
@@ -141,6 +164,17 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 		opt(p)
 	}
 
+	if err := p.initGovernance(); err != nil {
+		return nil, err
+	}
+	if cfg.AgentControls.Mode == "enforce" {
+		if p.policy != nil {
+			p.policy.SetMetadataOnlySessions(governedAgentID)
+		}
+		if p.instructionRegistry != nil {
+			p.instructionRegistry.SetMetadataOnlySessions(governedAgentID)
+		}
+	}
 	// Default telemetry to noop if not provided
 	if p.telemetry == nil {
 		p.telemetry = telemetry.NoopProvider()
@@ -157,7 +191,7 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 				return nil, err
 			}
 		} else {
-			r, err = router.NewSingleBackendRouter(cfg.Backend)
+			r, err = router.NewSingleBackendRouter(cfg.Backend, cfg.Routing.BlockedModels...)
 			if err != nil {
 				return nil, err
 			}
@@ -165,6 +199,9 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 		p.router = r
 	}
 
+	if cfg.Session.Agreement.EffectiveMode() != "disabled" {
+		manager.EnableTermsObservation()
+	}
 	// Pre-compile trusted tag regex patterns (avoids re-compilation per request)
 	for _, tag := range cfg.Policy.Trust.TrustedTags {
 		// For stripping (no capture group) — used by policy engine
@@ -186,6 +223,14 @@ func New(cfg *config.Config, store session.Store, manager *session.Manager, opts
 		)
 	}
 
+	if p.kv != nil && slices.Contains(cfg.KV.Levels, "events") {
+		if err := p.kv.startEvents(); err != nil {
+			return nil, err
+		}
+	}
+	if p.kv != nil {
+		p.kv.startMetrics(cfg.Backends)
+	}
 	return p, nil
 }
 
@@ -238,6 +283,15 @@ func isWebSocketRequest(r *http.Request) bool {
 	isWebSocket := strings.EqualFold(upgrade, "websocket")
 
 	return hasUpgrade && isWebSocket
+}
+
+// Chat upgrades and their /ws alias share the implicit session of a chat
+// POST. Other endpoints keep the selected backend's HTTP session ID.
+func usesChatSessionScope(r *http.Request, upgrade bool) bool {
+	if upgrade && r.URL.Path == "/ws" {
+		return true
+	}
+	return r.URL.Path == "/v1/chat/completions" && (upgrade || r.Method == http.MethodPost)
 }
 
 // TTSRequestInfo contains parsed TTS request details
@@ -308,12 +362,30 @@ func parseTTSRequest(provider string, body []byte) *TTSRequestInfo {
 
 // ServeHTTP handles incoming requests
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// An existing deployment may use a reserved header for local identity.
+	// Strip that one only from outbound copies.
+	turnRefs := r.Header.Values(turnHeader)
+	for name := range r.Header {
+		if isAgentHeader(name) && !strings.EqualFold(name, p.config.Session.Header) {
+			delete(r.Header, name)
+		}
+	}
+	enforceTools := p.config.AgentControls.Mode == "enforce"
+	agentControlsEnabled := p.config.AgentControls.Mode == "observe" || enforceTools
+	if agentControlsEnabled && (r.URL.Path == "/v1/tool-turns" || strings.HasPrefix(r.URL.Path, "/v1/tool-operations/")) {
+		http.NotFound(w, r)
+		return
+	}
+	if agentControlsEnabled && (r.URL.Path == "/v1/nodes" || strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/root")) {
+		http.NotFound(w, r)
+		return
+	}
 	// Proxy authentication check (skip health endpoints). A request that
 	// authenticates with a per-client key is that client (authClient); the
 	// shared key and a trusted network carry no client name.
 	authClient := ""
 	if p.config.Proxy.Auth.Enabled && !isHealthEndpoint(r.URL.Path) {
-		if p.isTrustedClient(r) {
+		if p.isTrustedClient(r) && !(p.config.Isolation.Enabled && (p.config.Isolation.Mode != "shared" || p.config.Isolation.SessionRisk > 0)) {
 			slog.Debug("proxy auth bypassed for trusted network client", "remote_addr", r.RemoteAddr)
 		} else {
 			client, ok := p.authenticateClient(r)
@@ -329,11 +401,76 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Authenticated requests rejected before ClaimToolTurn (for example
+	// ambiguous headers) also revoke the proposal they interrupted.
+	var rejectTurn func()
+	if enforceTools && authClient != "" {
+		if raw := p.resolveSessionID(r, nil); strings.HasPrefix(raw, session.AgentJobPrefix) {
+			rejectTurn = p.manager.OnRejectedToolTurn(authClient, raw)
+			defer func() {
+				if rejectTurn != nil {
+					rejectTurn()
+				}
+			}()
+		}
+	}
+	dlp := p.catalogDLP(r, authClient)
+	if dlp != nil && (!enforceTools || r.Method != http.MethodPost ||
+		(r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/chat/completions") ||
+		r.URL.RawPath != "" || r.URL.RawQuery != "" || len(r.Header.Values("Upgrade")) != 0 || len(r.Header.Values("Content-Encoding")) != 0) {
+		termsError(w, "unsupported_agreement")
+		return
+	}
+	governed := p.config.GovernsInference()
+	if governed && !p.governedEndpoint(w, r, authClient) {
+		return
+	}
+
+	if p.config.Isolation.Enabled {
+		i := p.config.Isolation
+		if (i.Mode != "shared" || i.SessionRisk > 0) && authClient == "" {
+			http.Error(w, "Named client required", http.StatusForbidden)
+			return
+		}
+		if r.Method == "GET" && r.URL.Path == "/v1/models" {
+			writeModelList(w, p.router.AggregatedModels())
+			return
+		}
+		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" || r.URL.RawQuery != "" || r.URL.RawPath != "" || r.Header.Get("Content-Encoding") != "" || r.Header.Get("Upgrade") != "" {
+			http.Error(w, "Unsupported isolated endpoint", http.StatusForbidden)
+			return
+		}
+	}
+	// Reject before either transport can persist an ID that JSON cannot
+	// round-trip. Never silently fall back to a different identity.
+	if !utf8.ValidString(r.Header.Get(p.config.Session.Header)) {
+		http.Error(w, "Invalid session ID", http.StatusBadRequest)
+		return
+	}
 	// Check for WebSocket upgrade BEFORE reading body
 	// Body cannot be read during WebSocket handshake. After the auth check
 	// above: an upgrade is a request like any other, and proxy.auth guards it.
-	if p.wsHandler != nil && isWebSocketRequest(r) {
-		p.wsHandler.ServeHTTP(w, r)
+	upgrade := p.wsHandler != nil && isWebSocketRequest(r)
+	useKVGroup := p.kv != nil && usesChatSessionScope(r, upgrade)
+	if upgrade {
+		if authClient != "" {
+			id := p.resolveSessionID(r, nil)
+			if id == "" && !p.config.Session.GenerateIfMissing {
+				http.Error(w, "Session identity required", http.StatusForbidden)
+				return
+			}
+			r = r.WithContext(session.WithClientIdentity(r.Context(), authClient, id, useKVGroup))
+		} else if isAgentHeader(p.config.Session.Header) {
+			r = r.WithContext(session.WithClientIdentity(r.Context(), "", r.Header.Get(p.config.Session.Header), false))
+		}
+		if p.reservedOutcomeID(r.Header.Get(p.config.Session.Header)) ||
+			(agentControlsEnabled && authClient == "" && agentSessionID(p.resolveSessionID(r, nil))) {
+			http.Error(w, "Reserved session ID", http.StatusForbidden)
+			return
+		}
+		upgrade := r.Clone(r.Context())
+		p.stripProxyCredentials(upgrade.Header)
+		p.wsHandler.ServeHTTP(w, upgrade)
 		return
 	}
 
@@ -363,13 +500,35 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = io.NopCloser(bytes.NewReader(requestBody))
 	}
 
-	backend, err := p.router.Select(r, requestBody)
+	originalBody := requestBody
+	if governed && !validGovernedBody(requestBody) {
+		http.Error(w, "invalid governed inference body", http.StatusBadRequest)
+		return
+	}
+	if p.config.Isolation.Enabled {
+		var cleanErr error
+		if len(requestBody) >= maxRequestBodySize {
+			http.Error(w, "Request too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		requestBody, cleanErr = cacheBody(requestBody, "")
+		if cleanErr != nil {
+			http.Error(w, "Invalid JSON", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(requestBody))
+	}
+	backend, clientModel, err := p.router.SelectWithModel(r, requestBody)
 	if err != nil {
 		slog.Error("failed to select backend", "error", err)
 		http.Error(w, "Failed to select backend", http.StatusInternalServerError)
 		return
 	}
 
+	if p.agent != nil && !p.agent.Allow(clientModel) {
+		http.Error(w, "fleet policy unavailable or denied", http.StatusForbidden)
+		return
+	}
 	// Probes carry no conversation: a HEAD request (Claude Code's HEAD
 	// /api/hello before every run) or a model listing (OpenCode's GET
 	// /api/v1/models). There is nothing to scan or record, so they are
@@ -386,34 +545,66 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// field / configured path; backend-independent so failover doesn't split
 	// a conversation) -> per-(client,backend) IP-hash fallback.
 	sessionID := p.resolveSessionID(r, requestBody)
+	if authClient == "" && (p.reservedOutcomeID(sessionID) || agentControlsEnabled && agentSessionID(sessionID)) {
+		http.Error(w, "Named client required", http.StatusForbidden)
+		return
+	}
+	identityBackend := backend.SessionScope(useKVGroup)
+	if p.config.Isolation.Enabled && sessionID == "" && (p.config.Isolation.Mode == "session" || p.config.Isolation.SessionRisk > 0) {
+		http.Error(w, "Session identity required", http.StatusForbidden)
+		return
+	}
+	agentSession := agentControlsEnabled && strings.HasPrefix(sessionID, session.AgentJobPrefix)
+	agentChat := agentSession &&
+		r.Method == http.MethodPost && r.Header.Get("Upgrade") == "" &&
+		(r.URL.Path == "/v1/messages" && apiFormat(backend.Type) == formatAnthropic ||
+			r.URL.Path == "/v1/chat/completions" && apiFormat(backend.Type) == formatOpenAI) &&
+		p.clearIdentity(r, authClient, sessionID)
+	termsMode := p.agreementMode()
+	if dlp != nil && (!agentChat || termsMode != "enforce") {
+		termsError(w, "ambiguous_identity")
+		return
+	}
+	if termsMode == "enforce" && (isChatRequest(r, formatAnthropic) || isChatRequest(r, "openai")) {
+		if !isChatRequest(r, apiFormat(backend.Type)) {
+			termsError(w, "invalid_offer")
+			return
+		}
+		if !p.clearIdentity(r, authClient, sessionID) {
+			termsError(w, "ambiguous_identity")
+			return
+		}
+	}
 	// A keyed client's sessions live in its own namespace, whatever ID the
-	// caller chose, so two clients can never share a session. With no ID of its
-	// own the client still gets one session per backend, not the shared
-	// per-address fallback.
-	if authClient != "" {
-		if sessionID == "" && p.config.Session.GenerateIfMissing {
-			sessionID = "default-" + backend.Name
-		}
-		if sessionID != "" {
-			sessionID = authClient + ":" + sessionID
-		}
+	// caller chose. Its default is scoped to the selected backend or chat
+	// replica group, independent of the client's address.
+	if authClient != "" && (sessionID != "" || p.config.Session.GenerateIfMissing) {
+		sessionID = session.NamedSessionID(authClient, sessionID, identityBackend)
 	}
 
 	var sess *session.Session
+	var admissionErr error
 	if sessionID != "" {
-		sess = p.manager.GetOrCreate(sessionID, backend.URL.String(), r.RemoteAddr)
+		sess, admissionErr = p.manager.AcquireWithClient(sessionID, backend.URL.String(), r.RemoteAddr, authClient)
 	} else if p.config.Session.GenerateIfMissing {
 		// No derivable identity - use client IP + backend based session tracking
-		sess = p.manager.GetOrCreateByClient(session.RealClientAddr(r), backend.Name, backend.URL.String())
+		sess, admissionErr = p.manager.AcquireByClient(session.RealClientAddr(r), identityBackend, backend.URL.String())
 	}
 
+	if admissionErr != nil {
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if errors.Is(admissionErr, session.ErrHistoryUnavailable) {
+			_, _ = w.Write([]byte(`{"error":"history_unavailable"}`))
+		} else {
+			_, _ = w.Write([]byte(`{"error":"session_store_unavailable"}`))
+		}
+		return
+	}
 	if sess == nil {
 		// Session was killed - reject request
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		if _, err := w.Write([]byte(`{"error":"session_terminated","message":"Session has been killed and cannot be reused"}`)); err != nil {
-			slog.Warn("write failed", "error", err)
-		}
+		writeKilledSession(w)
 		return
 	}
 	// Write the request's accumulated state back when the request ends, on
@@ -421,6 +612,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// state, not this live struct; see Manager.Persist. TrackRequest also lets
 	// the manager write it periodically while the request runs.
 	defer p.manager.TrackRequest(sess)()
+	var turn *session.ToolTurn
+	var deliveredOffer session.Terms
+	var serving string
+	var toolCall translate.ToolCall
+	if enforceTools && (agentSession || len(turnRefs) > 0) {
+		var ok bool
+		turn, ok = p.claimTurn(r, sess, turnRefs, originalBody, agentChat)
+		rejectTurn = nil
+		if !ok {
+			http.Error(w, "invalid tool turn", http.StatusForbidden)
+			return
+		}
+		if turn != nil {
+			defer func() { turn.Finish(deliveredOffer, serving, toolCall.ID, toolCall.Name) }()
+		}
+	}
 
 	// A session that failed over stays on its fallback: its requests go
 	// straight there, not to the routed backend first. forwardBody is what
@@ -436,7 +643,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// backend of another API; once the session's gates below have passed,
 	// ELIDA answers it itself.
 	answeredFor := "" // the pinned backend, when ELIDA answers instead of it
-	if pinned, body, ok := p.pinnedBackend(sess, backend, r, requestBody); ok {
+	if pinned, body, ok := p.pinnedBackend(sess, backend, r, requestBody, clientModel); ok {
 		backend, forwardBody = pinned, body
 	} else if !isChatRequest(r, clientFormat) {
 		answeredFor = p.pinnedToAnotherFormat(sess, backend, requestBody)
@@ -451,9 +658,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if answeredFor != "" {
 		activityBackend = answeredFor
 	}
-	sess.TouchAndRecord(int64(len(requestBody)), activityBackend)
-	if authClient != "" {
-		sess.SetMetadata("client", authClient)
+	// A governed bootstrap may first return a human review challenge.
+	// Count it only once admission succeeds, before committing the offer.
+	governedBootstrap := governed && enforceTools && agentChat && turn == nil
+	if !governedBootstrap {
+		sess.TouchAndRecord(int64(len(requestBody)), activityBackend)
 	}
 	sess.ObserveUserAgent(r.Header.Get("User-Agent"))
 
@@ -586,9 +795,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				StatusCode:  http.StatusForbidden,
 			})
 
-			if result.ShouldTerminate {
-				// Terminate the session for serious violations
-				p.terminateSession(sess)
+			if result.ShouldTerminate && p.terminateSession(sess) {
 				slog.Warn("request blocked and session terminated by policy",
 					"session_id", sess.ID,
 					"violations", len(result.Violations),
@@ -606,7 +813,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			if result.ShouldBlock {
+			if result.ShouldBlock || result.ShouldTerminate {
 				slog.Warn("request blocked by policy",
 					"session_id", sess.ID,
 					"violations", len(result.Violations),
@@ -654,6 +861,90 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	domainKey := authClient
+	var domain cacheDomain
+	if p.config.Isolation.Enabled {
+		if p.config.Isolation.SessionRisk > 0 && p.policy == nil {
+			http.Error(w, "Cache policy unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var domainErr error
+		domain, domainErr = p.domain(authClient, sess)
+		if domainErr != nil {
+			http.Error(w, "Cache policy unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		domainKey = domain.fingerprint
+		ctx = context.WithValue(ctx, cacheDomainKey{}, domain)
+	}
+	isStreaming := p.isStreamingRequest(r, requestBody)
+	var guard *termsGuard
+	if termsMode != "disabled" && isChatRequest(r, clientFormat) {
+		var ok bool
+		guard, ok = p.prepareTerms(w, r, sess, routedBackend, requestBody, authClient, termsMode, isStreaming)
+		if !ok {
+			return
+		}
+		if guard != nil {
+			// KV needs the offer to filter replicas. Governed requests can
+			// only establish terms after policy and approval both succeed.
+			if !p.applyTerms(w, r, sess, guard, !governed) {
+				return
+			}
+			ctx = context.WithValue(ctx, termsKey{}, guard)
+		}
+	}
+	if dlp != nil {
+		if guard == nil || !guard.enforce {
+			termsError(w, "unsupported_agreement")
+			return
+		}
+		guard.dlp = dlp
+	}
+	var review bool
+	if governed {
+		var ok bool
+		review, ok = p.inferencePolicy(w, r, sess, authClient, clientModel)
+		if !ok {
+			return
+		}
+	}
+	var route *kvRoute
+	var lab kvLabTrace
+	if p.kv != nil && backend == routedBackend {
+		lab.begin()
+		route = p.chooseKV(r.WithContext(ctx), sess, backend, requestBody, clientModel, domainKey)
+		lab.decided(&p.kv.lab, route, sess.ID)
+		if route != nil {
+			if route.backend == nil {
+				if route.denial != "" {
+					p.termsFinding(ctx, sess, route.denial, "deny")
+					termsError(w, route.denial)
+					return
+				}
+				http.Error(w, "No eligible replica", http.StatusServiceUnavailable)
+				return
+			}
+			backend = route.backend
+			defer route.release()
+		}
+	}
+	if governed {
+		if !p.admitInference(w, r, sess, authClient, clientModel, backend.Name, originalBody, review) {
+			return
+		}
+		if governedBootstrap && !sess.RecordAgentBootstrap(int64(len(requestBody)), activityBackend) {
+			http.Error(w, "bootstrap already admitted", http.StatusForbidden)
+			return
+		}
+		if guard != nil && !p.applyTerms(w, r, sess, guard, true) {
+			return
+		}
+	}
+	if route != nil && backend != routedBackend {
+		sess.MoveRequest(routedBackend.Name, backend.Name)
+	}
+
 	// Record the calls the request carries, parsed once above. Tools the
 	// request only offers the model are not calls; calls re-sent in the
 	// conversation are counted once by ID in RecordToolCallOnce.
@@ -661,11 +952,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if tc.Definition {
 			continue
 		}
-		sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+		p.recordToolCall(sess, tc)
 	}
 
 	// Capture request body for capture-all mode (policy-independent)
-	if p.captureAll && p.captureBuffer != nil && len(requestBody) > 0 {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) && len(requestBody) > 0 {
 		p.captureBuffer.Capture(sess.ID, CapturedRequest{
 			Timestamp:   time.Now(),
 			Method:      r.Method,
@@ -675,12 +966,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.recordUserTurn(sess, requestBody, backend.Name)
 	}
 
-	// Determine if this is a streaming request
-	isStreaming := p.isStreamingRequest(r, requestBody)
-
 	ctx, span := p.telemetry.StartRequestSpan(ctx, sess.ID, r.Method, r.URL.Path, isStreaming)
 	defer span.End()
+	if domain.mode != "" {
+		span.SetAttributes(attribute.String("elida.isolation_mode", domain.mode), attribute.String("elida.isolation_domain", domain.fingerprint))
+	}
 
+	var obs *kvObservation
+	if route != nil || domain.mode != "" || (p.kv != nil && p.config.Backends[backend.Name].KVGroup != "" && r.URL.Path == "/v1/chat/completions") {
+		obs = &kvObservation{lab: lab, start: startTime, turn: session.CacheRoute{Mode: domain.mode, Domain: domain.fingerprint}}
+		if backend != routedBackend && route == nil {
+			obs.turn.Reason = "failover"
+		}
+		ctx = context.WithValue(ctx, kvObservationKey{}, obs)
+	}
+	if agentChat {
+		ctx = context.WithValue(ctx, agentChatKey{}, agentChatOptions{
+			format: clientFormat, maxEventBytes: p.config.AgentControls.MaxEventBytes, toolTurn: turn != nil,
+		})
+	}
 	// Create the backend request with context
 	var backendReq *http.Request
 	if apiFormat(backend.Type) == clientFormat {
@@ -698,6 +1002,29 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if backend != routedBackend && termsMode == "enforce" && isChatRequest(r, clientFormat) && apiFormat(backend.Type) == clientFormat {
+		backendReq.Header.Del("Authorization")
+		backendReq.Header.Del("X-Api-Key")
+		p.prepareBackendHeaders(backendReq.Header, backend)
+	}
+	if reason := p.termsDestination(ctx, sess, backend, backendReq); reason != "" {
+		// A governed request must never change destinations after approval.
+		if governed || backend == routedBackend {
+			termsError(w, reason)
+			return
+		}
+		// A disallowed pin must not send data to its former destination.
+		backend = routedBackend
+		backendReq = p.createBackendRequest(r, requestBody, backend).WithContext(ctx)
+		if reason = p.termsDestination(ctx, sess, backend, backendReq); reason != "" {
+			termsError(w, reason)
+			return
+		}
+	}
+	// A skipped pin does not explain a later transport failure.
+	if guard != nil {
+		guard.skipped = ""
+	}
 	// Log the request
 	slog.Info("proxying request",
 		"session_id", sess.ID,
@@ -710,10 +1037,23 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Snapshot token counts before request for per-request delta
 	tokInBefore, tokOutBefore := sess.GetTokens()
 
-	target := requestTarget{backend: backend, routed: routedBackend, model: extractModelFromBody(requestBody)}
+	if route != nil {
+		routedBackend = backend
+	} else if p.kv != nil && r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" &&
+		r.Header.Get("X-Backend") != "" && p.config.Backends[backend.Name].KVGroup != "" {
+		defer p.kv.trackExplicit(backend.Name)()
+	}
+	target := requestTarget{backend: backend, routed: routedBackend, model: clientModel, route: route}
 	statusCode, bytesOut := p.handleBackend(w, backendReq, r, sess, &target, isStreaming)
 	backend = target.backend
 
+	target.finishKV(statusCode)
+	if obs != nil {
+		if backend != routedBackend {
+			obs.turn.Reason = "failover"
+		}
+		obs.record(sess, span, route, backend.Name, statusCode)
+	}
 	p.telemetry.EndRequestSpan(span, statusCode, int64(len(requestBody)), bytesOut, nil)
 
 	// Record per-request GenAI metrics (token usage + operation duration)
@@ -729,13 +1069,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		p.telemetry.RecordTokenUsage(ctx, tokInAfter-tokInBefore, tokOutAfter-tokOutBefore, reqModel, backend.Name)
+		in, out := tokInAfter-tokInBefore, tokOutAfter-tokOutBefore
+		if obs != nil {
+			in, out = obs.turn.PromptTokens, obs.output
+		}
+		p.telemetry.RecordTokenUsage(ctx, in, out, reqModel, backend.Name)
 		p.telemetry.RecordOperationDurationWithError(ctx, durationSec, reqModel, backend.Name, errorType)
 	}
 
 	// Evaluate policy rules
 	if p.policy != nil {
 		p.evaluatePolicy(sess, r.Method, r.URL.Path, requestBody, statusCode)
+	}
+	if turn != nil && guard != nil && guard.enforce && target.delivered && statusCode == 200 && r.Context().Err() == nil {
+		deliveredOffer, serving, toolCall = guard.offer, backend.Name, target.toolCall
 	}
 
 	// Track TTS requests
@@ -784,14 +1131,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // state is written first because Manager.Terminate re-reads the stored
 // session to build the end-of-session record, and the stored copy predates
 // this request.
-func (p *Proxy) terminateSession(sess *session.Session) {
+func (p *Proxy) terminateSession(sess *session.Session) bool {
 	p.manager.Persist(sess)
-	p.manager.Terminate(sess.ID)
+	if !p.manager.Terminate(sess.ID) {
+		slog.Error("policy termination unconfirmed", "session_id", sess.ID)
+		return false
+	}
+	return true
 }
 
 // evaluatePolicy checks the session against policy rules
 func (p *Proxy) evaluatePolicy(sess *session.Session, method, path string, requestBody []byte, statusCode int) {
 	snap := sess.Snapshot()
+	resumes := snap.ResumeCount()
 
 	metrics := policy.SessionMetrics{
 		SessionID:    snap.ID,
@@ -801,6 +1153,16 @@ func (p *Proxy) evaluatePolicy(sess *session.Session, method, path string, reque
 		Duration:     sess.Duration(),
 		IdleTime:     sess.IdleTime(),
 		StartTime:    snap.StartTime,
+		ResumeCount:  resumes,
+		IsActive: func() bool {
+			// A Redis-backed request can hold a still-active copy after a kill.
+			select {
+			case <-sess.KillChan():
+				return false
+			default:
+				return sess.IsActive() && sess.ResumeCount() == resumes
+			}
+		},
 		RequestTimes: sess.GetRequestTimes(),
 		// Token ceilings limit what the provider processes anew. Prompt
 		// tokens served from its cache are re-sent on every request of an
@@ -815,6 +1177,11 @@ func (p *Proxy) evaluatePolicy(sess *session.Session, method, path string, reque
 
 	if len(violations) > 0 {
 		for _, v := range violations {
+			if a := v.Anomaly; a != nil {
+				slog.Warn("policy violation detected", "session_id", sess.ID, "rule", v.RuleName, "severity", v.Severity,
+					"event_id", v.EventID, "metric", a.Metric, "threshold", a.Threshold, "actual", a.Score)
+				continue
+			}
 			slog.Warn("policy violation detected",
 				"session_id", sess.ID,
 				"rule", v.RuleName,
@@ -881,7 +1248,7 @@ func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *rout
 			req.Header.Add(key, value)
 		}
 	}
-	prepareBackendHeaders(req.Header, backend)
+	p.prepareBackendHeaders(req.Header, backend)
 
 	// Set host header
 	req.Host = backend.URL.Host
@@ -889,12 +1256,65 @@ func (p *Proxy) createBackendRequest(r *http.Request, body []byte, backend *rout
 	return req
 }
 
+// A caller can present either the explicit ID or the client-scoped
+// response ID. Public probes must never acquire a runner session.
+func agentSessionID(id string) bool {
+	_, raw, _ := strings.Cut(id, ":")
+	return strings.HasPrefix(id, session.AgentJobPrefix) || strings.HasPrefix(raw, session.AgentJobPrefix)
+}
+
+func isAgentHeader(name string) bool {
+	const prefix = "X-Elida-Agent-"
+	return len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)
+}
+
+// Only remove ELIDA bearers. A client using the dedicated proxy header can
+// still supply a separate provider token. Failover can copy the original
+// headers again, so filter every outbound copy before injecting provider keys.
+func (p *Proxy) stripProxyCredentials(h http.Header) {
+	if p.config != nil && isAgentHeader(p.config.Session.Header) {
+		h.Del(p.config.Session.Header)
+	}
+	// A runner session header contains the job reference. Keep it inside
+	// ELIDA, including on failover and WebSocket copies.
+	if p.config != nil && (p.config.AgentControls.Mode == "observe" || p.config.AgentControls.Mode == "enforce") {
+		for _, key := range []string{p.config.Session.Header, session.ClaudeCodeSessionHeader} {
+			for _, id := range h.Values(key) {
+				if agentSessionID(id) {
+					h.Del(key)
+					break
+				}
+			}
+		}
+	}
+	h.Del("X-Elida-API-Key")
+	h.Del(approval.Header)
+	values := h.Values("Authorization")
+	if len(values) == 0 || p.config == nil || !p.config.Proxy.Auth.Enabled {
+		return
+	}
+	auth := p.config.Proxy.Auth
+	h.Del("Authorization")
+	for _, value := range values {
+		scheme, token, _ := strings.Cut(value, " ")
+		matched := false
+		if strings.EqualFold(scheme, "Bearer") {
+			matched = auth.APIKey != "" && secureCompare(token, auth.APIKey)
+			for _, k := range auth.Keys {
+				matched = secureCompare(token, k.Key) || matched
+			}
+		}
+		if !matched {
+			h.Add("Authorization", value)
+		}
+	}
+}
+
 // prepareBackendHeaders makes a header set copied from the client fit to send
 // to backend: it strips headers that belong to ELIDA or that it cannot
 // handle, and injects the backend's own API key when one is configured.
-func prepareBackendHeaders(h http.Header, backend *router.Backend) {
-	// Strip ELIDA proxy auth header - don't leak to backend
-	h.Del("X-Elida-API-Key")
+func (p *Proxy) prepareBackendHeaders(h http.Header, backend *router.Backend) {
+	p.stripProxyCredentials(h)
 	// Strip Accept-Encoding to get uncompressed responses
 	// (we don't decompress, so compressed data would be garbled)
 	h.Del("Accept-Encoding")
@@ -950,11 +1370,30 @@ func (p *Proxy) forwardWithoutSession(w http.ResponseWriter, r *http.Request, ba
 	}
 }
 
+type agentChatKey struct{}
+
+// Each attempt applies the same limit to the provider and client streams.
+type agentChatOptions struct {
+	toolTurn      bool
+	format        string
+	maxEventBytes int
+}
+
 // Keep the serving backend local to this request. Concurrent requests in
 // the same session can change its pin before metrics are emitted.
 type requestTarget struct {
 	backend, routed *router.Backend
 	model           string
+	route           *kvRoute
+	// A stream can be blocked or interrupted after a 200 has been sent.
+	delivered bool
+	toolCall  translate.ToolCall
+}
+
+func (t *requestTarget) finishKV(status int) {
+	if t.route != nil {
+		t.route.finish(t.backend, status)
+	}
 }
 
 func (t requestTarget) servingModel() string {
@@ -966,7 +1405,29 @@ func (t requestTarget) servingModel() string {
 	return t.model
 }
 
+func writeKilledSession(w http.ResponseWriter) (int, int64) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	if _, err := w.Write([]byte(`{"error":"session_terminated","message":"Session has been killed and cannot be reused"}`)); err != nil {
+		slog.Warn("write failed", "error", err)
+	}
+	return http.StatusForbidden, 0
+}
+
 func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Request, sess *session.Session, target *requestTarget, streaming bool) (int, int64) {
+	// A kill must interrupt a transport waiting for headers or a stalled
+	// body read. Capture this request's signal before a resume replaces it.
+	kill := sess.KillChan()
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-kill:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	req = req.WithContext(ctx)
 	backend := target.backend
 	// A stream's headers arrive as soon as the backend starts answering, so
 	// a backend that has sent none within first_byte_timeout is hung. The
@@ -974,7 +1435,13 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	if streaming && p.failover != nil && p.failover.IsEnabled() {
 		req = withFirstByteLimit(req, p.failover.FirstByteTimeout())
 	}
-	resp, err := roundTripWithin(backend.Transport, req)
+	resp, err := p.sendAttempt(backend, req)
+	select {
+	case <-kill:
+		closeResponse(resp)
+		return writeKilledSession(w)
+	default:
+	}
 
 	// Nothing has reached the client yet, so a failed backend can still be
 	// swapped for a fallback before policy evaluation.
@@ -985,11 +1452,21 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	if failureType != FailureNone && p.failover != nil && p.failover.IsEnabled() {
 		clientFormat := clientFormatOf(clientReq, backend)
 		fallbackResp, fallbackBackend, ok := p.nextFailoverResponse(failoverRequest(req, clientReq), sess, backend, clientFormat, failureType, nil)
+		select {
+		case <-kill:
+			closeResponse(resp)
+			closeResponse(fallbackResp)
+			return writeKilledSession(w)
+		default:
+		}
 		switch {
 		case ok:
 			closeResponse(resp)
 			resp, err, backend = fallbackResp, nil, fallbackBackend
 			target.backend = backend
+		case termsSkip(req.Context()) != "":
+			closeResponse(resp)
+			return termsError(w, termsSkip(req.Context()))
 		case rateLimitedWithRetryAfter(resp):
 			// Nothing else could take it: relay the provider's own 429,
 			// Retry-After included, so the client waits as long as asked.
@@ -1015,15 +1492,54 @@ func (p *Proxy) handleBackend(w http.ResponseWriter, req, clientReq *http.Reques
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if streaming {
-		return p.writeStream(w, resp, sess, backend)
+	// Observe the client protocol after translation, across every response
+	// path. A clean transport EOF alone cannot complete an SSE bootstrap.
+	if opts, ok := req.Context().Value(agentChatKey{}).(agentChatOptions); ok && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if opts.toolTurn && resp.StatusCode == 200 {
+			defer target.observeTool(resp, opts)()
+		} else if finish := sess.BeginAgentChat(); finish != nil {
+			translated, cross := resp.Body.(*translatedStream)
+			var events *translate.ChatStream
+			// A streaming request can also receive a single JSON reply.
+			// Missing content type must not bypass the terminal event check.
+			mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+			mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+			if mediaType == "text/event-stream" || streaming && mediaType != "application/json" {
+				events = &translate.ChatStream{ReadCloser: resp.Body, Anthropic: opts.format == formatAnthropic, MaxEventBytes: opts.maxEventBytes}
+				resp.Body = events
+			}
+			defer func() {
+				nativeOK := !cross || translated.nativeChat != nil && translated.nativeChat.Complete()
+				finish(target.delivered && clientReq.Context().Err() == nil && nativeOK && (events == nil || events.Complete()))
+			}()
+		}
 	}
-	return p.writeStandard(w, resp, sess, backend)
+
+	// Only confirm an explicitly requested, isolated replica. Never trust
+	// an upstream header or attest to the primary after a fallback.
+	const confirmation = "X-Elida-Serving-Backend"
+	resp.Header.Del(confirmation)
+	if p.config.Isolation.Enabled && clientReq.Header.Get("X-Backend") == backend.Name {
+		resp.Header.Set(confirmation, backend.Name)
+	}
+	if streaming {
+		if obs, _ := req.Context().Value(kvObservationKey{}).(*kvObservation); obs != nil && resp.StatusCode == 200 {
+			resp.Body = &timedStream{resp.Body, obs}
+		}
+		return p.writeStream(w, resp, sess, target, kill)
+	}
+	return p.writeStandard(w, resp, sess, target, kill)
 }
 
-func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend) (int, int64) {
+func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *session.Session, target *requestTarget, kill <-chan struct{}) (int, int64) {
+	backend := target.backend
 	// Read response body for logging/metrics
 	responseBody, err := io.ReadAll(resp.Body)
+	select {
+	case <-kill:
+		return writeKilledSession(w)
+	default:
+	}
 	if err != nil {
 		slog.Error("failed to read response",
 			"session_id", sess.ID,
@@ -1037,12 +1553,12 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 	if p.policy != nil && len(responseBody) > 0 {
 		if result := p.policy.EvaluateResponseContent(sess.ID, string(responseBody)); result != nil {
 			if result.ShouldTerminate {
-				p.terminateSession(sess)
-				slog.Warn("response blocked and session terminated by policy",
+				terminated := p.terminateSession(sess)
+				slog.Warn("policy blocked response", "termination_confirmed", terminated,
 					"session_id", sess.ID,
 					"violations", len(result.Violations),
 				)
-				return p.writeBlockedResponse(w, "Response content violates security policy - session terminated", true)
+				return p.writeBlockedResponse(w, "Response content violates security policy", terminated)
 			}
 			if result.ShouldBlock {
 				slog.Warn("response blocked by policy",
@@ -1062,20 +1578,19 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 
 	sess.AddBytes(0, int64(len(responseBody)))
 
-	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp)
+	addTokenUsage(sess, ExtractTokenUsage(responseBody), resp, backend.Name)
 
 	// Extract tool calls from response (when model decides to call tools)
 	if toolCalls := ExtractToolCallsFromResponse(responseBody); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			p.recordToolCall(sess, tc)
 		}
 		// Evaluate tool calls against tool call policy rules
 		if p.policy != nil {
 			policyToolCalls := proxyToolCallsToPolicyToolCalls(toolCalls)
 			if result := p.policy.EvaluateToolCalls(sess.ID, policyToolCalls); result != nil {
 				if result.ShouldTerminate {
-					p.terminateSession(sess)
-					return p.writeBlockedResponse(w, "Tool call violates security policy - session terminated", true)
+					return p.writeBlockedResponse(w, "Tool call violates security policy", p.terminateSession(sess))
 				}
 				if result.ShouldBlock {
 					return p.writeBlockedResponse(w, "Tool call violates security policy", false)
@@ -1085,7 +1600,7 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 	}
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, string(responseBody), resp.StatusCode)
 		p.recordAssistantTurn(sess, string(responseBody), backend.Name)
 	}
@@ -1102,14 +1617,24 @@ func (p *Proxy) writeStandard(w http.ResponseWriter, resp *http.Response, sess *
 
 	// Write response
 	w.WriteHeader(resp.StatusCode)
-	if _, err := w.Write(responseBody); err != nil {
-		slog.Warn("write failed", "session_id", sess.ID, "error", err)
-	}
+	target.delivered = writeReply(w, responseBody, sess.ID)
 
 	return resp.StatusCode, int64(len(responseBody))
 }
 
-func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend) (int, int64) {
+func writeReply(w http.ResponseWriter, body []byte, id string) bool {
+	n, err := w.Write(body)
+	if err == nil && n != len(body) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		slog.Warn("write failed", "session_id", id, "error", err)
+		return false
+	}
+	return n > 0
+}
+
+func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *session.Session, target *requestTarget, kill <-chan struct{}) (int, int64) {
 	// Determine streaming format from content type
 	contentType := resp.Header.Get("Content-Type")
 	isSSE := strings.Contains(contentType, "text/event-stream")
@@ -1122,7 +1647,7 @@ func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *se
 
 	if !hasBlockingRules {
 		// No blocking rules - stream directly with async scan for flag-only rules
-		return p.handleStreamingDirect(w, resp, sess, backend, isSSE)
+		return p.handleStreamingDirect(w, resp, sess, target, isSSE, kill)
 	}
 
 	// Determine streaming scan mode from config
@@ -1138,13 +1663,13 @@ func (p *Proxy) writeStream(w http.ResponseWriter, resp *http.Response, sess *se
 	case "buffered":
 		// Full buffer mode - accumulate entire response before sending
 		// Higher latency but guaranteed pattern detection
-		return p.handleStreamingWithBuffer(w, resp, sess, backend, isSSE)
+		return p.handleStreamingWithBuffer(w, resp, sess, target, isSSE, kill)
 	case "chunked":
 		fallthrough
 	default:
 		// Chunked mode - scan as chunks arrive with overlap buffer
 		// Lower latency, real-time termination on detection
-		return p.handleStreamingChunked(w, resp, sess, backend, isSSE)
+		return p.handleStreamingChunked(w, resp, sess, target, isSSE, kill)
 	}
 }
 
@@ -1157,7 +1682,8 @@ func (p *Proxy) streamBufferLimit() int {
 
 // handleStreamingWithBuffer accumulates the full response before sending
 // Used when block/terminate response rules are configured (adds latency)
-func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool) (int, int64) {
+func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Response, sess *session.Session, target *requestTarget, isSSE bool, kill <-chan struct{}) (int, int64) {
+	backend := target.backend
 	limit := p.streamBufferLimit()
 	timeout := p.config.Policy.Streaming.BufferTimeout
 	if timeout <= 0 {
@@ -1173,8 +1699,8 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 		return http.StatusGatewayTimeout, 0
 	}
 	select {
-	case <-sess.KillChan():
-		return resp.StatusCode, 0
+	case <-kill:
+		return writeKilledSession(w)
 	default:
 	}
 	if err != nil || n > int64(limit) {
@@ -1188,18 +1714,18 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	if tokenUsage == nil {
 		tokenUsage = ExtractTokenUsage(buffer.Bytes())
 	}
-	addTokenUsage(sess, tokenUsage, resp)
+	addTokenUsage(sess, tokenUsage, resp, backend.Name)
 
 	// Scan accumulated response against policy rules
 	if p.policy != nil && len(responseBody) > 0 {
 		if result := p.policy.EvaluateResponseContent(sess.ID, responseBody); result != nil {
 			if result.ShouldTerminate {
-				p.terminateSession(sess)
-				slog.Warn("streaming response blocked and session terminated",
+				terminated := p.terminateSession(sess)
+				slog.Warn("policy blocked response", "termination_confirmed", terminated,
 					"session_id", sess.ID,
 					"violations", len(result.Violations),
 				)
-				return p.writeBlockedResponse(w, "Streaming response violates security policy - session terminated", true)
+				return p.writeBlockedResponse(w, "Streaming response violates security policy", terminated)
 			}
 			if result.ShouldBlock {
 				slog.Warn("streaming response blocked",
@@ -1221,13 +1747,12 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 	if p.policy != nil && len(responseBody) > 0 {
 		if toolCalls := streamedToolCalls(buffer.Bytes(), isSSE); len(toolCalls) > 0 {
 			for _, tc := range toolCalls {
-				sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+				p.recordToolCall(sess, tc)
 			}
 			policyToolCalls := proxyToolCallsToPolicyToolCalls(toolCalls)
 			if result := p.policy.EvaluateToolCalls(sess.ID, policyToolCalls); result != nil {
 				if result.ShouldTerminate {
-					p.terminateSession(sess)
-					return p.writeBlockedResponse(w, "Tool call violates security policy - session terminated", true)
+					return p.writeBlockedResponse(w, "Tool call violates security policy", p.terminateSession(sess))
 				}
 				if result.ShouldBlock {
 					return p.writeBlockedResponse(w, "Tool call violates security policy", false)
@@ -1236,11 +1761,12 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 		}
 	}
 
-	// Response passed policy check - now send to client
+	// The complete reply passed policy. Publish before any bytes can reach the client.
+	target.finishKV(resp.StatusCode)
 	sess.AddBytes(0, int64(len(responseBody)))
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseBody, resp.StatusCode)
 		p.recordAssistantTurn(sess, responseBody, backend.Name)
 	}
@@ -1252,9 +1778,7 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	if _, err := w.Write(buffer.Bytes()); err != nil {
-		slog.Warn("write failed", "session_id", sess.ID, "error", err)
-	}
+	target.delivered = writeReply(w, buffer.Bytes(), sess.ID)
 
 	// Flush if supported
 	if flusher, ok := w.(http.Flusher); ok {
@@ -1272,7 +1796,8 @@ func (p *Proxy) handleStreamingWithBuffer(w http.ResponseWriter, resp *http.Resp
 
 // handleStreamingChunked scans chunks as they arrive with overlap for cross-boundary patterns
 // Low latency: chunks are forwarded immediately, stream terminated on detection
-func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool) (int, int64) {
+func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Response, sess *session.Session, target *requestTarget, isSSE bool, kill <-chan struct{}) (int, int64) {
+	backend := target.backend
 	// Copy response headers
 	for key, values := range resp.Header {
 		for _, value := range values {
@@ -1301,19 +1826,19 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// Count the reply's tokens however the stream ends: a reply cut short by
 	// a block, a kill or the client leaving was still paid for.
 	var usage streamUsage
-	defer func() { addTokenUsage(sess, usage.Usage(), resp) }()
+	defer func() { addTokenUsage(sess, usage.Usage(), resp, backend.Name) }()
 	buf := make([]byte, streamReadBufSize)
 
 	for {
-		// Check if session was killed
+		n, err := resp.Body.Read(buf)
+		// Discard bytes returned by a read that raced with cancellation.
 		select {
-		case <-sess.KillChan():
+		case <-kill:
 			slog.Warn("streaming aborted: session killed", "session_id", sess.ID)
 			return resp.StatusCode, totalBytes
 		default:
 		}
 
-		n, err := resp.Body.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
 			totalBytes += int64(n)
@@ -1367,19 +1892,17 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 				chunks = append(chunks, "") // sentinel to prevent repeated warnings
 			}
 
-			// Forward chunk to client
-			_, writeErr := w.Write(chunk)
-			if writeErr != nil {
-				slog.Error("failed to write chunk",
-					"session_id", sess.ID,
-					"error", writeErr,
-				)
+			if isSSE && usage.done {
+				target.finishKV(resp.StatusCode)
+			}
+			if !writeReply(w, chunk, sess.ID) {
 				return resp.StatusCode, totalBytes
 			}
 			flusher.Flush()
 		}
 
 		if err != nil {
+			target.delivered = err == io.EOF && totalBytes > 0
 			if err != io.EOF {
 				slog.Error("error reading stream",
 					"session_id", sess.ID,
@@ -1412,13 +1935,13 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 	// evaluated after delivery, once the call fragments are available.
 	if calls := streamedToolCalls([]byte(reconstructed), isSSE); len(calls) > 0 {
 		for _, tc := range calls {
-			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			p.recordToolCall(sess, tc)
 		}
 		p.policy.EvaluateToolCalls(sess.ID, proxyToolCallsToPolicyToolCalls(calls))
 	}
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, reconstructed, resp.StatusCode)
 		p.recordStreamedAssistantTurn(sess, reply, reconstructed, backend.Name)
 	}
@@ -1442,7 +1965,8 @@ func (p *Proxy) handleStreamingChunked(w http.ResponseWriter, resp *http.Respons
 
 // handleStreamingDirect streams directly to client with async scanning
 // Used when only flag actions are configured (no latency impact)
-func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response, sess *session.Session, backend *router.Backend, isSSE bool) (int, int64) {
+func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response, sess *session.Session, target *requestTarget, isSSE bool, kill <-chan struct{}) (int, int64) {
+	backend := target.backend
 	// Copy response headers
 	for key, values := range resp.Header {
 		for _, value := range values {
@@ -1464,21 +1988,22 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// Count the reply's tokens however the stream ends: a reply cut short by
 	// a block, a kill or the client leaving was still paid for.
 	var usage streamUsage
-	defer func() { addTokenUsage(sess, usage.Usage(), resp) }()
+	defer func() { addTokenUsage(sess, usage.Usage(), resp, backend.Name) }()
 	var totalBytes int64
 
 	// Read and forward chunks
 	buf := make([]byte, streamReadBufSize)
 	for {
-		// Check if session was killed
+		n, err := resp.Body.Read(buf)
+		// Discard bytes returned by a read that raced with cancellation.
 		select {
-		case <-sess.KillChan():
+		case <-kill:
 			slog.Warn("streaming aborted: session killed", "session_id", sess.ID)
 			// Record tool calls on live session before async goroutine
 			abortContent := joinChunks(chunks)
 			if toolCalls := streamedToolCalls([]byte(abortContent), isSSE); len(toolCalls) > 0 {
 				for _, tc := range toolCalls {
-					sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+					p.recordToolCall(sess, tc)
 				}
 			}
 			abortSnap := sess.Snapshot()
@@ -1487,7 +2012,6 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 		default:
 		}
 
-		n, err := resp.Body.Read(buf)
 		if n > 0 {
 			totalBytes += int64(n)
 			chunk := buf[:n]
@@ -1508,19 +2032,17 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 				chunks = append(chunks, "") // sentinel to prevent repeated warnings
 			}
 
-			// Write to client
-			_, writeErr := w.Write(chunk)
-			if writeErr != nil {
-				slog.Error("failed to write chunk",
-					"session_id", sess.ID,
-					"error", writeErr,
-				)
+			if isSSE && usage.done {
+				target.finishKV(resp.StatusCode)
+			}
+			if !writeReply(w, chunk, sess.ID) {
 				return resp.StatusCode, totalBytes
 			}
 			flusher.Flush()
 		}
 
 		if err != nil {
+			target.delivered = err == io.EOF && totalBytes > 0
 			if err != io.EOF {
 				slog.Error("error reading stream",
 					"session_id", sess.ID,
@@ -1539,7 +2061,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	responseContent := joinChunks(chunks)
 
 	// Capture response for capture-all mode
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		p.captureBuffer.UpdateLastResponse(sess.ID, responseContent, resp.StatusCode)
 		p.recordStreamedAssistantTurn(sess, reply, responseContent, backend.Name)
 	}
@@ -1548,7 +2070,7 @@ func (p *Proxy) handleStreamingDirect(w http.ResponseWriter, resp *http.Response
 	// to avoid mutating session state from a detached goroutine
 	if toolCalls := streamedToolCalls([]byte(responseContent), isSSE); len(toolCalls) > 0 {
 		for _, tc := range toolCalls {
-			sess.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+			p.recordToolCall(sess, tc)
 		}
 	}
 
@@ -1649,7 +2171,41 @@ func proxyToolCallsToPolicyToolCalls(toolCalls []ToolCallInfo) []policy.ToolCall
 	return result
 }
 
+// Internal session IDs are already client scoped. A client alias may
+// itself begin with ar_ without enrolling all its ordinary traffic.
+func governedAgentID(id string) bool {
+	if _, raw, scoped := strings.Cut(id, ":"); scoped {
+		id = raw
+	}
+	return strings.HasPrefix(id, session.AgentJobPrefix)
+}
+
+func (p *Proxy) privateAgent(id string) bool {
+	return p.config != nil && p.config.AgentControls.Mode == "enforce" && governedAgentID(id)
+}
+
+// Policy still sees the original call. Keep only bounded labels and a
+// session-scoped deduplication ID in a governed session's history.
+func (p *Proxy) recordToolCall(s *session.Session, tc ToolCallInfo) {
+	if p.privateAgent(s.ID) {
+		tc.Arguments = ""
+		if tc.Name != "catalog_read" && tc.Name != "draft_create" {
+			tc.Name = "unknown"
+		}
+		if tc.Type != "function" && tc.Type != "tool_use" {
+			tc.Type = "unknown"
+		}
+		if tc.ID != "" {
+			tc.ID = fmt.Sprintf("%x", sha256.Sum256([]byte(s.ID+"\x00"+tc.ID)))
+		}
+	}
+	s.RecordToolCallOnce(tc.Name, tc.Type, tc.ID, tc.Arguments)
+}
+
 func (p *Proxy) logResponse(sessionID string, body []byte) {
+	if p.privateAgent(sessionID) {
+		return
+	}
 	// Truncate for logging if too large
 	logBody := string(body)
 	if len(logBody) > logTruncateLen {
@@ -1665,6 +2221,9 @@ func (p *Proxy) logResponse(sessionID string, body []byte) {
 
 // logStreamingResponse logs an aggregated streaming response
 func (p *Proxy) logStreamingResponse(sessionID string, chunks []string, isSSE bool) {
+	if p.privateAgent(sessionID) {
+		return
+	}
 	// For SSE, extract meaningful content; for NDJSON, use raw data
 	content := joinChunks(chunks)
 	if isSSE {
@@ -1724,6 +2283,7 @@ func (p *Proxy) writeBlockedResponse(w http.ResponseWriter, message string, term
 	}
 	if terminated {
 		response["session_terminated"] = true
+		response["message"] = message + " - session terminated"
 	}
 
 	body, _ := json.Marshal(response)
@@ -1892,7 +2452,7 @@ func failoverRequest(backendReq, clientReq *http.Request) *http.Request {
 // A pin to the routed backend itself is dropped: the session is back where
 // routing puts it. A pin that cannot serve the request (the backend is gone,
 // speaks another API, or has no compatible model) is ignored for the request.
-func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *http.Request, body []byte) (*router.Backend, []byte, bool) {
+func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *http.Request, body []byte, model string) (*router.Backend, []byte, bool) {
 	name := sess.GetPinnedBackend()
 	if name == "" {
 		return nil, nil, false
@@ -1904,7 +2464,6 @@ func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *
 	if p.failover == nil || !p.failover.IsEnabled() {
 		return nil, nil, false
 	}
-	model := extractModelFromBody(body)
 	clientFormat := apiFormat(routed.Type)
 	chat := isChatRequest(r, clientFormat)
 	if other, found := p.router.GetBackend(name); found && apiFormat(other.Type) != clientFormat && !chat {
@@ -1923,7 +2482,13 @@ func (p *Proxy) pinnedBackend(sess *session.Session, routed *router.Backend, r *
 
 	src := r.Clone(r.Context())
 	src.Body = io.NopCloser(bytes.NewReader(body))
-	rebuilt, err := GetRehydrator(pinned.Type).Rehydrate(sess.Serialize(), src, newModel)
+	var rebuilt *http.Request
+	var err error
+	if p.agreementMode() == "enforce" && chat {
+		rebuilt, err = agreementRetry(src, body, newModel)
+	} else {
+		rebuilt, err = GetRehydrator(pinned.Type).Rehydrate(sess.Serialize(), src, newModel)
+	}
 	if err != nil {
 		slog.Warn("pinned backend skipped: cannot address the request to it", "session_id", sess.ID, "backend", name, "error", err)
 		return nil, nil, false
@@ -1974,6 +2539,9 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 		return nil, nil, false
 	}
 	ctx := originalReq.Context()
+	if ctx.Err() != nil {
+		return nil, nil, false
+	}
 	chat := isChatRequest(originalReq, clientFormat)
 
 	// Read the model up front: which backends can take over depends on it.
@@ -1993,12 +2561,32 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 	// one that backend cannot serve, like any other.
 	var body []byte
 	translatedFor := map[string]*translate.Request{}
+	prepared := map[string]*http.Request{}
 	fallbackInfo, err := p.failover.NextFallback(ctx, sess, tried, failureType, func(candidate *Backend) bool {
+		if guard, _ := ctx.Value(termsKey{}).(*termsGuard); guard != nil && guard.enforce {
+			if candidateBackend, exists := p.router.GetBackend(candidate.Name); exists && candidateBackend.ContextWindow > 0 && sess.EstimatePromptTokens(bodySize) > int64(candidateBackend.ContextWindow) {
+				guard.skipped = "destination_limit"
+				p.termsFinding(ctx, sess, guard.skipped, "deny")
+				return false
+			}
+		}
 		if !p.canFailOverTo(sess, candidate.Name, clientFormat, originalModel, bodySize, chat) {
 			return false
 		}
 		backend, _ := p.router.GetBackend(candidate.Name)
 		if apiFormat(backend.Type) == clientFormat {
+			if guard, _ := ctx.Value(termsKey{}).(*termsGuard); guard != nil && guard.enforce {
+				model, _ := ResolveFailoverModel(originalModel, backend)
+				data, readErr := clientBody(originalReq)
+				if readErr != nil {
+					return false
+				}
+				candidateReq, buildErr := agreementRetry(originalReq, data, model)
+				if buildErr != nil || p.termsDestination(ctx, sess, backend, candidateReq) != "" {
+					return false
+				}
+				prepared[candidate.Name] = candidateReq
+			}
 			return true
 		}
 		var skip error
@@ -2016,6 +2604,13 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 				"error", skip,
 			)
 			return false
+		}
+		if guard, _ := ctx.Value(termsKey{}).(*termsGuard); guard != nil && guard.enforce {
+			if reason := guard.destination(p, sess, backend, tr.Body); reason != "" {
+				guard.skipped = reason
+				p.termsFinding(ctx, sess, reason, "deny")
+				return false
+			}
 		}
 		translatedFor[candidate.Name] = tr
 		return true
@@ -2069,7 +2664,11 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 	} else {
 		// Rehydrate the request with full conversation history, carrying
 		// the resolved target model
-		newReq, err = GetRehydrator(fallbackInfo.Type).Rehydrate(state, originalReq, newModel)
+		if ready := prepared[fallbackInfo.Name]; ready != nil {
+			newReq = ready
+		} else {
+			newReq, err = GetRehydrator(fallbackInfo.Type).Rehydrate(state, originalReq, newModel)
+		}
 		if err != nil {
 			slog.Error("failed to rehydrate request for failover",
 				"session_id", sess.ID,
@@ -2085,9 +2684,15 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 		newReq = newReq.WithContext(withoutCrossFormat(newReq.Context()))
 		newReq.URL = router.ForwardURL(fallbackBackend.URL, originalReq.URL)
 		newReq.Host = fallbackBackend.URL.Host
-		prepareBackendHeaders(newReq.Header, fallbackBackend)
+		p.prepareBackendHeaders(newReq.Header, fallbackBackend)
 	}
 
+	if p.termsDestination(ctx, sess, fallbackBackend, newReq) != "" {
+		return nil, nil, false
+	}
+	if guard, _ := ctx.Value(termsKey{}).(*termsGuard); guard != nil {
+		guard.skipped = ""
+	}
 	slog.Info("executing failover request",
 		"session_id", sess.ID,
 		"from_backend", failedBackend.Name,
@@ -2099,7 +2704,7 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 	sess.RecordBackend(fallbackInfo.Name)
 
 	// Execute request on new backend
-	resp, err = roundTripWithin(fallbackBackend.Transport, newReq)
+	resp, err = p.sendAttempt(fallbackBackend, newReq)
 	if err != nil {
 		// Failover also failed - check if we should try another
 		failureType := p.detectFailure(resp, err)
@@ -2139,7 +2744,7 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 	// The session stays on the backend that answered: its later requests go
 	// straight there.
 	sess.SetPinnedBackend(fallbackBackend.Name)
-	sess.AddFailoverEvent(session.FailoverEvent{
+	p.manager.RecordSwitch(sess, session.FailoverEvent{
 		Time: time.Now(), From: left, To: fallbackBackend.Name, Reason: leftBecause.String(), Translated: translated,
 	})
 	return resp, fallbackBackend, true
@@ -2154,7 +2759,7 @@ func (p *Proxy) failOver(originalReq *http.Request, sess *session.Session, faile
 // of the backend's own, and a request that can be translated.
 func (p *Proxy) canFailOverTo(sess *session.Session, name, clientFormat, originalModel string, bodyBytes int64, chat bool) bool {
 	backend, ok := p.router.GetBackend(name)
-	if !ok {
+	if !ok || (p.kv != nil && p.kv.unavailable(name)) {
 		return false
 	}
 	if format := apiFormat(backend.Type); format != clientFormat {
@@ -2263,7 +2868,6 @@ func (p *Proxy) validateProxyAuth(r *http.Request) bool {
 	}
 
 	// Check Authorization: Bearer <token> (if not already used for backend auth)
-	// Note: Anthropic uses x-api-key, not Bearer, so this is safe
 	authHeader := r.Header.Get("Authorization")
 	if strings.HasPrefix(authHeader, "Bearer ") {
 		token := strings.TrimPrefix(authHeader, "Bearer ")
@@ -2351,6 +2955,8 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		TokensCached: snap.TokensCached,
 		Backend:      backendName,
 		ClientAddr:   snap.ClientAddr,
+
+		CacheByBackend: snap.CacheByBackend,
 		// Shadow decisions carry no content, so they need no redaction.
 		SemanticShadow: storage.SemanticShadowFromSession(snap.SemanticShadow),
 		// Shadow correlation matches carry no content either. This is a
@@ -2360,6 +2966,10 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 		// no content.
 		FailoverEvents:     snap.FailoverEvents,
 		TranslationDropped: snap.TranslationDropped,
+	}
+
+	if snap.ResumeCount() > 0 {
+		record.Metadata = map[string]string{"resumed": "true"}
 	}
 
 	for _, c := range flaggedData.CapturedContent {
@@ -2376,7 +2986,7 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 	// In capture-all mode the buffer holds every forwarded request in full;
 	// keep the fuller copy of each. This is a mid-session save, so the buffer
 	// is read, not emptied.
-	if p.captureAll && p.captureBuffer != nil {
+	if p.captureAll && p.captureBuffer != nil && !p.privateAgent(sess.ID) {
 		var all []storage.CapturedRequest
 		for _, c := range p.captureBuffer.PeekContent(sess.ID) {
 			all = append(all, storage.CapturedRequest{
@@ -2393,6 +3003,11 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 
 	// Add violations
 	for _, v := range flaggedData.Violations {
+		// As at session end, let SQLite carry the original finding for a
+		// reused ID. A retained block has already shed its evidence.
+		if !v.ForSessionSave(snap.StartTime) {
+			continue
+		}
 		record.Violations = append(record.Violations, storage.Violation{
 			RuleName:      v.RuleName,
 			Description:   v.Description,
@@ -2410,6 +3025,7 @@ func (p *Proxy) persistFlaggedSession(sess *session.Session, backendName string)
 			Timestamp:         v.Timestamp,
 			// Decision metadata carries no content, so it needs no redaction.
 			Semantic: storage.SemanticEvidenceFromPolicy(v.Semantic),
+			Anomaly:  v.Anomaly,
 			// Match evidence carries no content either.
 			Correlation: storage.CorrelationEvidenceFromPolicy(v.Correlation),
 		})
@@ -2911,4 +3527,21 @@ func (p *Proxy) violationFrameworks(v policy.Violation) []string {
 		return v.Frameworks
 	}
 	return p.policy.RuleFrameworks(v.RuleName)
+}
+
+// Only the named HTTP authentication path may construct a reporter's
+// client:execution namespace, including on shared-key and trusted paths.
+func (p *Proxy) reservedOutcomeID(id string) bool {
+	if len(p.config.Control.OutcomeReporters) == 0 {
+		return false
+	}
+	client, _, ok := strings.Cut(id, ":")
+	if ok {
+		for _, reporter := range p.config.Control.OutcomeReporters {
+			if reporter.Client == client {
+				return true
+			}
+		}
+	}
+	return false
 }

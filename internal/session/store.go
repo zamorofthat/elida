@@ -45,16 +45,47 @@ func (s *MemoryStore) Get(id string) (*Session, bool) {
 
 // Put stores a session
 func (s *MemoryStore) Put(session *Session) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sessions[session.ID] = session
+	s.replace(session.ID, session)
+}
+
+// Pin the stored pointer while checking and resuming the reviewed kill.
+// A session replaced during approval must never be written back over its successor.
+func (s *MemoryStore) resumeIfCurrent(sess *Session, resumes uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return s.sessions[sess.ID] == sess && sess.resumeCount == resumes && sess.resumeLocked()
 }
 
 // Delete removes a session
 func (s *MemoryStore) Delete(id string) {
+	s.replace(id, nil)
+}
+
+// Retire the old incarnation before releasing the pointer lock. Re-inserting
+// that pointer later cannot undo the transition.
+func (s *MemoryStore) replace(id string, next *Session) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.sessions, id)
+	var revoke func(string)
+	if old := s.sessions[id]; old != nil && old != next {
+		old.mu.Lock()
+		revoke = old.retireAgentLocked()
+		old.mu.Unlock()
+	}
+	if next == nil {
+		delete(s.sessions, id)
+	} else {
+		s.sessions[id] = next
+	}
+	s.mu.Unlock()
+	if revoke != nil {
+		if next == nil {
+			revoke("deleted")
+		} else {
+			revoke("replaced")
+		}
+	}
 }
 
 // List returns all sessions matching the filter

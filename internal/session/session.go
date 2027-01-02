@@ -37,7 +37,24 @@ func (s State) String() string {
 
 // Session represents an agent session
 type Session struct {
-	mu sync.RWMutex
+	persistMu sync.Mutex
+	saved     *sessionData
+	// Only the copy serving a live upgrade sets this flag (under persistMu).
+	// Subsequent HTTP requests inherit the durable IsWebSocket flag.
+	webSocketRequest bool
+
+	// Live only. Never copied into sessionData, snapshots or durable history.
+	enforcedAgreement        string
+	agentIncarnation         string
+	agentEpoch               uint64
+	agentPriorNodes          int
+	agentChat, agentAttached bool
+	agentPending             *agentDelivery
+	agentClose               func(string)
+
+	LastTermsFinding *TermsFinding `json:"last_terms_finding,omitempty"`
+	Agreement        *Agreement    `json:"agreement,omitempty"`
+	mu               sync.RWMutex
 
 	ID           string            `json:"id"`
 	State        State             `json:"state"`
@@ -57,9 +74,8 @@ type Session struct {
 	// Terminated sessions cannot be resumed (for malicious agents)
 	Terminated bool `json:"terminated,omitempty"`
 
-	// KillBlockMode and KillBlockDuration are the block the kill that ended
-	// this session asked for, replacing the configured kill_block for this
-	// session. Empty means the configured block applies. Resume clears them.
+	// The effective block at kill time, including any per-kill override.
+	// Resume clears it. Older records may use the manager's default.
 	KillBlockMode     KillBlockMode `json:"kill_block_mode,omitempty"`
 	KillBlockDuration time.Duration `json:"kill_block_duration,omitempty"`
 
@@ -92,14 +108,18 @@ type Session struct {
 	RequestTimes []time.Time `json:"-"`
 
 	// For kill signaling
-	killChan chan struct{}
+	killChan    chan struct{}
+	stopKill    func()   // idempotent closer when Redis shares the signal across copies
+	resumeCount uint64   // each resume invalidates approvals for the previous kill
+	killReport  *Session // only while a memory-backed kill is being reported
 
 	// Token tracking (for LLM API usage)
 	TokensIn  int64 `json:"tokens_in"`
 	TokensOut int64 `json:"tokens_out"`
 	// TokensCached is the part of TokensIn the provider served from its
 	// prompt cache.
-	TokensCached int64 `json:"tokens_cached"`
+	TokensCached   int64                 `json:"tokens_cached"`
+	CacheByBackend map[string]CacheStats `json:"cache_by_backend,omitempty"`
 
 	// Tool/function call tracking
 	ToolCalls      int            `json:"tool_calls"`
@@ -323,7 +343,22 @@ func (s *Session) AddBytes(in, out int64) {
 func (s *Session) TouchAndRecord(bytesIn int64, backend string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.touchAndRecordLocked(bytesIn, backend)
+}
 
+// RecordAgentBootstrap counts only the admitted first chat. Two independent
+// inference challenges may be approved, but only one may start the session.
+func (s *Session) RecordAgentBootstrap(bytesIn int64, backend string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.RequestCount != 0 || s.agentAttached || s.State != Active {
+		return false
+	}
+	s.touchAndRecordLocked(bytesIn, backend)
+	return true
+}
+
+func (s *Session) touchAndRecordLocked(bytesIn int64, backend string) {
 	now := time.Now()
 	s.LastActivity = now
 	s.RequestCount++
@@ -507,6 +542,7 @@ func (s *Session) RecordSemanticShadow(sh SemanticShadow) {
 	out[0] = sh
 	copy(out[1:], s.SemanticShadow)
 	s.SemanticShadow = out
+	s.updateReportShadowsLocked()
 }
 
 // GetSemanticShadow returns a copy of the shadow list, newest first.
@@ -537,6 +573,7 @@ func (s *Session) RecordCorrelationShadow(cs CorrelationShadow) {
 	out[0] = cs.clone()
 	copy(out[1:], s.CorrelationShadow)
 	s.CorrelationShadow = out
+	s.updateReportShadowsLocked()
 }
 
 // GetCorrelationShadow returns a deep copy of the shadow correlation list,
@@ -642,9 +679,16 @@ func (s *Session) AddFrame(frameType FrameType, size int64, direction FrameDirec
 
 // SetWebSocket marks this session as a WebSocket session
 func (s *Session) SetWebSocket() {
+	s.persistMu.Lock()
+	s.webSocketRequest = true
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.IsWebSocket = true
+	revoke := s.retireAgentLocked()
+	s.mu.Unlock()
+	s.persistMu.Unlock()
+	if revoke != nil {
+		revoke("websocket")
+	}
 }
 
 // RecordBackend tracks which backend was used for a request
@@ -673,7 +717,7 @@ func (s *Session) GetBackendsUsed() map[string]int {
 // SetState updates the session state
 func (s *Session) SetState(state State) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockLifecycle(state.String())
 	s.State = state
 	if state != Active {
 		now := time.Now()
@@ -687,7 +731,7 @@ func (s *Session) SetState(state State) {
 // either keeps the session alive or finds it already ended, never both.
 func (s *Session) timeOutIfIdle(timeout time.Duration) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockLifecycle("timeout")
 	if s.State != Active || time.Since(s.LastActivity) <= timeout {
 		return false
 	}
@@ -717,6 +761,14 @@ func (s *Session) GetState() State {
 	return s.State
 }
 
+// MatchesOutcome checks whether the stored ending still identifies one
+// unambiguous run. Administrative termination can move the end time.
+func (s *Session) MatchesOutcome(start time.Time) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.State != Active && s.StartTime.Equal(start) && s.Metadata["resumed"] != "true"
+}
+
 // IsActive returns true if the session is still active
 func (s *Session) IsActive() bool {
 	return s.GetState() == Active
@@ -732,7 +784,40 @@ func (s *Session) Kill() {
 // killed without it.
 func (s *Session) killWith(kb *KillBlockConfig) {
 	s.mu.Lock()
+	defer s.unlockLifecycle("killed")
+	s.killLocked(kb)
+}
+
+// Freeze the ending before unlocking a live session. A concurrent resume
+// can otherwise change its generation and clear EndTime before reportEnd.
+func (s *Session) killForReport(kb *KillBlockConfig) *Session {
+	s.mu.Lock()
+	defer s.unlockLifecycle("killed")
+	s.killLocked(kb)
+	ended := s.snapshotLocked()
+	s.killReport = &ended
+	return &ended
+}
+
+// updateReportShadowsLocked copies shadow evidence accepted before Unbind into the pending kill report.
+func (s *Session) updateReportShadowsLocked() {
+	if report := s.killReport; report != nil {
+		report.mu.Lock()
+		report.CorrelationShadow, report.CorrelationShadowDropped = s.CorrelationShadow, s.CorrelationShadowDropped
+		report.SemanticShadow, report.SemanticShadowDropped = s.SemanticShadow, s.SemanticShadowDropped
+		report.mu.Unlock()
+	}
+}
+
+func (s *Session) finishKillReport(report *Session) {
+	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.killReport == report {
+		s.killReport = nil
+	}
+}
+
+func (s *Session) killLocked(kb *KillBlockConfig) {
 	if s.State == Active {
 		s.State = Killed
 		now := time.Now()
@@ -740,6 +825,19 @@ func (s *Session) killWith(kb *KillBlockConfig) {
 		if kb != nil {
 			s.KillBlockMode, s.KillBlockDuration = kb.Mode, kb.Duration
 		}
+		s.signalKill()
+	}
+}
+
+// signalKill runs with the session locked.
+func (s *Session) signalKill() {
+	if s.stopKill != nil {
+		s.stopKill()
+		return
+	}
+	select {
+	case <-s.killChan:
+	default:
 		close(s.killChan)
 	}
 }
@@ -747,20 +845,22 @@ func (s *Session) killWith(kb *KillBlockConfig) {
 // Terminate permanently kills the session (cannot be resumed)
 // Use this for malicious or runaway agents
 func (s *Session) Terminate() {
+	s.terminateWith(KillBlockConfig{})
+}
+
+func (s *Session) terminateWith(fallback KillBlockConfig) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockLifecycle("terminated")
 	if s.State == Active || s.State == Killed {
 		s.State = Killed
 		s.Terminated = true
+		// Upgrading a prior kill must keep its original block.
+		if s.KillBlockMode == "" {
+			s.KillBlockMode, s.KillBlockDuration = fallback.Mode, fallback.Duration
+		}
 		now := time.Now()
 		s.EndTime = &now
-		// Only close if not already closed
-		select {
-		case <-s.killChan:
-			// Already closed
-		default:
-			close(s.killChan)
-		}
+		s.signalKill()
 	}
 }
 
@@ -771,21 +871,42 @@ func (s *Session) IsTerminated() bool {
 	return s.Terminated
 }
 
+// ResumeCount distinguishes successive lifetimes that share a start time.
+// The same counter is persisted and compared by the Redis session store.
+func (s *Session) ResumeCount() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resumeCount
+}
+
 // Resume reactivates a killed session, allowing new requests
 // Returns false if session is terminated (cannot be resumed)
 func (s *Session) Resume() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.resumeLocked()
+}
+
+func (s *Session) resumeLocked() bool {
 	if s.Terminated {
 		return false // Cannot resume terminated sessions
 	}
 	if s.State == Killed {
+		// Resume preserves StartTime. Delayed reports from the first ending
+		// cannot be distinguished from reports after a later kill.
+		if s.Metadata == nil {
+			s.Metadata = make(map[string]string)
+		}
+		s.Metadata["resumed"] = "true"
+		s.killReport = nil
+		s.resumeCount++
 		s.State = Active
 		s.EndTime = nil
 		s.KillBlockMode, s.KillBlockDuration = "", 0
 		s.LastActivity = time.Now()
 		// Create new kill channel for future kill operations
 		s.killChan = make(chan struct{})
+		s.stopKill = nil
 		return true
 	}
 	return false
@@ -797,6 +918,7 @@ type lifecycle struct {
 	State             State
 	EndTime           *time.Time
 	Terminated        bool
+	ResumeCount       uint64
 	KillBlockMode     KillBlockMode
 	KillBlockDuration time.Duration
 }
@@ -804,7 +926,7 @@ type lifecycle struct {
 func (s *Session) lifecycleState() lifecycle {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	l := lifecycle{State: s.State, Terminated: s.Terminated, KillBlockMode: s.KillBlockMode, KillBlockDuration: s.KillBlockDuration}
+	l := lifecycle{State: s.State, Terminated: s.Terminated, ResumeCount: s.resumeCount, KillBlockMode: s.KillBlockMode, KillBlockDuration: s.KillBlockDuration}
 	if s.EndTime != nil {
 		t := *s.EndTime
 		l.EndTime = &t
@@ -814,6 +936,8 @@ func (s *Session) lifecycleState() lifecycle {
 
 // KillChan returns the channel that's closed when the session is killed
 func (s *Session) KillChan() <-chan struct{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.killChan
 }
 
@@ -837,8 +961,15 @@ func (s *Session) IdleTime() time.Duration {
 // SetMetadata sets a metadata key-value pair
 func (s *Session) SetMetadata(key, value string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var revoke func(string)
+	if key == "client" && s.Metadata[key] != value {
+		revoke = s.retireAgentLocked()
+	}
 	s.Metadata[key] = value
+	s.mu.Unlock()
+	if revoke != nil {
+		revoke("client_changed")
+	}
 }
 
 // MaxUserAgentLen caps the stored User-Agent: the header is caller-controlled.
@@ -1061,13 +1192,16 @@ func (s *Session) Serialize() *SessionState {
 
 // Snapshot returns a copy of the session for safe reading.
 // Note: Returns a new Session with a fresh zero-value mutex, not copying s.mu.
-//
-//nolint:govet // mutex field is zero-initialized, not copied from source
 func (s *Session) Snapshot() Session {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.snapshotLocked()
+}
 
+//nolint:govet // mutex field is zero-initialized, not copied from source
+func (s *Session) snapshotLocked() Session {
 	snap := Session{
+		resumeCount:  s.resumeCount,
 		ID:           s.ID,
 		State:        s.State,
 		StartTime:    s.StartTime,
@@ -1091,6 +1225,7 @@ func (s *Session) Snapshot() Session {
 	}
 	// Snapshots are read-only; a closed killChan prevents nil-channel blocks
 	snap.killChan = make(chan struct{})
+	snap.CacheByBackend = maps.Clone(s.CacheByBackend)
 	close(snap.killChan)
 	for k, v := range s.Metadata {
 		snap.Metadata[k] = v
@@ -1130,6 +1265,8 @@ func (s *Session) Snapshot() Session {
 		copy(snap.FailedBackends, s.FailedBackends)
 	}
 	snap.PinnedBackend = s.PinnedBackend
+	snap.LastTermsFinding = s.LastTermsFinding.clone()
+	snap.Agreement = s.Agreement.clone()
 	snap.FailoverEvents = slices.Clone(s.FailoverEvents)
 	snap.TranslationDropped = maps.Clone(s.TranslationDropped)
 	return snap

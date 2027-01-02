@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,8 +36,13 @@ type KillBlockConfig struct {
 
 // Manager handles session lifecycle, timeouts, and cleanup
 type Manager struct {
-	store   Store
-	timeout time.Duration
+	agentRuns    *AgentRuns
+	termsLocks   [256]sync.Mutex
+	observeTerms atomic.Bool
+	live         atomic.Pointer[LiveFeed]
+	liveOnce     sync.Once
+	store        Store
+	timeout      time.Duration
 
 	// Cleanup interval for expired sessions
 	cleanupInterval time.Duration
@@ -52,6 +58,7 @@ type Manager struct {
 
 	// Callback for when sessions end (for persistence)
 	onSessionEnd SessionEndCallback
+	admitSession func() bool
 
 	// Mutex for session lifecycle operations (check-and-delete atomicity)
 	sessionMu sync.Mutex
@@ -81,27 +88,29 @@ type Manager struct {
 }
 
 // endMark is the end-reporting state of one end of one session. The start
-// time tells instances apart (an ID can be reused) and the end time tells
-// one instance's ends apart (a killed session can be resumed and end again).
+// time distinguishes reused IDs. The resume count orders successive kills even
+// when the clock repeats. Termination can move the end within one generation.
 type endMark struct {
 	start   time.Time
+	resumes uint64
 	end     time.Time
 	waiting bool      // timed out with a request in flight; not reported yet
 	at      time.Time // when the mark was set, for dropping stale marks
 }
 
-// reportedFor reports whether the mark records that sess's current end,
-// which happened at end, has been reported.
-func (mk endMark) reportedFor(sess *Session, end time.Time) bool {
-	return !mk.waiting && mk.start.Equal(sess.StartTime) && mk.end.Equal(end)
+func (mk endMark) reportedFor(other endMark) bool {
+	// An active resume has no end yet and cannot suppress its termination.
+	return !mk.waiting && !mk.end.IsZero() && mk.start.Equal(other.start) &&
+		mk.resumes == other.resumes && mk.end.Equal(other.end)
 }
 
-// endTimeOf returns when sess ended, or the zero time if it has not.
-func endTimeOf(sess *Session) time.Time {
-	if l := sess.lifecycleState(); l.EndTime != nil {
-		return *l.EndTime
+func endMarkOf(sess *Session) endMark {
+	l := sess.lifecycleState()
+	mk := endMark{start: sess.StartTime, resumes: l.ResumeCount}
+	if l.EndTime != nil {
+		mk.end = *l.EndTime
 	}
-	return time.Time{}
+	return mk
 }
 
 // NewManager creates a new session manager with default kill block settings
@@ -159,6 +168,9 @@ func (m *Manager) Run(ctx context.Context) {
 			slog.Info("session manager stopping")
 			return
 		case <-ticker.C:
+			if m.agentRuns != nil {
+				m.agentRuns.expireJobs()
+			}
 			m.checkTimeouts()
 			m.cleanup()
 		case <-persistC:
@@ -192,7 +204,13 @@ func (m *Manager) TrackRequest(sess *Session) (end func()) {
 	if sess == nil {
 		return func() {}
 	}
+	resumes := sess.ResumeCount()
 	m.inflightMu.Lock()
+	// A different replica may have resumed this session. Both HTTP and
+	// WebSocket requests pass here before a content rule can stop them.
+	if resumes > 0 {
+		m.noteResumeLocked(sess, resumes)
+	}
 	if m.persistInterval > 0 {
 		if m.inflight == nil {
 			m.inflight = make(map[*Session]struct{})
@@ -203,6 +221,7 @@ func (m *Manager) TrackRequest(sess *Session) (end func()) {
 		m.inflightIDs = make(map[string]int)
 	}
 	m.inflightIDs[sess.ID]++
+	m.live.Load().publish(sess.ID, LiveEvent{Type: "session_activity"})
 	m.inflightMu.Unlock()
 
 	var once sync.Once
@@ -231,15 +250,16 @@ func (m *Manager) TrackRequest(sess *Session) (end func()) {
 // is not safe to repeat: it drains the session's captured content, so a
 // second run replaces the saved record with one that has lost it.
 func (m *Manager) reportEnd(sess *Session) bool {
-	end := endTimeOf(sess)
+	end := endMarkOf(sess)
 	m.inflightMu.Lock()
-	if mk, ok := m.ends[sess.ID]; ok && mk.reportedFor(sess, end) {
+	if mk, ok := m.ends[sess.ID]; ok && mk.reportedFor(end) {
 		m.inflightMu.Unlock()
 		return false
 	}
 	m.markEndLocked(sess, end, false)
 	m.inflightMu.Unlock()
 
+	m.live.Load().publish(sess.ID, LiveEvent{Type: "session_ended"})
 	if m.onSessionEnd != nil {
 		m.onSessionEnd(sess)
 	}
@@ -248,18 +268,18 @@ func (m *Manager) reportEnd(sess *Session) bool {
 
 // endReported reports whether sess's current end has been reported.
 func (m *Manager) endReported(sess *Session) bool {
-	end := endTimeOf(sess)
+	end := endMarkOf(sess)
 	m.inflightMu.Lock()
 	defer m.inflightMu.Unlock()
 	mk, ok := m.ends[sess.ID]
-	return ok && mk.reportedFor(sess, end)
+	return ok && mk.reportedFor(end)
 }
 
 // keepEndReported re-marks sess as reported after its end time moved
 // (terminating a killed session restarts its retention period), so the end
 // already reported is not reported again.
 func (m *Manager) keepEndReported(sess *Session) {
-	end := endTimeOf(sess)
+	end := endMarkOf(sess)
 	m.inflightMu.Lock()
 	defer m.inflightMu.Unlock()
 	m.markEndLocked(sess, end, false)
@@ -267,17 +287,24 @@ func (m *Manager) keepEndReported(sess *Session) {
 
 // markEndLocked records sess's end as reported, or as waiting on a request.
 // The caller holds inflightMu.
-func (m *Manager) markEndLocked(sess *Session, end time.Time, waiting bool) {
+func (m *Manager) markEndLocked(sess *Session, end endMark, waiting bool) {
 	if m.ends == nil {
 		m.ends = make(map[string]endMark)
 	}
-	m.ends[sess.ID] = endMark{start: sess.StartTime, end: end, waiting: waiting, at: time.Now()}
+	// The original kill still gets its callback, but a slow notification
+	// must not roll back a newer report or its pending timeout.
+	if cur, ok := m.ends[sess.ID]; ok && (cur.start.After(end.start) ||
+		(cur.start.Equal(end.start) && cur.resumes > end.resumes)) {
+		return
+	}
+	end.waiting, end.at = waiting, time.Now()
+	m.ends[sess.ID] = end
 }
 
 // waitForInflight leaves sess's end to the request this process is still
 // serving for it, and reports whether there is one.
 func (m *Manager) waitForInflight(sess *Session) bool {
-	end := endTimeOf(sess)
+	end := endMarkOf(sess)
 	m.inflightMu.Lock()
 	defer m.inflightMu.Unlock()
 	if m.inflightIDs[sess.ID] == 0 {
@@ -296,16 +323,17 @@ func (m *Manager) reportWaitingEnd(id string) {
 	if !ok {
 		return
 	}
-	end := endTimeOf(cur)
+	end := endMarkOf(cur)
 	m.inflightMu.Lock()
 	mk, ok := m.ends[id]
-	if !ok || !mk.waiting || !mk.start.Equal(cur.StartTime) {
+	if !ok || !mk.waiting || !mk.start.Equal(end.start) || mk.resumes != end.resumes {
 		m.inflightMu.Unlock()
 		return
 	}
 	m.markEndLocked(cur, end, false)
 	m.inflightMu.Unlock()
 
+	m.live.Load().publish(cur.ID, LiveEvent{Type: "session_ended"})
 	if m.onSessionEnd != nil {
 		m.onSessionEnd(cur)
 	}
@@ -365,19 +393,71 @@ func (m *Manager) persistInflight() {
 	}
 }
 
+// SetSessionAdmission installs a new-session check before serving requests.
+// Existing sessions, kill and termination do not need admission.
+func (m *Manager) SetSessionAdmission(allow func() bool) { m.admitSession = allow }
+
 // GetOrCreate retrieves an existing session or creates a new one.
 // Returns nil if the session was previously killed (caller should reject request).
 func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
+	sess, _ := m.Acquire(id, backend, clientAddr)
+	return sess
+}
+
+// Acquire returns a nil session without error for a blocked ID.
+// Storage and admission failures return an error instead.
+func (m *Manager) Acquire(id, backend, clientAddr string) (*Session, error) {
+	return m.acquire(id, backend, clientAddr, "")
+}
+
+// AcquireWithClient records the authenticated client before the first request
+// starts. A kill can export the session before a long-lived request saves.
+func (m *Manager) AcquireWithClient(id, backend, clientAddr, client string) (*Session, error) {
+	sess, err := m.acquire(id, backend, clientAddr, client)
+	if sess == nil || err != nil || client == "" {
+		return sess, err
+	}
+	sess.mu.RLock()
+	owner := sess.Metadata["client"]
+	sess.mu.RUnlock()
+	if owner == client {
+		return sess, nil
+	}
+	if owner != "" {
+		return nil, ErrSessionChanged
+	}
+	// An active record from an older replica may predate attribution.
+	// Update just that field and retain the request's original kill channel.
+	if _, ok := m.store.(dataPutter); ok {
+		_, err = m.changeSession(sess, func(current *Session) {
+			current.SetMetadata("client", client)
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	sess.SetMetadata("client", client)
+	return sess, nil
+}
+
+func (m *Manager) acquire(id, backend, clientAddr, client string) (*Session, error) {
 	if id == "" {
 		id = m.generateID()
 	}
 
+	if m.observeTerms.Load() {
+		lock := m.termsLock(id)
+		lock.Lock()
+		defer lock.Unlock()
+	}
 	// Try to get existing session
-	if sess, ok := m.store.Get(id); ok {
+	if sess, err := m.Lookup(id); err != nil {
+		return nil, err
+	} else if sess != nil {
 		// Acquiring the session is activity: the timeout pass must not end
 		// it between here and the request registering itself.
 		if sess.touchIfActive() {
-			return sess
+			return sess, nil
 		}
 		// Session exists but is not active
 		if sess.GetState() == Killed {
@@ -386,7 +466,7 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 				"session_id", id,
 				"client", clientAddr,
 			)
-			return nil
+			return nil, nil
 		}
 		// TimedOut or Completed sessions - allow new session with same ID.
 		// Its end is normally reported already. If not (its own request is
@@ -395,8 +475,13 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 		m.reportEnd(sess)
 	}
 
-	sess := NewSession(id, backend, clientAddr)
-	m.store.Put(sess)
+	if m.admitSession != nil && !m.admitSession() {
+		return nil, ErrHistoryUnavailable
+	}
+	sess, err := m.createSession(id, backend, clientAddr, client)
+	if sess == nil || err != nil {
+		return nil, err
+	}
 
 	slog.Info("session created",
 		"session_id", id,
@@ -404,7 +489,7 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 		"client", clientAddr,
 	)
 
-	return sess
+	return sess, nil
 }
 
 // GetOrCreateByClient retrieves or creates a session based on client IP and backend.
@@ -412,25 +497,40 @@ func (m *Manager) GetOrCreate(id, backend, clientAddr string) *Session {
 // from the same client to the same backend into a single session.
 // Each (client, backend) pair gets its own session for granular control.
 func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string) *Session {
+	sess, _ := m.AcquireByClient(clientAddr, backendName, backendURL)
+	return sess
+}
+
+// AcquireByClient returns a nil session without error for a blocked ID.
+// Storage and admission failures return an error instead.
+func (m *Manager) AcquireByClient(clientAddr, backendName, backendURL string) (*Session, error) {
 	// Extract IP from client address (remove port)
 	clientIP := extractIP(clientAddr)
 
 	// Generate the session ID (deterministic based on IP + backend + time window)
 	sessionID := m.generateClientSessionID(clientIP, backendName)
+	if m.observeTerms.Load() {
+		lock := m.termsLock(sessionID)
+		lock.Lock()
+		defer lock.Unlock()
+	}
 
-	// Atomic check-and-delete to prevent race between isKillBlockActive and Delete
+	// Serialize the local block check and removal.
 	var replaced *Session
 	m.sessionMu.Lock()
-	if sess, ok := m.store.Get(sessionID); ok {
+	if sess, err := m.Lookup(sessionID); err != nil {
+		m.sessionMu.Unlock()
+		return nil, err
+	} else if sess != nil {
 		// Acquiring the session is activity; see GetOrCreate.
 		if sess.touchIfActive() {
 			m.sessionMu.Unlock()
-			return sess
+			return sess, nil
 		}
 		// Session exists but is not active - check state
 		if sess.GetState() == Killed {
 			// Check if kill block has expired based on mode
-			if m.isKillBlockActive(sess) {
+			if m.killBlockRetains(sess) {
 				m.sessionMu.Unlock()
 				slog.Warn("rejected request for killed client session",
 					"session_id", sessionID,
@@ -438,7 +538,7 @@ func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string
 					"backend", backendName,
 					"kill_block_mode", m.killBlockConfig.Mode,
 				)
-				return nil // BLOCK - don't create new session
+				return nil, nil // BLOCK - don't create new session
 			}
 			// Kill block expired - allow new session
 			slog.Info("kill block expired, allowing new session",
@@ -461,8 +561,13 @@ func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string
 		m.reportEnd(replaced)
 	}
 
-	sess := NewSession(sessionID, backendURL, clientAddr)
-	m.store.Put(sess)
+	if m.admitSession != nil && !m.admitSession() {
+		return nil, ErrHistoryUnavailable
+	}
+	sess, err := m.createSession(sessionID, backendURL, clientAddr, "")
+	if sess == nil || err != nil {
+		return nil, err
+	}
 
 	// Update client mapping (now includes backend)
 	m.clientSessionsMu.Lock()
@@ -475,13 +580,13 @@ func (m *Manager) GetOrCreateByClient(clientAddr, backendName, backendURL string
 		"backend", backendName,
 	)
 
-	return sess
+	return sess, nil
 }
 
-// killBlockOf returns the block that applies to a killed session: the one its
-// kill asked for, else the configured one.
-func (m *Manager) killBlockOf(sess *Session) KillBlockConfig {
-	if l := sess.lifecycleState(); l.KillBlockMode != "" {
+// Older records may omit the configured block. New kills snapshot it so a
+// different replica or a changed default cannot shorten the original block.
+func (m *Manager) killBlockOf(l lifecycle) KillBlockConfig {
+	if l.KillBlockMode != "" {
 		return KillBlockConfig{Mode: l.KillBlockMode, Duration: l.KillBlockDuration}
 	}
 	return m.killBlockConfig
@@ -495,17 +600,25 @@ func (m *Manager) KillBlockStatus(sess *Session) (mode KillBlockMode, until *tim
 	if l.State != Killed || l.EndTime == nil {
 		return "", nil
 	}
-	kb := m.killBlockOf(sess)
+	kb := m.killBlockOf(l)
+	return kb.Mode, kb.deadline(*l.EndTime)
+}
+
+// deadline is shared by the API, cleanup and Redis expiry. A nil deadline
+// means the block cannot be expired on a timer.
+func (kb KillBlockConfig) deadline(end time.Time) *time.Time {
+	var until time.Time
 	switch kb.Mode {
 	case KillBlockDuration:
-		t := l.EndTime.Add(kb.Duration)
-		return kb.Mode, &t
+		until = end.Add(kb.Duration)
 	case KillBlockUntilHourChange:
-		t := l.EndTime.In(time.Local).Truncate(time.Hour).Add(time.Hour)
-		return kb.Mode, &t
+		// Use the kill timestamp's offset, even on a replica in a
+		// different zone. Truncating to a UTC hour can expire it early.
+		until = end.Truncate(time.Minute).Add(time.Duration(60-end.Minute()) * time.Minute)
 	default:
-		return kb.Mode, nil
+		return nil
 	}
+	return &until
 }
 
 // ParseKillBlock reads the block a kill asks for: "permanent",
@@ -526,35 +639,6 @@ func ParseKillBlock(s string) (cfg KillBlockConfig, set bool, err error) {
 		return KillBlockConfig{}, false, fmt.Errorf("block %q: want permanent, until_hour_change or a positive duration such as 30m", s)
 	}
 	return KillBlockConfig{Mode: KillBlockDuration, Duration: d}, true, nil
-}
-
-// isKillBlockActive checks if a killed session should still be blocked
-func (m *Manager) isKillBlockActive(sess *Session) bool {
-	if sess.GetState() != Killed || sess.EndTime == nil {
-		return false
-	}
-	kb := m.killBlockOf(sess)
-
-	switch kb.Mode {
-	case KillBlockPermanent:
-		// Permanent block - always active until server restart
-		return true
-
-	case KillBlockDuration:
-		// Block for a specific duration after kill
-		elapsed := time.Since(*sess.EndTime)
-		return elapsed < kb.Duration
-
-	case KillBlockUntilHourChange:
-		// Block until the hour changes (session ID would regenerate)
-		// Since session ID includes the hour, if we got here with the same ID,
-		// we're still in the same hour - so block is active
-		return true
-
-	default:
-		// Unknown mode - default to blocking
-		return true
-	}
 }
 
 // generateClientSessionID creates a session ID based on client IP, backend, and timestamp
@@ -602,57 +686,12 @@ func (m *Manager) Get(id string) (*Session, bool) {
 	return m.store.Get(id)
 }
 
-// dataPutter is the package-internal write seam for stores that hand out
-// copies (RedisStore, CopyStore): it stores already-converted wire data, so
-// Persist can adjust the lifecycle on the data without touching the live
-// session. MemoryStore does not implement it and does not need to.
-type dataPutter interface {
-	putData(*sessionData)
-}
-
-// Persist writes a session's request-scoped state (accounting, tool history,
-// shadow lists, WebSocket counters) back to the store. Under a store that
-// hands out copies (Redis) nothing else does: a Get returns the last
-// written state, not the live struct a request has been mutating.
-//
-// It is a read-modify-write, not a bare Put, because the lifecycle methods
-// (Kill, Terminate, Resume, Complete, timeout) each re-read and write the
-// stored session: a bare Put of a request's older copy would overwrite a
-// concurrent kill with Active. Persist overwrites the lifecycle keys (State,
-// EndTime, Terminated) on the wire data with the stored session's, and never
-// on the live session: a stored non-Active state must not flip a request
-// that is still running (Runner.Bind refuses non-Active sessions, Kill and
-// Terminate gate on IsActive). It writes nothing if the stored session is
-// already gone or is a different instance under a reused ID, and does nothing
-// for a store that shares live pointers (MemoryStore).
-//
-// Residual race: the guarantees above (not resurrecting a deleted or expired
-// session, keeping a concurrent kill or terminate) hold only outside the
-// GET->SET window below, which is one round trip and is not atomic. A delete
-// or expiry landing in it can be undone by the write, and a kill or terminate
-// landing in it can revert the stored lifecycle to Active. LastActivity and
-// RequestCount can also regress, because the write carries this request's
-// older copy. Concurrent requests for one session each hold their own copy
-// under Redis, so their counters are last-writer-wins as well. Closing the
-// window needs a compare-and-set (a Lua script or WATCH/MULTI) in the store;
-// that is the follow-up.
+// Persist atomically merges request accounting into the current instance.
+// MemoryStore already shares the live session pointer.
 func (m *Manager) Persist(sess *Session) {
-	if sess == nil {
-		return
+	if dp, ok := m.store.(dataPutter); ok && sess != nil {
+		saveCopy(dp, sess, true)
 	}
-	dp, ok := m.store.(dataPutter)
-	if !ok {
-		return
-	}
-	cur, ok := m.store.Get(sess.ID)
-	if !ok || cur == sess || !cur.StartTime.Equal(sess.StartTime) {
-		return
-	}
-	sd := sessionToData(sess)
-	l := cur.lifecycleState()
-	sd.State, sd.EndTime, sd.Terminated = l.State, l.EndTime, l.Terminated
-	sd.KillBlockMode, sd.KillBlockDuration = l.KillBlockMode, l.KillBlockDuration
-	dp.putData(sd)
 }
 
 // Kill terminates a session; the configured kill_block decides how long
@@ -665,59 +704,94 @@ func (m *Manager) Kill(id string) bool {
 // the configured kill_block until the session is resumed or removed. A nil kb
 // is Kill.
 func (m *Manager) KillWithBlock(id string, kb *KillBlockConfig) bool {
-	sess, ok := m.store.Get(id)
-	if !ok {
-		return false
+	ok, err := m.KillWithBlockChecked(id, kb)
+	return ok && err == nil
+}
+
+// KillWithBlockChecked reports storage and notification failures separately.
+func (m *Manager) KillWithBlockChecked(id string, kb *KillBlockConfig) (bool, error) {
+	sess, err := m.Lookup(id)
+	if err != nil || sess == nil || !sess.IsActive() {
+		return false, err
 	}
-
-	if !sess.IsActive() {
-		return false
+	if kb == nil || kb.Mode == "" {
+		kb = &m.killBlockConfig
 	}
-
-	sess.killWith(kb)
-
-	// Persist the killed state (important for Redis store)
-	m.store.Put(sess)
-
-	// Publish kill signal for distributed kill switch
-	if rs, ok := m.store.(*RedisStore); ok {
-		_ = rs.PublishKill(id)
+	var ended, live *Session
+	sess, err = m.changeSession(sess, func(s *Session) {
+		if s == sess {
+			live = s
+			ended = s.killForReport(kb)
+		} else {
+			// A copy-backed store already gives the transaction its own session.
+			s.killWith(kb)
+			ended = s
+		}
+	})
+	if live != nil {
+		defer live.finishKillReport(ended)
 	}
+	if err != nil {
+		return false, err
+	}
+	notifyErr := m.publishKill(sess)
 
 	// Export CDR immediately when session is killed. Cleanup finds it
 	// reported and only removes it.
-	m.reportEnd(sess)
+	m.reportEnd(ended)
 
 	slog.Info("session killed",
 		"session_id", id,
-		"duration", sess.Duration(),
-		"requests", sess.RequestCount,
+		"duration", ended.Duration(),
+		"requests", ended.RequestCount,
 	)
 
-	return true
+	return notifyErr == nil, notifyErr
 }
 
 // Resume reactivates a killed session, allowing it to continue
 // Returns false if session is terminated (cannot be resumed)
 func (m *Manager) Resume(id string) bool {
-	sess, ok := m.store.Get(id)
-	if !ok {
-		return false
+	ok, _ := m.ResumeWithCheck(id, nil)
+	return ok
+}
+
+// ResumeWithCheck passes the session start and number of prior resumes to
+// the control plane. Together they identify one kill, even if the clock
+// repeats. Run the check once, outside locks and store retries.
+func (m *Manager) ResumeWithCheck(id string, check func(time.Time, uint64) error) (bool, error) {
+	sess, err := m.Lookup(id)
+	if err != nil || sess == nil {
+		return false, err
 	}
 
-	if sess.GetState() != Killed {
-		return false
+	l := sess.lifecycleState()
+	if l.State != Killed || l.Terminated {
+		return false, nil
 	}
 
-	if !sess.Resume() {
-		slog.Warn("cannot resume terminated session",
-			"session_id", id,
-		)
-		return false
+	if check != nil {
+		if err = check(sess.StartTime, l.ResumeCount); err != nil {
+			return false, err
+		}
 	}
-
-	// Persist the resumed state
-	m.store.Put(sess)
+	var resumed bool
+	if live, ok := m.store.(interface{ resumeIfCurrent(*Session, uint64) bool }); ok {
+		resumed = live.resumeIfCurrent(sess, l.ResumeCount)
+	} else {
+		// Copy-backed stores check the original resume count on every retry.
+		sess, err = m.changeSession(sess, func(s *Session) { resumed = s.Resume() })
+		if err != nil {
+			return false, err
+		}
+	}
+	if !resumed {
+		return false, ErrSessionChanged
+	}
+	m.inflightMu.Lock()
+	m.noteResumeLocked(sess, l.ResumeCount+1)
+	m.inflightMu.Unlock()
+	m.live.Load().publish(sess.ID, LiveEvent{Type: "session_resumed"})
 
 	slog.Info("session resumed",
 		"session_id", id,
@@ -725,51 +799,78 @@ func (m *Manager) Resume(id string) bool {
 		"requests", sess.RequestCount,
 	)
 
-	return true
+	return true, nil
+}
+
+// noteResumeLocked marks an active resume with no end time, preserving any newer ending.
+func (m *Manager) noteResumeLocked(sess *Session, resumes uint64) {
+	if cur, ok := m.ends[sess.ID]; ok && cur.start.Equal(sess.StartTime) && cur.resumes >= resumes {
+		return
+	}
+	m.markEndLocked(sess, endMark{start: sess.StartTime, resumes: resumes}, false)
+}
+
+// ActiveResume identifies resumed requests before metric evaluation, including
+// ones denied by a content or tool rule. It never reads the backing store.
+func (m *Manager) ActiveResume(id string) (time.Time, uint64) {
+	m.inflightMu.Lock()
+	defer m.inflightMu.Unlock()
+	if cur, ok := m.ends[id]; ok && cur.end.IsZero() && cur.resumes != 0 {
+		return cur.start, cur.resumes
+	}
+	return time.Time{}, 0
 }
 
 // Unpin removes a session's failover pin, so its next request goes through
 // normal routing again. It reports whether the session was pinned.
 func (m *Manager) Unpin(id string) bool {
-	sess, ok := m.store.Get(id)
-	if !ok || sess.GetPinnedBackend() == "" {
-		return false
+	ok, _ := m.UnpinChecked(id)
+	return ok
+}
+
+// UnpinChecked distinguishes a missing session from a failed lookup.
+func (m *Manager) UnpinChecked(id string) (bool, error) {
+	sess, err := m.Lookup(id)
+	if err != nil {
+		return false, err
+	}
+	if sess == nil {
+		return false, ErrSessionNotFound
 	}
 	from := sess.GetPinnedBackend()
-	sess.SetPinnedBackend("")
-	m.store.Put(sess)
+	if from == "" {
+		return false, nil
+	}
+	if _, err = m.changeSession(sess, func(s *Session) { s.SetPinnedBackend("") }); err != nil {
+		return false, err
+	}
 	slog.Info("session unpinned", "session_id", id, "was_pinned_to", from)
-	return true
+	return true, nil
 }
 
 // Terminate permanently kills a session (cannot be resumed)
 // Use this for malicious or runaway agents
 func (m *Manager) Terminate(id string) bool {
-	sess, ok := m.store.Get(id)
-	if !ok {
-		return false
-	}
+	ok, err := m.TerminateChecked(id)
+	return ok && err == nil
+}
 
-	if !sess.IsActive() && !sess.IsTerminated() {
-		// Already killed but not terminated - allow upgrade to terminated
-		if sess.GetState() != Killed {
-			return false
-		}
+// TerminateChecked can upgrade a prior kill to a non-resumable block.
+func (m *Manager) TerminateChecked(id string) (bool, error) {
+	sess, err := m.Lookup(id)
+	if err != nil || sess == nil || (!sess.IsActive() && sess.GetState() != Killed) {
+		return false, err
 	}
 
 	// Terminating a session that was killed first moves its end time, so
 	// note beforehand whether the kill already reported it.
 	reported := m.endReported(sess)
 
-	sess.Terminate()
-
-	// Persist the terminated state
-	m.store.Put(sess)
-
-	// Publish kill signal for distributed kill switch
-	if rs, ok := m.store.(*RedisStore); ok {
-		_ = rs.PublishKill(id)
+	sess, err = m.changeSession(sess, func(s *Session) { s.terminateWith(m.killBlockConfig) })
+	if err != nil {
+		return false, err
 	}
+	notifyErr := m.publishKill(sess)
 
 	// Export session record immediately, unless the kill already did: the
 	// record has nothing to gain from the upgrade and its captured content
@@ -786,7 +887,7 @@ func (m *Manager) Terminate(id string) bool {
 		"requests", sess.RequestCount,
 	)
 
-	return true
+	return notifyErr == nil, notifyErr
 }
 
 // Complete marks a session as completed
@@ -799,7 +900,10 @@ func (m *Manager) Complete(id string) {
 	sess.SetState(Completed)
 
 	// Persist completed state to store (important for Redis-backed deployments)
-	m.store.Put(sess)
+	if !m.persistTransition(sess) {
+		return
+	}
+	m.reportEnd(sess)
 
 	slog.Info("session completed",
 		"session_id", id,
@@ -876,7 +980,9 @@ func (m *Manager) checkTimeouts() {
 		if !ok || !cur.timeOutIfIdle(m.timeout) {
 			continue
 		}
-		m.store.Put(cur)
+		if !m.persistTransition(cur) {
+			continue
+		}
 
 		slog.Warn("session timed out",
 			"session_id", cur.ID,
@@ -910,8 +1016,10 @@ func (m *Manager) checkKilledSessionsForTermination() {
 	for _, sess := range sessions {
 		if sess.EndTime != nil && time.Since(*sess.EndTime) > m.killResumeTimeout {
 			reported := m.endReported(sess)
-			sess.Terminate()
-			m.store.Put(sess)
+			sess.terminateWith(m.killBlockConfig)
+			if !m.persistTransition(sess) {
+				continue
+			}
 			if reported {
 				m.keepEndReported(sess) // the end time moved
 			}
@@ -931,24 +1039,12 @@ func (m *Manager) checkKilledSessionsForTermination() {
 // it stays, not the retention period that applies to every other ended
 // session.
 func (m *Manager) killBlockRetains(sess *Session) bool {
-	if sess.GetState() != Killed || sess.EndTime == nil {
+	l := sess.lifecycleState()
+	if l.State != Killed || l.EndTime == nil {
 		return false
 	}
-	end := *sess.EndTime
-	kb := m.killBlockOf(sess)
-	switch kb.Mode {
-	case KillBlockPermanent:
-		return true // until the process restarts, as documented
-	case KillBlockDuration:
-		return time.Since(end) < kb.Duration
-	case KillBlockUntilHourChange:
-		// Client session IDs carry the hour, so once the hour of the kill is
-		// over the same client gets a new ID and the block has nothing left
-		// to block.
-		return time.Now().Before(end.In(time.Local).Truncate(time.Hour).Add(time.Hour))
-	default:
-		return true // an unknown mode blocks, as isKillBlockActive does
-	}
+	until := m.killBlockOf(l).deadline(*l.EndTime)
+	return until == nil || time.Now().Before(*until)
 }
 
 // cleanup removes old completed/terminated sessions
@@ -1002,7 +1098,9 @@ func (m *Manager) DrainActiveSessions() int {
 
 	for _, sess := range active {
 		sess.SetState(Completed)
-		m.store.Put(sess)
+		if !m.persistTransition(sess) {
+			continue
+		}
 		m.reportEnd(sess)
 
 		slog.Info("drained active session",

@@ -1,0 +1,13 @@
+{
+  "experiment_id": "08-matched-3bc5300",
+  "problem_id": "kv-burst-spill",
+  "baseline_revision": "142ec39c40ab1d340ba7b6f17684f4da2ee35304",
+  "candidate_revision": "170153773195ff6cf5f19df13476406779d76330",
+  "change": "Spread bursts of pinned requests across eligible replicas.",
+  "hypothesis": "Concentrated arrivals can raise latency even with warm prefixes.",
+  "expected_effect": "Reduce first token latency by distributing bursts.",
+  "selection_criteria": "Compare latency, throughput, uncached tokens and switches in matched rounds with isolation controls and a 5 ms fixed arrival tolerance.",
+  "decision": "held",
+  "reason": "AIPerf missed 11 sends. Native response-paced prefix switches rose from 0 to 102. Neither native profile met the 20% p50 improvement target.",
+  "evidence_sha256": "c87f42477afa8548cb88f658d7f9dd03be34f1f6119b3f910e54b09f3abe600c"
+}

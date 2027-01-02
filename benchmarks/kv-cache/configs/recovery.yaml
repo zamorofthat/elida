@@ -1,0 +1,2 @@
+kv_routing: {enabled: true, levels: [session]}
+failover: {enabled: true, fallback_order: [gpu-a, gpu-b], preserve_model: true}

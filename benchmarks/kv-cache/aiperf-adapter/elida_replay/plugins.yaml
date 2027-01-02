@@ -1,0 +1,8 @@
+schema_version: "1.0"
+custom_dataset_loader:
+  elida_trace:
+    class: elida_replay.loader:ElidaLoader
+    description: Replay the ELIDA lab session and optional target.
+    metadata:
+      is_trace: true
+      default_block_size: 512

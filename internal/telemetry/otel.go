@@ -10,6 +10,9 @@ import (
 	"sync"
 	"time"
 
+	"elida/internal/policy"
+	"elida/internal/session"
+
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
@@ -799,9 +802,10 @@ type Violation struct {
 	// severity, so a SIEM never reads audit evidence as a finding.
 	EvidenceOnly bool
 	// EventID is the policy engine's stable ID for the occurrence behind
-	// this violation. It is exported for semantic and correlation
+	// this violation. It is exported for anomaly, semantic and correlation
 	// violations only (for a correlation match it is the match ID).
 	EventID string
+	Anomaly *policy.AnomalyEvidence
 	// Semantic is the representative decision's metadata for a semantic
 	// rule: scores, identifiers and offsets, never content. Every string in
 	// it is exported through safeToken.
@@ -1062,6 +1066,8 @@ type SessionRecord struct {
 	TokensIn  int64
 	TokensOut int64
 
+	CacheByBackend map[string]session.CacheStats
+
 	// SDR integrity metadata
 	SDRRootHash                string
 	SDRAlgorithm               string
@@ -1239,6 +1245,19 @@ func (p *Provider) ExportSessionRecord(ctx context.Context, record SessionRecord
 			attrs = append(attrs, correlationAttributes("correlation.", *v.Correlation)...)
 		}
 		span.AddEvent("policy.violation", trace.WithAttributes(attrs...))
+	}
+
+	// Preserve the serving backend even when the session failed over.
+	for backend, c := range record.CacheByBackend {
+		attrs := []attribute.KeyValue{
+			attribute.String(AttrBackend, backend),
+			attribute.Int64("cache.responses", c.Responses),
+			attribute.Int64("cache.reported_responses", c.ReportedResponses),
+		}
+		if c.CachedPromptTokens != nil {
+			attrs = append(attrs, attribute.Int64("cache.reported_prompt_tokens", c.ReportedPromptTokens), attribute.Int64("cache.cached_prompt_tokens", *c.CachedPromptTokens))
+		}
+		span.AddEvent("cache.usage", trace.WithAttributes(attrs...))
 	}
 
 	// Add captured request/response events

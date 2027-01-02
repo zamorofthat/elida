@@ -219,18 +219,22 @@ This design enables:
 
 #### Kill Switch Mechanism
 
-The kill switch provides immediate session termination with configurable blocking:
+A kill stops the session and applies its configured block or the per-kill override.
+Termination also prevents resume.
 
-**Block Modes:**
-1. **Duration**: Block for specified time (e.g., 30 minutes)
-2. **Until Hour Change**: Block until the hour changes (session IDs regenerate hourly)
-3. **Permanent**: Block until server restart
+1. **Duration** blocks the session for a specified interval, such as 30 minutes.
+2. **Until hour change** uses the next hour boundary at the kill timestamp's offset.
+3. **Permanent** lasts until restart with the memory store. With Redis, the key has no expiry.
+
+[Redis session state](configuration.md#redis-session-state) records the effective
+block and counts resumes so replicas can distinguish a newly resumed request
+from one that was running when the session was killed.
 
 **Implementation:**
 ```go
 type Session struct {
     killChan   chan struct{}  // Closed when session is killed
-    Killed     bool           // Kill state flag
+    State      State          // Killed while blocked
     Terminated bool           // Permanent termination flag
 }
 
@@ -756,10 +760,9 @@ Each session generates an SDR exported via OpenTelemetry:
 ### Redis Session Store Key Structure
 
 ```
-elida:session:{session_id}     →  Session JSON (with TTL)
-elida:sessions                 →  Set of active session IDs
-elida:kill:{session_id}        →  Pub/sub channel for kill signals
-elida:block:{client_hash}      →  Blocked client entries (with TTL)
+elida:session:{session_id}     →  Session JSON including any block and its expiry policy
+elida:session:_index           →  Set of stored session IDs
+elida:kill:v2:{db}:{hex-prefix} →  Pub/Sub carrying the session ID, start time and resume count
 ```
 
 ---

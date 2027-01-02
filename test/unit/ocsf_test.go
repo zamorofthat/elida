@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"elida/internal/config"
+	"elida/internal/policy"
 	"elida/internal/telemetry"
 )
 
@@ -1570,6 +1572,24 @@ func TestProviderExportSessionRecordNoOCSFNoTelemetry(t *testing.T) {
 		},
 	}
 	provider.ExportSessionRecord(context.Background(), record)
+}
+
+func TestAnomalyAlertOmitsInvalidMeasurement(t *testing.T) {
+	for _, category := range []string{"compound_anomaly", "rate_anomaly"} {
+		for _, snapshot := range []*policy.AnomalyEvidence{nil, {Score: math.NaN()}, {Score: 0.5, RateScore: math.Inf(1)}, {ExpectedRequests: math.Inf(-1)}} {
+			v := policy.Violation{RuleName: "burst", EventCategory: category, Action: "block",
+				EventID: "evt-42", Timestamp: time.Now(), Anomaly: snapshot}
+			f := telemetry.BuildAnomalyAlert("session", v)
+			if _, err := telemetry.MarshalOCSFEvent(f); err != nil {
+				t.Fatalf("%s: invalid measurement blocked the alert: %v", category, err)
+			}
+			u := f.Unmapped
+			if u.EventID != v.EventID || u.Action != v.Action || f.Time != v.Timestamp.UnixMilli() ||
+				u.Anomaly != nil || u.CompoundScore != 0 || u.RateScore != 0 || u.EntropyScore != 0 {
+				t.Fatalf("%s: incomplete or misleading fallback: %+v", category, u)
+			}
+		}
+	}
 }
 
 func TestBuildCompoundAnomalyDetection(t *testing.T) {

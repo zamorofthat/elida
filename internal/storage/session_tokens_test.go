@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"elida/internal/session"
 )
 
 // A session's token counts must outlive it: the dashboard shows ended
@@ -54,7 +56,7 @@ func TestSessionTokenColumnsAreAddedToAnExistingDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, col := range []string{"tokens_in", "tokens_out", "tokens_cached"} {
+	for _, col := range []string{"tokens_in", "tokens_out", "tokens_cached", "cache_by_backend"} {
 		if _, err = db.Exec("ALTER TABLE sessions DROP COLUMN " + col); err != nil {
 			t.Fatalf("dropping %s to imitate an old database: %v", col, err)
 		}
@@ -70,7 +72,40 @@ func TestSessionTokenColumnsAreAddedToAnExistingDatabase(t *testing.T) {
 	if err != nil || got == nil {
 		t.Fatalf("GetSession on a migrated database: %v %v", got, err)
 	}
+	if got.CacheByBackend != nil {
+		t.Fatal("old session acquired cache observations")
+	}
 	if got.TokensIn != 0 || got.TokensOut != 0 {
 		t.Errorf("old row tokens = %d / %d, want 0 / 0", got.TokensIn, got.TokensOut)
+	}
+}
+
+func TestCacheCoverageHistory(t *testing.T) {
+	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Now()
+	r := SessionRecord{ID: "s", State: "timeout", StartTime: now, EndTime: now, CacheByBackend: map[string]session.CacheStats{
+		"a": {Responses: 1},
+		"b": {Responses: 2, ReportedResponses: 1, ReportedPromptTokens: 100, CachedPromptTokens: new(int64)},
+	}}
+	if err = store.SaveSession(r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetSession("s")
+	if err != nil || got == nil {
+		t.Fatal(err)
+	}
+	list, err := store.ListSessions(ListSessionsOptions{Limit: 1})
+	if err != nil || len(list) != 1 {
+		t.Fatal(err)
+	}
+	for _, m := range []map[string]session.CacheStats{got.CacheByBackend, list[0].CacheByBackend} {
+		c := m["b"]
+		if m["a"].Responses != 1 || m["a"].CachedPromptTokens != nil || c.CachedPromptTokens == nil || *c.CachedPromptTokens != 0 || c.ReportedPromptTokens != 100 {
+			t.Errorf("lost cache coverage: %+v", m)
+		}
 	}
 }

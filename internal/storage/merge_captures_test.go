@@ -60,3 +60,18 @@ func TestMergeCapturesMatchesEachFullCaptureOnce(t *testing.T) {
 		t.Errorf("one forwarded and one refused: got %d captures, want 2", len(got))
 	}
 }
+
+func TestMergeCapturesKeepsKnownStatus(t *testing.T) {
+	for _, tc := range []struct{ forwarded, flagged, want int }{
+		{0, 201, 201},
+		{200, 403, 200},
+	} {
+		a := CapturedRequest{Method: "POST", Path: "/chat", RequestBody: "hello", StatusCode: tc.forwarded}
+		b := a
+		b.StatusCode = tc.flagged
+		got := MergeCaptures([]CapturedRequest{a}, []CapturedRequest{b})
+		if len(got) != 1 || got[0].StatusCode != tc.want {
+			t.Errorf("forwarded %d, flagged %d: got %+v, want one capture with status %d", tc.forwarded, tc.flagged, got, tc.want)
+		}
+	}
+}

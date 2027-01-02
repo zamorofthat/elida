@@ -173,6 +173,118 @@ to match.
 
 ---
 
+### Recovering session history
+
+With SQLite storage enabled, ELIDA commits each session ending, its final
+events and its integrity metadata in one transaction. Kill takes effect
+even if that transaction fails. A successful kill acknowledges enforcement.
+Check history separately when you need evidence of persistence.
+
+By default, failed endings stay in memory for retry. The limit is 256
+endings or 8 MiB of serialized data per process, whichever comes first.
+Graceful shutdown makes one final attempt. A crash or a restart during
+a storage outage can lose buffered endings.
+
+#### Recover unreadable session history
+
+When ELIDA needs stored evidence to merge a session ending, invalid JSON in
+that evidence aborts the transaction. The existing row and audit events stay
+intact. Treating a damaged field as empty could permanently erase evidence.
+Retries keep failing until the field is repaired.
+
+The in-memory buffer retries in order per session ID. A damaged row can
+delay later endings for that ID. The durable queue replays in one sequence,
+so a damaged row at the front can delay other sessions too.
+
+1. Check the write error for the affected history field and preserve the
+   damaged data. Follow the [storage outage procedure](#respond-to-a-storage-outage)
+   to protect pending endings. Restarting can lose the in-memory buffer.
+2. Recover the affected field from a verified copy of the same session
+   record. Keep the recovery queue and its replay position intact. Avoid
+   clearing the field or deleting the row to make retries succeed.
+3. Let ELIDA retry queued endings. Check `history.pending`, `history.recovered`
+   and `history.dropped` in [`/control/stats`](api.md). Confirm the recovered
+   findings and their event IDs in [session history](session-records.md#evidence-after-a-resume).
+
+#### Enable durable recovery
+
+Set `storage.recovery.enabled` to write each completed session to a local
+SQLite queue before committing it to history. Use a dedicated directory
+on a separate persistent volume so a full history disk leaves room to
+queue endings. Keep the existing `storage.path` for your installation.
+
+```yaml
+storage:
+  enabled: true
+  path: /var/lib/elida/elida.db
+  recovery:
+    enabled: true
+    path: /var/lib/elida/recovery
+    max_size: 512MB
+    mode: strict
+```
+
+Mount the recovery volume at the configured directory before starting
+ELIDA. Use one queue per history database and one writer per queue. Protect
+the directory and backups like the primary database. Queued records use
+the same capture and redaction settings and may contain sensitive data.
+ELIDA creates a private `recovery.db` and refuses to start if it cannot
+open the queue or its identity conflicts with the history database.
+
+ELIDA replays pending endings in order at startup and retries automatically.
+It records the replay position in the transaction that saves history, events
+and integrity metadata. A stop between that commit and queue cleanup leaves
+only cleanup to repeat. Replay never resends a model request or telemetry.
+This protects completed queue writes across process restarts. Active sessions,
+individual WebSocket frames and work interrupted before the queue commit
+are outside that guarantee.
+
+The queue database defaults to 512 MB. Allow extra disk space for the
+SQLite journal. In `strict` mode (the default when enabled), ELIDA pauses
+new sessions when the queue reaches 90% of its budget, a queue operation
+fails, or available volume space falls to 10% of the budget or less.
+The volume check runs on Linux, macOS and Windows. This margin leaves
+room for existing sessions to finish but does not reserve physical space.
+`best_effort` keeps accepting sessions under pressure. Both modes preserve
+kill and terminate. If the queue cannot accept an ending, ELIDA tries a
+direct history commit when it can preserve session order. If neither
+store can retain the ending, ELIDA logs the loss and increments `dropped`.
+
+#### Respond to a storage outage
+
+1. Keep liveness on `/control/health`. Route traffic away when
+   `/control/ready` returns 503. Leave the process running if possible.
+2. Check `history` on [`/control/stats`](api.md). Restore write access
+   or free space on the affected volume. Failed writes retry every half
+   second without incoming traffic. Keep both databases intact.
+3. Wait for `pending` to reach zero, `admission_blocked` to clear and
+   readiness to return 200. Investigate any increase in `dropped` even
+   after recovery. A healthy probe does not undo a loss.
+4. Before changing or disabling recovery, drain the queue and stop ELIDA.
+   Back up and restore the history database and queue together, including
+   SQLite sidecar files. Keep the paired queue if re-enabling recovery.
+   An independent restore can leave the replay positions inconsistent.
+
+## Measuring what ELIDA costs and how it holds up
+
+`scripts/soak.sh` is the workload used to measure ELIDA. It runs on one machine, on loopback, against a deterministic stand-in for a model API, with synthetic prompts.
+
+```bash
+sh scripts/soak.sh trials   # three matched trials: direct, then through ELIDA in audit and enforce
+sh scripts/soak.sh soak     # an endurance run in enforce mode (24h unless SOAK_DURATION says otherwise)
+```
+
+`trials` reports throughput, errors, the p50, p95 and p99 latency, the time to the first byte, and ELIDA's memory, and the difference between going through ELIDA and going direct. `soak` stalls the backend a quarter of the way through and restarts ELIDA half way, then checks the error rate outside those windows, median live heap in hour two and the final hour at matched session counts, that a killed session stays refused, and that idle sessions are gone once the traffic stops. The rate, the concurrency, the number of sessions and the length are set by `SOAK_*` variables listed at the top of the script.
+
+Read the numbers for what they are:
+
+- They describe one machine and one workload. Measure on the hardware and at the rate you will run.
+- 200 sessions with 50 requests a second is a different load from 200 requests in flight at once. `SOAK_SESSIONS` and `SOAK_CONCURRENCY` set them separately.
+- The runner records resident memory from `ps`, plus live heap and goroutines from `/control/stats?runtime=1`. It includes missed arrivals in the steady error rate. A run under 24 hours can only verify recovery. A full run needs at least 95% of its samples, matched active session counts, less than 0.1% steady errors and at most 10% median heap growth.
+- An interrupted Redis and a full storage volume are not in the script. Test those by hand on disposable infrastructure before relying on either.
+
+**Streaming and time to first byte.** Whether a streamed reply reaches the client as it is produced depends on the rules that are on. A rule that blocks or terminates on a tool call, or on response entropy, needs the whole reply before it can decide, so in `enforce` mode the reply is held until it is complete and then sent at once: the client's first byte arrives when the reply ends. The `standard` preset has such a rule, so this is what the shipped enforcing config does. With only text rules that block, a stream is scanned as it is forwarded (`policy.streaming.mode: chunked`, the default); with none that block, or in `audit` mode, it is forwarded untouched and scanned afterwards. A held reply is bounded by `policy.streaming.max_buffer_size` (a larger reply is refused with a 502) and `policy.streaming.buffer_timeout` (a stalled one with a 504).
+
 ## Configuration
 
 ### Environment Variables

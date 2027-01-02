@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -40,6 +41,8 @@ type CapturedRequest struct {
 
 // Violation records a policy violation for session records
 type Violation struct {
+	Anomaly *policy.AnomalyEvidence `json:"anomaly,omitempty"`
+
 	RuleName      string   `json:"rule_name"`
 	Description   string   `json:"description"`
 	Severity      string   `json:"severity"`
@@ -125,17 +128,20 @@ type TTSRequest struct {
 }
 
 type SessionRecord struct {
-	ID              string            `json:"id"`
-	State           string            `json:"state"`
-	StartTime       time.Time         `json:"start_time"`
-	EndTime         time.Time         `json:"end_time"`
-	DurationMs      int64             `json:"duration_ms"`
-	RequestCount    int               `json:"request_count"`
-	BytesIn         int64             `json:"bytes_in"`
-	BytesOut        int64             `json:"bytes_out"`
-	TokensIn        int64             `json:"tokens_in"`
-	TokensOut       int64             `json:"tokens_out"`
-	TokensCached    int64             `json:"tokens_cached"`
+	ID           string    `json:"id"`
+	State        string    `json:"state"`
+	StartTime    time.Time `json:"start_time"`
+	EndTime      time.Time `json:"end_time"`
+	DurationMs   int64     `json:"duration_ms"`
+	RequestCount int       `json:"request_count"`
+	BytesIn      int64     `json:"bytes_in"`
+	BytesOut     int64     `json:"bytes_out"`
+	TokensIn     int64     `json:"tokens_in"`
+	TokensOut    int64     `json:"tokens_out"`
+	TokensCached int64     `json:"tokens_cached"`
+
+	CacheByBackend map[string]session.CacheStats `json:"cache_by_backend,omitempty"`
+
 	Backend         string            `json:"backend"`
 	ClientAddr      string            `json:"client_addr"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
@@ -175,6 +181,8 @@ type SessionRecord struct {
 	// FailoverEvents records each time the session moved to another
 	// backend, and TranslationDropped what translation for a backend of
 	// another API left out; see session.Session.
+	LastTermsFinding   *session.TermsFinding   `json:"last_terms_finding,omitempty"`
+	Agreement          *session.Agreement      `json:"agreement,omitempty"`
 	FailoverEvents     []session.FailoverEvent `json:"failover_events,omitempty"`
 	TranslationDropped map[string]int          `json:"translation_dropped,omitempty"`
 }
@@ -391,8 +399,10 @@ func SemanticDecisionsFromPolicy(in []policy.SemanticDecision, notBefore time.Ti
 // token counts and the backend, it describes the latest session saved under
 // an ID: a reused ID replaces it rather than carrying it in prior_history.
 type failoverColumn struct {
-	Events  []session.FailoverEvent `json:"events,omitempty"`
-	Dropped map[string]int          `json:"dropped,omitempty"`
+	LastTermsFinding *session.TermsFinding   `json:"last_terms_finding,omitempty"`
+	Agreement        *session.Agreement      `json:"agreement,omitempty"`
+	Events           []session.FailoverEvent `json:"events,omitempty"`
+	Dropped          map[string]int          `json:"dropped,omitempty"`
 }
 
 // semanticDecisionsColumn is the JSON stored in the semantic_decisions column.
@@ -403,8 +413,38 @@ type semanticDecisionsColumn struct {
 
 // SQLiteStore provides persistent storage for session history
 type SQLiteStore struct {
-	db *sql.DB
+	history *historyWriter
+	db      *sql.DB
+	live    func(context.Context, string) (*session.Session, error)
 }
+
+// WithLiveSessions binds outcome lookups to the control plane's current
+// sessions. The original store still owns the shared database connection.
+func (s *SQLiteStore) WithLiveSessions(live session.Store) *SQLiteStore {
+	view := &SQLiteStore{db: s.db, history: s.history}
+	// A Redis read error must not be treated as an absent live session.
+	if remote, ok := live.(interface {
+		GetContext(context.Context, string) (*session.Session, error)
+	}); ok {
+		view.live = remote.GetContext
+	} else if live != nil {
+		view.live = func(_ context.Context, id string) (*session.Session, error) {
+			sess, _ := live.Get(id)
+			return sess, nil
+		}
+	}
+	return view
+}
+
+// SchemaVersion is the version of the database layout this release reads and
+// writes, kept in the file as SQLite's user_version. Raise it in the same
+// change as any migration an older release could not read correctly. A
+// database with a higher number was opened by a newer release and is
+// refused: this binary cannot know what that release changed.
+//
+// Releases up to v0.36.0 neither wrote nor checked it, so their databases
+// carry 0 and they start on any database without complaint.
+const SchemaVersion = 1
 
 // NewSQLiteStore creates a new SQLite-backed storage
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
@@ -419,17 +459,36 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0) // connections don't expire
 
+	// Check the schema version before anything is written, WAL mode included.
+	var found int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&found); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("failed to read the database schema version: %w", err)
+	}
+	if found > SchemaVersion {
+		_ = db.Close()
+		return nil, fmt.Errorf("the database at %s was written by a newer ELIDA release (schema version %d; this release understands up to %d): "+
+			"run that release again, or restore the backup taken before the update", dbPath, found, SchemaVersion)
+	}
+
 	// Enable WAL mode for better concurrent performance
 	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("failed to enable WAL mode: %w", err)
 	}
 
-	store := &SQLiteStore{db: db}
+	store := &SQLiteStore{db: db, history: &historyWriter{}}
 
 	if err := store.migrate(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("failed to run migrations: %w", err)
+	}
+	if found != SchemaVersion {
+		// PRAGMA takes no bound parameter; the value is a compile-time constant.
+		if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("failed to record the database schema version: %w", err)
+		}
 	}
 
 	slog.Info("SQLite storage initialized", "path", dbPath)
@@ -451,6 +510,7 @@ func (s *SQLiteStore) migrate() error {
 		tokens_in INTEGER NOT NULL DEFAULT 0,
 		tokens_out INTEGER NOT NULL DEFAULT 0,
 		tokens_cached INTEGER NOT NULL DEFAULT 0,
+		cache_by_backend TEXT,
 		backend TEXT NOT NULL,
 		client_addr TEXT NOT NULL,
 		metadata TEXT,
@@ -470,6 +530,50 @@ func (s *SQLiteStore) migrate() error {
 	CREATE INDEX IF NOT EXISTS idx_sessions_end_time ON sessions(end_time);
 	CREATE INDEX IF NOT EXISTS idx_sessions_state ON sessions(state);
 	CREATE INDEX IF NOT EXISTS idx_sessions_backend ON sessions(backend);
+
+	-- An outcome belongs to one instance of a named session. SaveSession
+	-- replaces rows even for the same instance, so keep matches on resave.
+	CREATE TABLE IF NOT EXISTS session_outcomes (
+		session_id TEXT NOT NULL,
+		start_time DATETIME NOT NULL,
+		evaluator TEXT NOT NULL,
+		result TEXT NOT NULL,
+		recorded_at DATETIME NOT NULL,
+		PRIMARY KEY (session_id, evaluator)
+	);
+	CREATE TRIGGER IF NOT EXISTS expire_session_outcomes AFTER DELETE ON sessions
+	BEGIN
+		DELETE FROM session_outcomes WHERE session_id=OLD.id;
+	END;
+
+	CREATE TABLE IF NOT EXISTS experiments (
+		seq INTEGER PRIMARY KEY,
+		client TEXT NOT NULL,
+		evaluator TEXT NOT NULL,
+		experiment_id TEXT NOT NULL,
+		problem_id TEXT NOT NULL,
+		recorded_at DATETIME NOT NULL,
+		payload TEXT NOT NULL,
+		UNIQUE (client, evaluator, experiment_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_experiment_history ON experiments(client, evaluator, problem_id, seq);
+	CREATE INDEX IF NOT EXISTS idx_experiment_retention ON experiments(recorded_at);
+
+	CREATE TABLE IF NOT EXISTS recommendations (
+		client TEXT NOT NULL,
+		evaluator TEXT NOT NULL,
+		proposal_id TEXT NOT NULL,
+		evidence_id TEXT NOT NULL,
+		approval_id TEXT NOT NULL DEFAULT '',
+		check_id TEXT NOT NULL DEFAULT '',
+		payload TEXT NOT NULL,
+		PRIMARY KEY (client, evaluator, proposal_id)
+	);
+	CREATE TRIGGER IF NOT EXISTS expire_recommendations AFTER DELETE ON experiments
+	BEGIN
+		DELETE FROM recommendations WHERE client=OLD.client AND evaluator=OLD.evaluator
+			AND OLD.experiment_id IN (evidence_id,approval_id,check_id);
+	END;
 
 	-- Voice session CDR table
 	CREATE TABLE IF NOT EXISTS voice_sessions (
@@ -547,11 +651,27 @@ func (s *SQLiteStore) migrate() error {
 	CREATE INDEX IF NOT EXISTS idx_sdr_integrity_created_at ON sdr_integrity(created_at);
 	`
 
-	_, err := s.db.Exec(schema)
+	_, err := s.db.Exec(schema + agentEventSchema)
 	if err != nil {
 		return err
 	}
 
+	for _, migration := range []string{
+		"ALTER TABLE agent_events ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE agent_events ADD COLUMN runner_ref TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE agent_events ADD COLUMN record_ref TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE agent_events ADD COLUMN mcp_server TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE agent_events ADD COLUMN mcp_revision TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE agent_events ADD COLUMN delivery_withheld INTEGER NOT NULL DEFAULT 0",
+	} {
+		if _, err = s.db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("adding tool operation evidence: %w", err)
+		}
+	}
+	if _, err = s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS agent_draft_result ON agent_events(operation_id)
+		WHERE kind IN ('draft_succeeded','draft_failed','draft_canceled')`); err != nil {
+		return err
+	}
 	// Instruction file integrity table
 	instructionSchema := `
 	CREATE TABLE IF NOT EXISTS instruction_files (
@@ -633,6 +753,9 @@ func (s *SQLiteStore) migrate() error {
 	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN tokens_in INTEGER NOT NULL DEFAULT 0")
 	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN tokens_out INTEGER NOT NULL DEFAULT 0")
 	_, _ = s.db.Exec("ALTER TABLE sessions ADD COLUMN tokens_cached INTEGER NOT NULL DEFAULT 0")
+	if _, err := s.db.Exec("ALTER TABLE sessions ADD COLUMN cache_by_backend TEXT"); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		return fmt.Errorf("adding cache coverage: %w", err)
+	}
 
 	return nil
 }
@@ -659,50 +782,77 @@ func (s *SQLiteStore) migrate() error {
 // only, never this history (no violations, captures, shadow decisions or
 // semantic decision records), so there is nothing to merge there.
 func (s *SQLiteStore) SaveSession(record SessionRecord) error {
+	// A flagged save for a reused ID must not overtake its queued ending.
+	s.history.mu.Lock()
+	defer s.history.mu.Unlock()
+	if s.history.pendingFor(record.ID) {
+		return errHistoryPending
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	prior, err := loadPriorHistory(tx, record.ID, record.StartTime)
+	if err := saveSession(tx, record); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to save session: %w", err)
+	}
+
+	return nil
+}
+
+func saveSession(tx *sql.Tx, record SessionRecord) error {
+	prior, evidenceOnly, err := loadPriorHistory(tx, &record)
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
 	}
 	record, prior = mergeHistory(record, prior)
-	priorJSON, err := json.Marshal(prior)
-	if err != nil {
-		priorJSON = []byte("{}")
-	}
-
-	metadata, err := json.Marshal(record.Metadata)
-	if err != nil {
-		metadata = []byte("{}")
-	}
-
-	capturedContent, err := json.Marshal(record.CapturedContent)
-	if err != nil {
-		capturedContent = []byte("[]")
-	}
-
 	violations, err := json.Marshal(record.Violations)
 	if err != nil {
-		violations = []byte("[]")
+		return fmt.Errorf("encoding session violations: %w", err)
+	}
+	capturedContent, err := json.Marshal(record.CapturedContent)
+	if err != nil {
+		return fmt.Errorf("encoding captures: %w", err)
 	}
 
 	semanticShadow, err := json.Marshal(record.SemanticShadow)
 	if err != nil {
-		semanticShadow = []byte("[]")
+		return fmt.Errorf("encoding semantic shadow: %w", err)
 	}
 
 	semanticDecisions, err := json.Marshal(semanticDecisionsColumn{Decisions: record.SemanticDecisions, Dropped: record.SemanticDecisionsDropped})
 	if err != nil {
-		semanticDecisions = []byte("{}")
+		return fmt.Errorf("encoding semantic decisions: %w", err)
 	}
 
 	correlationShadow, err := json.Marshal(record.CorrelationShadow)
 	if err != nil {
-		correlationShadow = []byte("[]")
+		return fmt.Errorf("encoding correlation shadow: %w", err)
+	}
+
+	priorJSON, err := json.Marshal(prior)
+	if err != nil {
+		return fmt.Errorf("encoding prior history: %w", err)
+	}
+
+	if evidenceOnly {
+		_, err = tx.Exec(`UPDATE sessions SET violations = ?, captured_content = ?, semantic_shadow = ?,
+			semantic_decisions = ?, correlation_shadow = ?, prior_history = ? WHERE id = ?`,
+			string(violations), string(capturedContent), string(semanticShadow), string(semanticDecisions),
+			string(correlationShadow), string(priorJSON), record.ID)
+		return err
+	}
+	cacheJSON, err := json.Marshal(record.CacheByBackend)
+	if err != nil {
+		return fmt.Errorf("encoding cache coverage: %w", err)
+	}
+	metadata, err := json.Marshal(record.Metadata)
+	if err != nil {
+		metadata = []byte("{}")
 	}
 
 	// A session with no opinions stores the empty string rather than "null",
@@ -717,11 +867,11 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 		panelOpinions = string(raw)
 	}
 
-	// A session that never failed over stores the empty string, like rows
+	// Sessions without agreement or failover metadata store an empty string, like rows
 	// written before the column existed (see unmarshalJSON).
 	failover := ""
-	if len(record.FailoverEvents) > 0 || len(record.TranslationDropped) > 0 {
-		raw, merr := json.Marshal(failoverColumn{Events: record.FailoverEvents, Dropped: record.TranslationDropped})
+	if record.LastTermsFinding != nil || record.Agreement != nil || len(record.FailoverEvents) > 0 || len(record.TranslationDropped) > 0 {
+		raw, merr := json.Marshal(failoverColumn{LastTermsFinding: record.LastTermsFinding, Agreement: record.Agreement, Events: record.FailoverEvents, Dropped: record.TranslationDropped})
 		if merr == nil {
 			failover = string(raw)
 		}
@@ -729,8 +879,8 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 
 	_, err = tx.Exec(`
 		INSERT OR REPLACE INTO sessions
-		(id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, prior_history, tokens_in, tokens_out, tokens_cached, failover)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, prior_history, tokens_in, tokens_out, tokens_cached, cache_by_backend, failover)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		record.ID,
 		record.State,
 		record.StartTime,
@@ -755,21 +905,12 @@ func (s *SQLiteStore) SaveSession(record SessionRecord) error {
 		record.TokensIn,
 		record.TokensOut,
 		record.TokensCached,
+		string(cacheJSON),
 		failover,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to save session: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to save session: %w", err)
-	}
-
-	slog.Debug("session saved to history",
-		"session_id", record.ID,
-		"state", record.State,
-		"captures", len(record.CapturedContent),
-		"violations", len(record.Violations),
-	)
 	return nil
 }
 
@@ -781,11 +922,11 @@ func (s *SQLiteStore) GetSession(id string) (*SessionRecord, error) {
 // GetSessionCtx retrieves a session by ID using the provided context.
 func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, tokens_in, tokens_out, tokens_cached, failover
+		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, semantic_shadow, semantic_decisions, correlation_shadow, panel_opinions, tokens_in, tokens_out, tokens_cached, cache_by_backend, failover
 		FROM sessions WHERE id = ?`, id)
 
 	var record SessionRecord
-	var metadataStr, capturedStr, violationsStr sql.NullString
+	var metadataStr, capturedStr, violationsStr, cacheStr sql.NullString
 	var fingerprintDistance sql.NullFloat64
 	var fingerprintBucket, fingerprintClass sql.NullString
 	var semanticShadowStr, semanticDecisionsStr, correlationShadowStr, panelOpinionsStr, failoverStr sql.NullString
@@ -813,6 +954,7 @@ func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRec
 		&record.TokensIn,
 		&record.TokensOut,
 		&record.TokensCached,
+		&cacheStr,
 		&failoverStr,
 	)
 	if err == sql.ErrNoRows {
@@ -831,6 +973,7 @@ func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRec
 		record.FingerprintClass = fingerprintClass.String
 	}
 
+	unmarshalJSON(cacheStr, &record.CacheByBackend, "cache_by_backend", record.ID)
 	unmarshalJSON(metadataStr, &record.Metadata, "metadata", record.ID)
 	unmarshalJSON(capturedStr, &record.CapturedContent, "captured_content", record.ID)
 	unmarshalJSON(violationsStr, &record.Violations, "violations", record.ID)
@@ -847,6 +990,8 @@ func (s *SQLiteStore) GetSessionCtx(ctx context.Context, id string) (*SessionRec
 	unmarshalJSON(panelOpinionsStr, &record.PanelOpinions, "panel_opinions", record.ID)
 	var fo failoverColumn
 	unmarshalJSON(failoverStr, &fo, "failover", record.ID)
+	record.LastTermsFinding = fo.LastTermsFinding
+	record.Agreement = fo.Agreement
 	record.FailoverEvents, record.TranslationDropped = fo.Events, fo.Dropped
 
 	integrity, integrityErr := s.GetSDRIntegrity(ctx, record.ID)
@@ -911,7 +1056,7 @@ func (s *SQLiteStore) CountSessions(opts ListSessionsOptions) (int, error) {
 // ListSessions retrieves sessions with filtering and pagination
 func (s *SQLiteStore) ListSessions(opts ListSessionsOptions) ([]SessionRecord, error) {
 	query := `
-		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, tokens_in, tokens_out, tokens_cached
+		SELECT id, state, start_time, end_time, duration_ms, request_count, bytes_in, bytes_out, backend, client_addr, metadata, captured_content, violations, fingerprint_distance, fingerprint_bucket, fingerprint_class, tokens_in, tokens_out, tokens_cached, cache_by_backend
 		FROM sessions WHERE 1=1`
 
 	args := []interface{}{}
@@ -956,7 +1101,7 @@ func (s *SQLiteStore) ListSessions(opts ListSessionsOptions) ([]SessionRecord, e
 	var records []SessionRecord
 	for rows.Next() {
 		var record SessionRecord
-		var metadataStr, capturedStr, violationsStr sql.NullString
+		var metadataStr, capturedStr, violationsStr, cacheStr sql.NullString
 		var fingerprintDistance sql.NullFloat64
 		var fingerprintBucket, fingerprintClass sql.NullString
 		err := rows.Scan(
@@ -979,11 +1124,13 @@ func (s *SQLiteStore) ListSessions(opts ListSessionsOptions) ([]SessionRecord, e
 			&record.TokensIn,
 			&record.TokensOut,
 			&record.TokensCached,
+			&cacheStr,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan session: %w", err)
 		}
 
+		unmarshalJSON(cacheStr, &record.CacheByBackend, "cache_by_backend", record.ID)
 		unmarshalJSON(metadataStr, &record.Metadata, "metadata", record.ID)
 		unmarshalJSON(capturedStr, &record.CapturedContent, "captured_content", record.ID)
 		unmarshalJSON(violationsStr, &record.Violations, "violations", record.ID)
@@ -1198,7 +1345,7 @@ func (s *SQLiteStore) DB() *sql.DB {
 
 // Close closes the database connection
 func (s *SQLiteStore) Close() error {
-	return s.db.Close()
+	return errors.Join(s.closeHistory(), s.db.Close())
 }
 
 // SaveVoiceSession saves a voice session record (CDR with transcript)

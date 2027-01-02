@@ -14,9 +14,8 @@ import (
 //
 // One deliberate exception to the parity: the kill channel. CopyStore mints a
 // fresh channel on every Get (closed if the stored state is Killed), and does
-// not reproduce RedisStore's killChans reuse, where one channel per session ID
-// survives across Gets. Tests that depend on a Kill waking a goroutine blocked
-// on an earlier Get's KillChan need RedisStore itself.
+// not share RedisStore's kill signals across Gets. Tests for in-flight
+// cancellation across copies need RedisStore itself.
 type CopyStore struct {
 	mu    sync.RWMutex
 	blobs map[string][]byte
@@ -58,19 +57,29 @@ func (s *CopyStore) Get(id string) (*Session, bool) {
 
 // Put stores the session's wire form.
 func (s *CopyStore) Put(sess *Session) {
-	s.putData(sessionToData(sess))
+	saveCopy(s, sess, false)
 }
 
-// putData stores already-converted wire data (see Manager.Persist).
-func (s *CopyStore) putData(sd *sessionData) {
-	blob, err := json.Marshal(sd)
-	if err != nil {
-		return
-	}
+func (s *CopyStore) update(id string, fn func(*sessionData) *sessionData) error {
 	s.mu.Lock()
-	s.blobs[sd.ID] = blob
+	defer s.mu.Unlock()
+	var cur *sessionData
+	if b, ok := s.blobs[id]; ok {
+		if err := json.Unmarshal(b, &cur); err != nil {
+			return err
+		}
+	}
+	next := fn(cur)
+	if next == nil {
+		return nil
+	}
+	b, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	s.blobs[id] = b
 	s.puts++
-	s.mu.Unlock()
+	return nil
 }
 
 // Delete removes a session.
