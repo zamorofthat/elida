@@ -275,7 +275,7 @@ jobs:
 
       - name: Upload coverage
         if: matrix.coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: coverage.out,coverage-kv-diagnostics.out
           fail_ci_if_error: false
@@ -582,7 +582,7 @@ jobs:
           REDIS_ADDR: 127.0.0.1:${{ job.services.redis.ports['6379'] }}
 
       - name: Upload integration coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: coverage-integration.out
           fail_ci_if_error: false
